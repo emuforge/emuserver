@@ -55,7 +55,11 @@ pub struct WebCore {
     pub hello: serde_json::Value,
 }
 
-/// Which channel each emulator's core is taken from, where it is not the stable one.
+/// What is said for the channel of a core from the admin's folder.
+pub const OWN: &str = "own";
+
+/// Which channel each emulator's core is taken from, where one is chosen. Without, it is the
+/// admin's own core if there is one, and else the stable release.
 pub type Channels = BTreeMap<String, Channel>;
 
 type Known = Arc<RwLock<BTreeMap<String, WebCore>>>;
@@ -130,7 +134,7 @@ impl WebCores {
                 }
                 if core.channel.is_empty() {
                     let own = core.from.starts_with("own:");
-                    core.channel = if own { "own" } else { "stable" }.into();
+                    core.channel = if own { OWN } else { "stable" }.into();
                 }
                 all.insert(core.id.clone(), core);
             }
@@ -170,7 +174,7 @@ impl WebCores {
     /// Those that are ready. When the admin's own folder changed, it is looked at again.
     pub fn list(&self) -> Vec<WebCore> {
         let all: Vec<WebCore> = self.read().values().cloned().collect();
-        let own = own_cores(&self.own);
+        let own = own_used(&self.own, &self.channels);
         let is_new = |(id, from, _): &(String, String, PathBuf)| {
             !all.iter().any(|core| core.id == *id && core.from == *from)
         };
@@ -195,16 +199,25 @@ impl WebCores {
         let _ = self.jobs.send(Job::Want(ids));
     }
 
-    /// Takes an emulator's core from this channel from now on.
-    pub fn take_from(&self, id: &str, channel: Channel) {
-        self.channels
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(id.into(), channel);
+    /// Takes an emulator's core from this channel from now on, or the admin's own one.
+    pub fn take_from(&self, id: &str, channel: Option<Channel>) {
+        let usual = channel.unwrap_or_default() == Channel::Stable;
+        let usual = usual && (channel.is_none() || !self.own().contains(id));
+        let mut channels = self.channels.write().unwrap_or_else(PoisonError::into_inner);
+        match channel {
+            Some(channel) if !usual => channels.insert(id.into(), channel),
+            _ => channels.remove(id),
+        };
+        drop(channels);
         let _ = self.jobs.send(Job::Channel);
     }
 
-    /// The channels that are wanted, where it is not the stable one.
+    /// The emulators that there is an own core of.
+    pub fn own(&self) -> BTreeSet<String> {
+        own_cores(&self.own).into_iter().map(|(id, ..)| id).collect()
+    }
+
+    /// The channels that are chosen.
     pub fn channels(&self) -> Channels {
         self.channels
             .read()
@@ -252,6 +265,12 @@ fn own_cores(folder: &Path) -> Vec<(String, String, PathBuf)> {
         .collect();
     all.sort();
     all
+}
+
+/// Those of them that are used: where no channel is chosen.
+fn own_used(folder: &Path, channels: &RwLock<Channels>) -> Vec<(String, String, PathBuf)> {
+    let channels = channels.read().unwrap_or_else(PoisonError::into_inner);
+    own_cores(folder).into_iter().filter(|(id, ..)| !channels.contains_key(id)).collect()
 }
 
 struct Keeper {
@@ -318,13 +337,20 @@ impl Keeper {
     }
 
     fn take_own(&self, changed: &dyn Fn()) {
-        for (id, from, path) in own_cores(&self.own) {
+        for (id, from, path) in own_used(&self.own, &self.channels) {
             if self.knows(&id, &from) {
                 continue;
             }
             let kept = std::fs::read(&path)
                 .map_err(|e| e.to_string())
-                .and_then(|wasm| self.keep(&id, ("own", ""), (None, None), &from, &wasm));
+                .and_then(|wasm| {
+                    let known = self.known.read().unwrap_or_else(PoisonError::into_inner);
+                    let tags = known.get(&id).map(|c| (c.stable.clone(), c.nightly.clone()));
+                    drop(known);
+                    let (stable, nightly) = tags.unwrap_or_default();
+                    let tags = (stable.as_deref(), nightly.as_deref());
+                    self.keep(&id, (OWN, ""), tags, &from, &wasm)
+                });
             match kept {
                 Ok(()) => changed(),
                 Err(why) => log::warn!(target: "core", "{}: {why}", path.display()),
@@ -333,8 +359,8 @@ impl Keeper {
     }
 
     fn update(&self, wanted: &BTreeSet<String>, changed: &dyn Fn()) -> Result<(), String> {
-        let own: BTreeSet<String> = own_cores(&self.own).into_iter().map(|(id, ..)| id).collect();
-        let wanted: BTreeSet<&String> = wanted.difference(&own).collect();
+        let own = own_used(&self.own, &self.channels).into_iter().map(|(id, ..)| id);
+        let own: BTreeSet<String> = own.collect();
         if wanted.is_empty() {
             return Ok(());
         }
@@ -346,13 +372,19 @@ impl Keeper {
                 .get(&emulator.id)
                 .copied()
                 .unwrap_or_default();
+            let tags = tags_of(&emulator.channels);
+            if own.contains(&emulator.id) {
+                if self.releases_are(&emulator.id, OWN, tags) {
+                    changed();
+                }
+                continue;
+            }
             let Some((channel, tag, asset)) = wasm_of(&emulator.channels, wanted) else {
                 continue;
             };
-            let tags = tags_of(&emulator.channels);
             let from = format!("hub:{tag}:{}", asset.sha256.as_deref().unwrap_or(""));
             if self.knows(&emulator.id, &from) {
-                if self.releases_are(&emulator.id, channel, tags) {
+                if self.releases_are(&emulator.id, channel.as_str(), tags) {
                     changed();
                 }
                 continue;
@@ -380,7 +412,7 @@ impl Keeper {
     }
 
     /// Notes which releases there are now. `true` when that is something new.
-    fn releases_are(&self, id: &str, channel: Channel, (stable, nightly): Tags<'_>) -> bool {
+    fn releases_are(&self, id: &str, channel: &str, (stable, nightly): Tags<'_>) -> bool {
         let mut known = self.known.write().unwrap_or_else(PoisonError::into_inner);
         let Some(core) = known.get_mut(id) else {
             return false;
@@ -390,7 +422,7 @@ impl Keeper {
             core.stable.clone(),
             core.nightly.clone(),
         );
-        core.channel = channel.as_str().into();
+        core.channel = channel.into();
         (core.stable, core.nightly) = (stable.map(Into::into), nightly.map(Into::into));
         let new = before
             != (
@@ -749,14 +781,27 @@ mod tests {
         };
         cores.want(BTreeSet::from(["nesemu".into()]));
         wait(&|| is(&cores, "stable", "0.1.0", "0.1.0"));
-        cores.take_from("nesemu", Channel::Nightly);
+        cores.take_from("nesemu", Some(Channel::Nightly));
         wait(&|| is(&cores, "nightly", "abc1234", "0.2.0"));
-        let (core, _) = cores.get("nesemu").expect("a core");
+        let (its, _) = cores.get("nesemu").expect("a core");
         assert_eq!(
-            (core.stable.as_deref(), core.nightly.as_deref()),
+            (its.stable.as_deref(), its.nightly.as_deref()),
             (Some("0.1.0"), Some("abc1234"))
         );
-        cores.take_from("nesemu", Channel::Stable);
+        cores.take_from("nesemu", Some(Channel::Stable));
         wait(&|| is(&cores, "stable", "0.1.0", "0.1.0"));
+
+        // One of the admin's own is used until a channel is chosen, and again after that.
+        let own = home.path().join("own");
+        std::fs::create_dir_all(&own).expect("a folder");
+        std::fs::write(own.join("nesemu.wasm"), core("9.9.9")).expect("a file");
+        cores.check();
+        wait(&|| is(&cores, "own", "", "9.9.9"));
+        let (own, _) = cores.get("nesemu").expect("a core");
+        assert_eq!(own.stable.as_deref(), Some("0.1.0"), "there is a release too");
+        cores.take_from("nesemu", Some(Channel::Stable));
+        wait(&|| is(&cores, "stable", "0.1.0", "0.1.0"));
+        cores.take_from("nesemu", None);
+        wait(&|| is(&cores, "own", "", "9.9.9"));
     }
 }

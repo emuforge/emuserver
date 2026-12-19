@@ -303,11 +303,17 @@ async fn api_cores(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
     if let Err(resp) = check_auth(&state, &headers) {
         return resp;
     }
-    let channels = state.web_cores.channels();
+    let (channels, own) = (state.web_cores.channels(), state.web_cores.own());
     let all = state.web_cores.list().into_iter().map(|core| {
-        let wanted = channels.get(&core.id).copied().unwrap_or_default();
+        let has_own = own.contains(&core.id);
+        let wanted = match channels.get(&core.id) {
+            Some(channel) => channel.as_str(),
+            None if has_own => webcores::OWN,
+            None => "stable",
+        };
         let mut told = serde_json::to_value(&core).unwrap_or_default();
-        told["wanted"] = wanted.as_str().into();
+        told["wanted"] = wanted.into();
+        told["own"] = has_own.into();
         told
     });
     Json(all.collect::<Vec<_>>()).into_response()
@@ -323,12 +329,12 @@ async fn api_core_channel(
     if let Err(resp) = check_admin(&state, &headers) {
         return resp;
     }
-    let channel = asked["channel"]
-        .as_str()
-        .and_then(frontend::cores::Channel::parse);
-    let (Some(channel), true) = (channel, state.web_cores.get(&id).is_some()) else {
+    let asked = asked["channel"].as_str().unwrap_or_default();
+    let channel = frontend::cores::Channel::parse(asked);
+    let known = channel.is_some() || asked == webcores::OWN && state.web_cores.own().contains(&id);
+    if !known || state.web_cores.get(&id).is_none() {
         return (StatusCode::BAD_REQUEST, "no such core or channel").into_response();
-    };
+    }
     if !state.web_cores.online() {
         return (StatusCode::CONFLICT, "this server does not download cores").into_response();
     }

@@ -33,10 +33,11 @@ Game files under configured ROM folders are strictly read-only and never modifie
 
 The server gets the cores' WebAssembly from the emuforge hub, the first time that a game of theirs is
 there, and looks for newer ones once a day. What only a debugger reads is taken out, and they are kept
-and sent packed. A core in the folder of own cores is used in place of the hub's.
+and sent packed. A core in the folder of own cores is used in place of the hub's, until an admin
+chooses a channel.
 
-An admin chooses between the stable release and the nightly build of each on Settings → Cores, for
-everybody on the server. Where a channel has no core for browsers, the other one's is used.
+An admin chooses between the stable release, the nightly build and an own one of each on Settings →
+Cores, for everybody on the server. Where a channel has no core for browsers, the other one's is used.
 
 The server asks each core once what it is (its `hello`: buttons and settings), in an interpreter
 (`wasmi`) with a limit on what it may do. The pages get it with the list of cores, and make Settings →
@@ -80,7 +81,7 @@ with more delay.
 | `GET` | `/api/status` | auth | Server version, counts, and ROM roots. |
 | `GET` | `/api/cache/manifest` | auth | Storage totals for cores, art, saves, metadata DB, and games. |
 | `GET` | `/api/cores` | auth | The cores that play in a browser: sizes, release (`tag`, `channel`), the releases that there are (`stable`, `nightly`), the channel that is `wanted`, and what each says of itself (`hello`). |
-| `PUT` | `/api/cores/{id}/channel` | admin | Takes a core from another channel: `{"channel": "stable"}` or `"nightly"`. |
+| `PUT` | `/api/cores/{id}/channel` | admin | Takes a core from another channel: `{"channel": "stable"}`, `"nightly"`, or `"own"` for the one in the folder of own cores. |
 | `POST` | `/api/cores/check` | admin | Looks for newer cores now. |
 | `GET` | `/api/cores/coming` | auth | The emulators whose first core the server is still getting: a game of theirs that is started waits for it. |
 | `GET` | `/api/cores/{id}` | auth | The core, packed; `?v=` is its version, and that address never changes what it has. |
