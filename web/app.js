@@ -46,6 +46,10 @@ let toastTimer = null;
 let settingsSaveTimer = null;
 let scrapePollTimer = null;
 let lastCreatedKey = null;
+let lastCreatedQr = null;
+let lastCreatedBrowserUrl = null;
+let lastCreatedKeyName = null;
+let lastCreatedKeyProfile = null;
 
 const BTN = {
   Up: 0, Down: 1, Left: 2, Right: 3,
@@ -178,7 +182,13 @@ function fmtBytes(n) {
 async function refreshServerInfo() {
   try {
     const info = await apiJson("/api/server/info");
-    if (lastCreatedKey) info.last_created_key = lastCreatedKey;
+    if (lastCreatedKey) {
+      info.last_created_key = lastCreatedKey;
+      info.last_created_qr = lastCreatedQr;
+      info.last_created_browser_url = lastCreatedBrowserUrl;
+      info.last_created_key_name = lastCreatedKeyName;
+      info.last_created_key_profile = lastCreatedKeyProfile;
+    }
     const sb = writeUtf8(JSON.stringify(info));
     ui.ef_set_server_info(sb.ptr, sb.len);
     sb.free();
@@ -246,15 +256,77 @@ async function dispatchFrontAction(raw) {
     });
     await refreshLibrary();
   } else if (msg.action === "server_create_key") {
-    const name = window.prompt("Name for this pairing key:", "Living Room / Phone") || "Client Key";
+    const name = window.prompt("Device name for this pairing key:", "Steam Deck / Phone");
+    if (name === null) return;
+    const expRaw = window.prompt("Expiry in days (leave blank for never):", "");
+    const expires_days = expRaw && Number(expRaw) > 0 ? Math.round(Number(expRaw)) : null;
     const res = await apiJson("/api/server/keys", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name }),
+      body: JSON.stringify({ name: name.trim() || "Client Key", expires_days }),
     });
     lastCreatedKey = res.key;
+    lastCreatedQr = res.pairing_string || res.key;
+    lastCreatedBrowserUrl = res.browser_url || `${window.location.origin}/#key=${res.key}`;
+    lastCreatedKeyName = res.info?.name || name.trim() || "Client Key";
+    lastCreatedKeyProfile = res.info?.profile || "Admin";
     await refreshServerInfo();
-    if (navigator.clipboard) navigator.clipboard.writeText(res.key).catch(() => {});
+    if (navigator.clipboard) navigator.clipboard.writeText(lastCreatedQr).catch(() => {});
+  } else if (msg.action === "server_dismiss_key") {
+    lastCreatedKey = null;
+    lastCreatedQr = null;
+    lastCreatedBrowserUrl = null;
+    lastCreatedKeyName = null;
+    lastCreatedKeyProfile = null;
+    await refreshServerInfo();
+  } else if (msg.action === "server_copy") {
+    if (msg.text && navigator.clipboard) {
+      navigator.clipboard.writeText(msg.text).then(() => toast("Copied pairing string")).catch(() => {});
+    }
+  } else if (msg.action === "server_create_profile") {
+    const name = window.prompt("New profile name (e.g. Kids, Player 2):");
+    if (!name || !name.trim()) return;
+    await apiJson("/api/server/profiles", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: name.trim() }),
+    }).catch((e) => toast(e.message));
+    await refreshServerInfo();
+  } else if (msg.action === "server_delete_profile") {
+    await apiJson(`/api/server/profiles/${encodeURIComponent(msg.id)}`, { method: "DELETE" });
+    await refreshServerInfo();
+  } else if (msg.action === "server_switch_profile") {
+    await apiJson("/api/server/profiles/switch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: msg.id }),
+    });
+    const saved = await apiJson("/api/settings").catch(() => null);
+    if (saved && saved.text) {
+      const sb = writeUtf8(saved.text);
+      ui.ef_set_settings(sb.ptr, sb.len);
+      sb.free();
+    }
+    await refreshServerInfo();
+    toast("Switched profile");
+  } else if (msg.action === "server_pair") {
+    const raw = window.prompt("Paste an emuserver pairing string (efk_...@host or emuforge://pair?...):");
+    if (!raw || !raw.trim()) return;
+    const trimmed = raw.trim();
+    if (trimmed.includes("#key=") || trimmed.startsWith("emuforge://pair?") || trimmed.includes("@")) {
+      let target = trimmed;
+      if (trimmed.startsWith("emuforge://pair?")) {
+        const params = new URLSearchParams(trimmed.slice("emuforge://pair?".length));
+        const u = params.get("url") || "";
+        const k = params.get("key") || "";
+        if (u && k) target = `${u.replace(/\/$/, "")}/#key=${encodeURIComponent(k)}`;
+      } else if (trimmed.includes("@") && !trimmed.includes("#key=")) {
+        const [k, host] = trimmed.split("@");
+        const base = host.startsWith("http://") || host.startsWith("https://") ? host : `http://${host}`;
+        target = `${base.replace(/\/$/, "")}/#key=${encodeURIComponent(k)}`;
+      }
+      window.location.href = target;
+    }
   } else if (msg.action === "server_revoke_key") {
     await apiJson(`/api/server/keys/${encodeURIComponent(msg.id)}`, { method: "DELETE" });
     await refreshServerInfo();
@@ -325,6 +397,10 @@ async function dispatchFrontAction(raw) {
   } else if (msg.action === "server_signout") {
     await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" });
     lastCreatedKey = null;
+    lastCreatedQr = null;
+    lastCreatedBrowserUrl = null;
+    lastCreatedKeyName = null;
+    lastCreatedKeyProfile = null;
     showLogin();
   }
 }
@@ -1051,6 +1127,25 @@ loginForm.addEventListener("submit", async (e) => {
 
 (async () => {
   try {
+    // Support QR auto-sign-in via URL fragment (#key=efk_...) without sending the secret in HTTP logs.
+    if (window.location.hash && window.location.hash.includes("key=")) {
+      const m = window.location.hash.match(/key=([^&]+)/);
+      if (m) {
+        const key = decodeURIComponent(m[1]).trim();
+        history.replaceState(null, "", window.location.pathname + window.location.search);
+        const loginRes = await fetch("/api/auth/login", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ key }),
+        });
+        if (loginRes.ok) {
+          await bootFrontend();
+          return;
+        }
+        loginError.textContent = "Pairing key is invalid or expired.";
+      }
+    }
     const me = await fetch("/api/me", { credentials: "same-origin" }).then((r) => r.json());
     if (me.authenticated) await bootFrontend();
     else showLogin();

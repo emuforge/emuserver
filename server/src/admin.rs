@@ -8,34 +8,134 @@ use serde::Serialize;
 
 use crate::auth::{random_hex, sha256_hex};
 
+/// One household/player profile stored on `emuserver`.
+#[derive(Clone, Debug, Serialize)]
+pub struct ProfileInfo {
+    pub id: String,
+    pub name: String,
+    pub is_admin: bool,
+    pub created_at: i64,
+}
+
 /// One non-secret pairing key summary returned to Settings -> Server.
 #[derive(Clone, Debug, Serialize)]
 pub struct ApiKeyInfo {
     pub id: String,
     pub name: String,
     pub prefix: String,
+    pub profile_id: String,
+    pub profile: String,
+    pub client: String,
     pub created_at: i64,
     pub last_used: Option<i64>,
+    pub expires_at: Option<i64>,
+    pub state: String,
 }
 
-/// Ensures admin tables exist (`rom_folders`, `api_keys`).
-pub fn init_tables(conn: &Connection) -> Result<(), String> {
+/// Ensures admin tables exist (`rom_folders`, `profiles`, `api_keys`) and runs safe migrations.
+pub fn init_tables(conn: &Connection, now_secs: i64) -> Result<(), String> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS rom_folders (
              path TEXT PRIMARY KEY,
              added_at INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS profiles (
+             id TEXT PRIMARY KEY,
+             name TEXT NOT NULL,
+             is_admin INTEGER NOT NULL DEFAULT 0,
+             created_at INTEGER NOT NULL
          );
          CREATE TABLE IF NOT EXISTS api_keys (
              id TEXT PRIMARY KEY,
              name TEXT NOT NULL,
              prefix TEXT NOT NULL,
              secret_hash TEXT NOT NULL,
+             profile_id TEXT NOT NULL DEFAULT 'admin',
+             client TEXT NOT NULL DEFAULT '',
+             expires_at INTEGER,
              created_at INTEGER NOT NULL,
              last_used INTEGER,
              revoked INTEGER NOT NULL DEFAULT 0
          );",
     )
-    .map_err(|e| format!("init admin tables: {e}"))
+    .map_err(|e| format!("init admin tables: {e}"))?;
+    // Safe additive column migrations for existing databases.
+    for sql in [
+        "ALTER TABLE api_keys ADD COLUMN profile_id TEXT NOT NULL DEFAULT 'admin'",
+        "ALTER TABLE api_keys ADD COLUMN client TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE api_keys ADD COLUMN expires_at INTEGER",
+        "ALTER TABLE sessions ADD COLUMN profile_id TEXT NOT NULL DEFAULT 'admin'",
+        "ALTER TABLE sessions ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 1",
+        "ALTER TABLE saves ADD COLUMN profile_id TEXT NOT NULL DEFAULT 'admin'",
+    ] {
+        let _ = conn.execute(sql, []);
+    }
+    let _ = conn.execute(
+        "INSERT OR IGNORE INTO profiles (id, name, is_admin, created_at) VALUES ('admin', 'Admin', 1, ?1)",
+        params![now_secs],
+    );
+    Ok(())
+}
+
+/// Lists all profiles (`admin` first, then by creation time).
+pub fn list_profiles(conn: &Connection) -> Vec<ProfileInfo> {
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT id, name, is_admin, created_at FROM profiles ORDER BY is_admin DESC, created_at ASC, name ASC",
+    ) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([], |r| {
+        Ok(ProfileInfo {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            is_admin: r.get::<_, i64>(2)? != 0,
+            created_at: r.get(3)?,
+        })
+    }) else {
+        return Vec::new();
+    };
+    rows.flatten().collect()
+}
+
+/// Returns the display name for a profile ID.
+pub fn profile_name(conn: &Connection, id: &str) -> String {
+    conn.query_row("SELECT name FROM profiles WHERE id = ?1", params![id], |r| r.get(0))
+        .unwrap_or_else(|_| if id == "admin" { "Admin".into() } else { id.to_owned() })
+}
+
+/// Returns whether a profile ID exists and whether it is an admin.
+pub fn profile_role(conn: &Connection, id: &str) -> Option<(String, bool)> {
+    conn.query_row(
+        "SELECT name, is_admin FROM profiles WHERE id = ?1",
+        params![id],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0)),
+    )
+    .ok()
+}
+
+/// Creates a new player profile (non-admin by default).
+pub fn create_profile(conn: &Connection, raw_name: &str, now_secs: i64) -> Result<ProfileInfo, String> {
+    let name = raw_name.trim();
+    if name.is_empty() {
+        return Err("profile name cannot be empty".into());
+    }
+    let id = format!("p_{}", random_hex(4)?);
+    conn.execute(
+        "INSERT INTO profiles (id, name, is_admin, created_at) VALUES (?1, ?2, 0, ?3)",
+        params![id, name, now_secs],
+    )
+    .map_err(|e| format!("insert profile: {e}"))?;
+    Ok(ProfileInfo { id, name: name.to_owned(), is_admin: false, created_at: now_secs })
+}
+
+/// Deletes a non-admin profile (never deletes `admin`).
+pub fn delete_profile(conn: &Connection, id: &str) -> bool {
+    if id == "admin" {
+        return false;
+    }
+    let _ = conn.execute("UPDATE api_keys SET revoked = 1 WHERE profile_id = ?1", params![id]);
+    conn.execute("DELETE FROM profiles WHERE id = ?1 AND is_admin = 0", params![id])
+        .map_or(false, |n| n > 0)
 }
 
 /// Seeds `rom_folders` from env defaults on first boot (never overwrites user-edited list).
@@ -96,50 +196,78 @@ pub fn remove_folder(conn: &Connection, raw: &str) -> bool {
 pub fn create_key(
     conn: &Connection,
     name: &str,
+    profile_id: &str,
+    client: &str,
+    expires_days: Option<i64>,
     now_secs: i64,
 ) -> Result<(ApiKeyInfo, String), String> {
     let clean_name = name.trim();
     let label = if clean_name.is_empty() { "Client Key" } else { clean_name };
+    let prof_id = if profile_role(conn, profile_id).is_some() { profile_id } else { "admin" };
+    let prof_name = profile_name(conn, prof_id);
+    let expires_at = expires_days.filter(|&d| d > 0).map(|d| now_secs + d * 86_400);
     let id = random_hex(6)?;
     let secret = random_hex(24)?;
     let hash = sha256_hex(format!("emuserver-key {secret}").as_bytes());
     let prefix = format!("efk_{id}_...");
     conn.execute(
-        "INSERT INTO api_keys (id, name, prefix, secret_hash, created_at, revoked)
-         VALUES (?1, ?2, ?3, ?4, ?5, 0)",
-        params![id, label, prefix, hash, now_secs],
+        "INSERT INTO api_keys (id, name, prefix, secret_hash, profile_id, client, expires_at, created_at, revoked)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0)",
+        params![id, label, prefix, hash, prof_id, client.trim(), expires_at, now_secs],
     )
     .map_err(|e| format!("insert api key: {e}"))?;
     let info = ApiKeyInfo {
         id: id.clone(),
         name: label.to_owned(),
         prefix,
+        profile_id: prof_id.to_owned(),
+        profile: prof_name,
+        client: client.trim().to_owned(),
         created_at: now_secs,
         last_used: None,
+        expires_at,
+        state: "active".into(),
     };
     Ok((info, format!("efk_{id}_{secret}")))
 }
 
-/// Lists all active (unrevoked) pairing/application keys.
-pub fn list_keys(conn: &Connection) -> Vec<ApiKeyInfo> {
+/// Lists all active (unrevoked) pairing/application keys with profile & expiry state.
+pub fn list_keys(conn: &Connection, now_secs: i64) -> Vec<ApiKeyInfo> {
     let Ok(mut stmt) = conn.prepare(
-        "SELECT id, name, prefix, created_at, last_used
+        "SELECT id, name, prefix, COALESCE(profile_id, 'admin'), COALESCE(client, ''),
+                created_at, last_used, expires_at
          FROM api_keys WHERE revoked = 0 ORDER BY created_at DESC",
     ) else {
         return Vec::new();
     };
     let Ok(rows) = stmt.query_map([], |row| {
+        let profile_id: String = row.get(3)?;
+        let expires_at: Option<i64> = row.get(7)?;
+        let state = if expires_at.is_some_and(|e| e <= now_secs) {
+            "expired".to_owned()
+        } else {
+            "active".to_owned()
+        };
         Ok(ApiKeyInfo {
             id: row.get(0)?,
             name: row.get(1)?,
             prefix: row.get(2)?,
-            created_at: row.get(3)?,
-            last_used: row.get(4)?,
+            profile: String::new(),
+            profile_id,
+            client: row.get(4)?,
+            created_at: row.get(5)?,
+            last_used: row.get(6)?,
+            expires_at,
+            state,
         })
     }) else {
         return Vec::new();
     };
-    rows.flatten().collect()
+    let mut out: Vec<ApiKeyInfo> = rows.flatten().collect();
+    for k in &mut out {
+        k.profile = profile_name(conn, &k.profile_id);
+    }
+    out
 }
 
 /// Revokes a pairing/application key by ID.
@@ -148,30 +276,42 @@ pub fn revoke_key(conn: &Connection, id: &str) -> bool {
         .map_or(false, |n| n > 0)
 }
 
-/// Verifies an `efk_<id>_<secret>` bearer token and updates `last_used`.
-pub fn verify_api_key(conn: &Connection, raw_token: &str, now_secs: i64) -> bool {
+/// Verifies an `efk_<id>_<secret>` bearer token, enforcing revocation & expiry, and updates `last_used`.
+pub fn verify_api_key(
+    conn: &Connection,
+    raw_token: &str,
+    now_secs: i64,
+) -> Option<crate::auth::AuthIdentity> {
     let token = raw_token.split('@').next().unwrap_or(raw_token);
-    let Some(rest) = token.strip_prefix("efk_") else {
-        return false;
-    };
-    let Some((id, secret)) = rest.split_once('_') else {
-        return false;
-    };
-    let stored: Result<String, _> = conn.query_row(
-        "SELECT secret_hash FROM api_keys WHERE id = ?1 AND revoked = 0",
-        params![id],
-        |r| r.get(0),
-    );
-    let Ok(expected) = stored else { return false };
-    let actual = sha256_hex(format!("emuserver-key {secret}").as_bytes());
-    if crate::auth::constant_time_eq(actual.as_bytes(), expected.as_bytes()) {
-        let _ = conn.execute(
-            "UPDATE api_keys SET last_used = ?1 WHERE id = ?2",
-            params![now_secs, id],
-        );
-        return true;
+    let rest = token.strip_prefix("efk_")?;
+    let (id, secret) = rest.split_once('_')?;
+    let (expected, profile_id, expires_at): (String, String, Option<i64>) = conn
+        .query_row(
+            "SELECT secret_hash, COALESCE(profile_id, 'admin'), expires_at
+             FROM api_keys WHERE id = ?1 AND revoked = 0",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .ok()?;
+    if expires_at.is_some_and(|e| e <= now_secs) {
+        return None;
     }
-    false
+    let actual = sha256_hex(format!("emuserver-key {secret}").as_bytes());
+    if !crate::auth::constant_time_eq(actual.as_bytes(), expected.as_bytes()) {
+        return None;
+    }
+    let _ = conn.execute(
+        "UPDATE api_keys SET last_used = ?1 WHERE id = ?2",
+        params![now_secs, id],
+    );
+    let (prof_name, is_admin) = profile_role(conn, &profile_id).unwrap_or_else(|| ("Admin".into(), profile_id == "admin"));
+    Some(crate::auth::AuthIdentity {
+        profile_id,
+        profile_name: prof_name,
+        is_admin,
+        key_id: Some(id.to_owned()),
+        session_token: None,
+    })
 }
 
 /// Loads cached metadata & artwork from `frontend`'s real `library.sqlite` cache if present.

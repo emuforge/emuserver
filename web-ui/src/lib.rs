@@ -18,7 +18,7 @@ use frontend::library::{Entry, Library};
 use frontend::meta::record::{Credit, Sourced};
 use frontend::meta::{Facts, Meta};
 use frontend::settings::Settings;
-use frontend::setup::{ServerInfo, ServerKeyInfo};
+use frontend::setup::{ServerInfo, ServerKeyInfo, ServerProfileSummary};
 use frontend::theme::{ThemeMode, UiStyle};
 use overlay::{CoreSetting, LoadingState, PauseMenu, StateItem};
 use serde::{Deserialize, Serialize};
@@ -228,13 +228,29 @@ pub extern "C" fn ef_resize(width: u32, height: u32, scale: f32, touch: u32) {
 }
 
 #[derive(Deserialize)]
+struct ApiProfileJson {
+    id: String,
+    name: String,
+    #[serde(default)]
+    is_admin: bool,
+}
+
+#[derive(Deserialize)]
 struct ApiKeyJson {
     id: String,
     name: String,
     prefix: String,
+    #[serde(default)]
+    profile: String,
+    #[serde(default)]
+    client: String,
     created_at: i64,
     #[serde(default)]
     last_used: Option<i64>,
+    #[serde(default)]
+    expires_at: Option<i64>,
+    #[serde(default)]
+    state: String,
 }
 
 #[derive(Deserialize)]
@@ -242,21 +258,43 @@ struct ApiServerInfo {
     #[serde(default)]
     version: String,
     #[serde(default)]
+    public_url: String,
+    #[serde(default)]
+    current_profile: String,
+    #[serde(default)]
+    current_profile_name: String,
+    #[serde(default = "default_true")]
+    is_admin: bool,
+    #[serde(default)]
     games: usize,
     #[serde(default)]
     cores: usize,
     #[serde(default)]
     folders: Vec<String>,
     #[serde(default)]
+    profiles: Vec<ApiProfileJson>,
+    #[serde(default)]
     keys: Vec<ApiKeyJson>,
     #[serde(default)]
     last_created_key: Option<String>,
+    #[serde(default)]
+    last_created_qr: Option<String>,
+    #[serde(default)]
+    last_created_browser_url: Option<String>,
+    #[serde(default)]
+    last_created_key_name: Option<String>,
+    #[serde(default)]
+    last_created_key_profile: Option<String>,
     #[serde(default)]
     scrape_status: Option<String>,
     #[serde(default)]
     has_igdb: bool,
     #[serde(default)]
     has_sgdb: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Updates live `emuserver` status displayed inside Settings -> Server.
@@ -268,9 +306,22 @@ pub extern "C" fn ef_set_server_info(ptr: *const u8, len: usize) {
     with_state(|st| {
         st.front.set_server_info(ServerInfo {
             version: raw.version,
+            public_url: raw.public_url,
+            current_profile: raw.current_profile,
+            current_profile_name: raw.current_profile_name,
+            is_admin: raw.is_admin,
             games: raw.games,
             cores: raw.cores,
             folders: raw.folders,
+            profiles: raw
+                .profiles
+                .into_iter()
+                .map(|p| ServerProfileSummary {
+                    id: p.id,
+                    name: p.name,
+                    is_admin: p.is_admin,
+                })
+                .collect(),
             keys: raw
                 .keys
                 .into_iter()
@@ -278,11 +329,19 @@ pub extern "C" fn ef_set_server_info(ptr: *const u8, len: usize) {
                     id: k.id,
                     name: k.name,
                     prefix: k.prefix,
+                    profile: k.profile,
+                    client: k.client,
                     created_at: k.created_at,
                     last_used: k.last_used,
+                    expires_at: k.expires_at,
+                    state: if k.state.is_empty() { "active".into() } else { k.state },
                 })
                 .collect(),
             last_created_key: raw.last_created_key,
+            last_created_qr: raw.last_created_qr,
+            last_created_browser_url: raw.last_created_browser_url,
+            last_created_key_name: raw.last_created_key_name,
+            last_created_key_profile: raw.last_created_key_profile,
             scrape_status: raw.scrape_status,
             has_igdb: raw.has_igdb,
             has_sgdb: raw.has_sgdb,

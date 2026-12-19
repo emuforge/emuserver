@@ -146,13 +146,54 @@ fn init_db(path: &Path) -> Result<Connection, String> {
     Ok(conn)
 }
 
-fn check_auth(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
+fn check_auth(state: &AppState, headers: &HeaderMap) -> Result<auth::AuthIdentity, Response> {
     let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if auth::is_authorized(&db, &state.root_key_hash, headers, now_secs()) {
-        Ok(())
+    auth::auth_identity(&db, &state.root_key_hash, headers, now_secs()).ok_or_else(|| {
+        (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "unauthorized" })))
+            .into_response()
+    })
+}
+
+fn check_admin(state: &AppState, headers: &HeaderMap) -> Result<auth::AuthIdentity, Response> {
+    let ident = check_auth(state, headers)?;
+    if ident.is_admin {
+        Ok(ident)
     } else {
-        Err((StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "unauthorized" })))
+        Err((StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "admin required" })))
             .into_response())
+    }
+}
+
+fn public_url_for(headers: &HeaderMap) -> String {
+    if let Ok(env_url) = std::env::var("EMUSERVER_PUBLIC_URL") {
+        let trimmed = env_url.trim().trim_end_matches('/');
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    let proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .filter(|s| *s == "http" || *s == "https")
+        .unwrap_or("http");
+    let host = headers
+        .get("x-forwarded-host")
+        .or_else(|| headers.get(header::HOST))
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("127.0.0.1:8080");
+    format!("{proto}://{host}")
+}
+
+fn settings_kv_key(profile_id: &str) -> String {
+    if profile_id == "admin" || profile_id.is_empty() {
+        "settings".into()
+    } else {
+        format!("settings:{profile_id}")
     }
 }
 
@@ -179,29 +220,55 @@ struct LoginReq {
 }
 
 async fn api_me(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let ok = {
+    let ident = {
         let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        auth::is_authorized(&db, &state.root_key_hash, &headers, now_secs())
+        auth::auth_identity(&db, &state.root_key_hash, &headers, now_secs())
     };
-    Json(serde_json::json!({
-        "authenticated": ok,
-        "user": if ok { Some("admin") } else { None::<&str> }
-    }))
-    .into_response()
+    match ident {
+        Some(i) => Json(serde_json::json!({
+            "authenticated": true,
+            "user": i.profile_name,
+            "profile_id": i.profile_id,
+            "is_admin": i.is_admin,
+        }))
+        .into_response(),
+        None => Json(serde_json::json!({
+            "authenticated": false,
+            "user": None::<&str>,
+            "profile_id": None::<&str>,
+            "is_admin": false,
+        }))
+        .into_response(),
+    }
 }
 
 async fn api_login(
     State(state): State<Arc<AppState>>,
     Json(req): Json<LoginReq>,
 ) -> Response {
-    let candidate_hash = auth::sha256_hex(req.key.trim().as_bytes());
-    if !auth::constant_time_eq(candidate_hash.as_bytes(), state.root_key_hash.as_bytes()) {
+    let raw = req.key.trim();
+    let cleaned = raw.split('@').next().unwrap_or(raw).trim();
+    let candidate_hash = auth::sha256_hex(cleaned.as_bytes());
+    let (profile_id, profile_name, is_admin) = if auth::constant_time_eq(candidate_hash.as_bytes(), state.root_key_hash.as_bytes()) {
+        let name = {
+            let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            admin::profile_name(&db, "admin")
+        };
+        ("admin".to_owned(), name, true)
+    } else if cleaned.starts_with("efk_") {
+        let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(ident) = admin::verify_api_key(&db, cleaned, now_secs()) else {
+            return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "invalid or expired key" })))
+                .into_response();
+        };
+        (ident.profile_id, ident.profile_name, ident.is_admin)
+    } else {
         return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "invalid key" })))
             .into_response();
-    }
+    };
     let token = {
         let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        match auth::create_session(&db, now_secs()) {
+        match auth::create_session(&db, &profile_id, is_admin, now_secs()) {
             Ok(t) => t,
             Err(e) => {
                 return (
@@ -212,7 +279,13 @@ async fn api_login(
             }
         }
     };
-    let mut resp = Json(serde_json::json!({ "ok": true, "user": "admin" })).into_response();
+    let mut resp = Json(serde_json::json!({
+        "ok": true,
+        "user": profile_name,
+        "profile_id": profile_id,
+        "is_admin": is_admin,
+    }))
+    .into_response();
     if let Ok(val) = HeaderValue::from_str(&auth::session_cookie_header(&token)) {
         resp.headers_mut().insert(header::SET_COOKIE, val);
     }
@@ -435,12 +508,13 @@ async fn api_list_saves(
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers) {
-        return resp;
-    }
+    let ident = match check_auth(&state, &headers) {
+        Ok(i) => i,
+        Err(resp) => return resp,
+    };
     let res = {
         let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        saves::list_versions(&db, &id)
+        saves::list_versions(&db, &ident.profile_id, &id)
     };
     match res {
         Ok(list) => Json(list).into_response(),
@@ -458,13 +532,14 @@ async fn api_save_latest(
     AxumPath(id): AxumPath<String>,
     Query(q): Query<SaveQuery>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers) {
-        return resp;
-    }
+    let ident = match check_auth(&state, &headers) {
+        Ok(i) => i,
+        Err(resp) => return resp,
+    };
     let kind = q.kind.as_deref().unwrap_or("battery");
     let found = {
         let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        saves::read_latest(&db, &state.saves_dir, &id, kind)
+        saves::read_latest(&db, &state.saves_dir, &ident.profile_id, &id, kind)
     };
     let Some((meta, bytes)) = found else {
         return (StatusCode::NOT_FOUND, "no save found").into_response();
@@ -483,12 +558,13 @@ async fn api_save_version(
     headers: HeaderMap,
     AxumPath((id, version_id)): AxumPath<(String, i64)>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers) {
-        return resp;
-    }
+    let ident = match check_auth(&state, &headers) {
+        Ok(i) => i,
+        Err(resp) => return resp,
+    };
     let found = {
         let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        saves::read_version(&db, &state.saves_dir, &id, version_id)
+        saves::read_version(&db, &state.saves_dir, &ident.profile_id, &id, version_id)
     };
     let Some((_, bytes)) = found else {
         return (StatusCode::NOT_FOUND, "save version not found").into_response();
@@ -506,14 +582,15 @@ async fn api_upload_save(
     Query(q): Query<SaveQuery>,
     body: Bytes,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers) {
-        return resp;
-    }
+    let ident = match check_auth(&state, &headers) {
+        Ok(i) => i,
+        Err(resp) => return resp,
+    };
     let kind = q.kind.as_deref().unwrap_or("battery");
     let note = q.note.as_deref().unwrap_or("");
     let res = {
         let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        saves::store_version(&db, &state.saves_dir, &id, kind, note, &body, now_secs())
+        saves::store_version(&db, &state.saves_dir, &ident.profile_id, &id, kind, note, &body, now_secs())
     };
     match res {
         Ok(ver) => (StatusCode::CREATED, Json(ver)).into_response(),
@@ -530,12 +607,13 @@ async fn api_delete_save(
     headers: HeaderMap,
     AxumPath((id, version_id)): AxumPath<(String, i64)>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers) {
-        return resp;
-    }
+    let ident = match check_auth(&state, &headers) {
+        Ok(i) => i,
+        Err(resp) => return resp,
+    };
     let ok = {
         let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        saves::delete_version(&db, &state.saves_dir, &id, version_id)
+        saves::delete_version(&db, &state.saves_dir, &ident.profile_id, &id, version_id)
     };
     if ok {
         Json(serde_json::json!({ "ok": true })).into_response()
@@ -572,29 +650,112 @@ fn mime_for(path: &Path) -> &'static str {
 }
 
 async fn api_server_info(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if let Err(resp) = check_auth(&state, &headers) {
-        return resp;
-    }
+    let ident = match check_auth(&state, &headers) {
+        Ok(i) => i,
+        Err(resp) => return resp,
+    };
     let cores = scan::scan_wasm_cores(&state.cores_dir).len();
-    let (games, folders, keys) = {
+    let now = now_secs();
+    let (games, folders, keys, profiles) = {
         let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let n = db.query_row("SELECT COUNT(*) FROM games", [], |r| r.get::<_, i64>(0))
             .map_or(0, |n| n as usize);
-        (n, admin::list_folders(&db), admin::list_keys(&db))
+        let folders = if ident.is_admin { admin::list_folders(&db) } else { Vec::new() };
+        let keys = if ident.is_admin { admin::list_keys(&db, now) } else { Vec::new() };
+        let profiles = admin::list_profiles(&db);
+        (n, folders, keys, profiles)
     };
     let creds = frontend::meta::creds::Credentials::read(&state.data_dir);
     let scrape_status = state.scrape_status.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
     Json(serde_json::json!({
         "version": env!("CARGO_PKG_VERSION"),
+        "public_url": public_url_for(&headers),
+        "current_profile": ident.profile_id,
+        "current_profile_name": ident.profile_name,
+        "is_admin": ident.is_admin,
         "games": games,
         "cores": cores,
         "folders": folders.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+        "profiles": profiles,
         "keys": keys,
         "has_igdb": !creds.igdb_client_id.is_empty() && !creds.igdb_client_secret.is_empty(),
         "has_sgdb": !creds.steamgriddb_api_key.is_empty(),
         "scrape_status": scrape_status,
     }))
     .into_response()
+}
+
+#[derive(Deserialize)]
+struct ProfileCreateReq {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct ProfileSwitchReq {
+    id: String,
+}
+
+async fn api_server_list_profiles(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(resp) = check_auth(&state, &headers) {
+        return resp;
+    }
+    let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    Json(admin::list_profiles(&db)).into_response()
+}
+
+async fn api_server_create_profile(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<ProfileCreateReq>,
+) -> Response {
+    if let Err(resp) = check_admin(&state, &headers) {
+        return resp;
+    }
+    let res = {
+        let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        admin::create_profile(&db, &req.name, now_secs())
+    };
+    match res {
+        Ok(p) => (StatusCode::CREATED, Json(p)).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_server_delete_profile(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if let Err(resp) = check_admin(&state, &headers) {
+        return resp;
+    }
+    let ok = {
+        let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        admin::delete_profile(&db, &id)
+    };
+    Json(serde_json::json!({ "ok": ok })).into_response()
+}
+
+async fn api_server_switch_profile(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<ProfileSwitchReq>,
+) -> Response {
+    let ident = match check_admin(&state, &headers) {
+        Ok(i) => i,
+        Err(resp) => return resp,
+    };
+    let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((name, _)) = admin::profile_role(&db, &req.id) else {
+        return (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "profile not found" })))
+            .into_response();
+    };
+    if let Some(tok) = ident.session_token {
+        let ok = auth::switch_session_profile(&db, &tok, &req.id);
+        return Json(serde_json::json!({ "ok": ok, "profile_id": req.id, "name": name })).into_response();
+    }
+    Json(serde_json::json!({ "ok": false, "error": "profile switching requires a browser session" }))
+        .into_response()
 }
 
 #[derive(Deserialize)]
@@ -607,7 +768,7 @@ async fn api_server_add_folder(
     headers: HeaderMap,
     Json(req): Json<FolderReq>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers) {
+    if let Err(resp) = check_admin(&state, &headers) {
         return resp;
     }
     let cores = core_ids(&state.cores_dir);
@@ -630,7 +791,7 @@ async fn api_server_remove_folder(
     headers: HeaderMap,
     Json(req): Json<FolderReq>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers) {
+    if let Err(resp) = check_admin(&state, &headers) {
         return resp;
     }
     let cores = core_ids(&state.cores_dir);
@@ -647,6 +808,12 @@ async fn api_server_remove_folder(
 #[derive(Deserialize)]
 struct CreateKeyReq {
     name: String,
+    #[serde(default)]
+    profile_id: Option<String>,
+    #[serde(default)]
+    client: Option<String>,
+    #[serde(default)]
+    expires_days: Option<i64>,
 }
 
 async fn api_server_create_key(
@@ -654,15 +821,33 @@ async fn api_server_create_key(
     headers: HeaderMap,
     Json(req): Json<CreateKeyReq>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers) {
-        return resp;
-    }
+    let ident = match check_admin(&state, &headers) {
+        Ok(i) => i,
+        Err(resp) => return resp,
+    };
+    let target_profile = req.profile_id.unwrap_or(ident.profile_id);
+    let client = req.client.unwrap_or_default();
     let res = {
         let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        admin::create_key(&db, &req.name, now_secs())
+        admin::create_key(&db, &req.name, &target_profile, &client, req.expires_days, now_secs())
     };
+    let public_url = public_url_for(&headers);
     match res {
-        Ok((info, key)) => (StatusCode::CREATED, Json(serde_json::json!({ "info": info, "key": key }))).into_response(),
+        Ok((info, key)) => {
+            let pairing_string = frontend::qr::build_sealskin_pairing(&key, &public_url);
+            let browser_url = frontend::qr::build_browser_link(&public_url, &key);
+            (
+                StatusCode::CREATED,
+                Json(serde_json::json!({
+                    "info": info,
+                    "key": key,
+                    "pairing_string": pairing_string,
+                    "browser_url": browser_url,
+                    "public_url": public_url,
+                })),
+            )
+                .into_response()
+        }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e }))).into_response(),
     }
 }
@@ -672,7 +857,7 @@ async fn api_server_revoke_key(
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers) {
+    if let Err(resp) = check_admin(&state, &headers) {
         return resp;
     }
     let ok = {
@@ -694,7 +879,7 @@ async fn api_meta_creds(
     headers: HeaderMap,
     Json(req): Json<CredsReq>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers) {
+    if let Err(resp) = check_admin(&state, &headers) {
         return resp;
     }
     let mut creds = frontend::meta::creds::Credentials::read(&state.data_dir);
@@ -726,7 +911,7 @@ async fn api_meta_scrape(
     headers: HeaderMap,
     Json(req): Json<ScrapeReq>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers) {
+    if let Err(resp) = check_admin(&state, &headers) {
         return resp;
     }
     let cores = core_ids(&state.cores_dir);
@@ -780,7 +965,7 @@ async fn api_meta_test_igdb(
     headers: HeaderMap,
     Json(req): Json<TestIgdbReq>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers) {
+    if let Err(resp) = check_admin(&state, &headers) {
         return resp;
     }
     {
@@ -813,7 +998,7 @@ async fn api_meta_test_sgdb(
     headers: HeaderMap,
     Json(req): Json<TestSgdbReq>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers) {
+    if let Err(resp) = check_admin(&state, &headers) {
         return resp;
     }
     {
@@ -885,12 +1070,14 @@ async fn api_meta_status(State(state): State<Arc<AppState>>, headers: HeaderMap)
 }
 
 async fn api_get_settings(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if let Err(resp) = check_auth(&state, &headers) {
-        return resp;
-    }
+    let ident = match check_auth(&state, &headers) {
+        Ok(i) => i,
+        Err(resp) => return resp,
+    };
+    let kv_key = settings_kv_key(&ident.profile_id);
     let text: String = {
         let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        db.query_row("SELECT value FROM kv WHERE key = 'settings'", [], |r| r.get(0))
+        db.query_row("SELECT value FROM kv WHERE key = ?1", rusqlite::params![kv_key], |r| r.get(0))
             .unwrap_or_default()
     };
     Json(serde_json::json!({ "text": text })).into_response()
@@ -906,14 +1093,16 @@ async fn api_put_settings(
     headers: HeaderMap,
     Json(req): Json<SettingsReq>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers) {
-        return resp;
-    }
+    let ident = match check_auth(&state, &headers) {
+        Ok(i) => i,
+        Err(resp) => return resp,
+    };
+    let kv_key = settings_kv_key(&ident.profile_id);
     let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let _ = db.execute(
-        "INSERT INTO kv (key, value) VALUES ('settings', ?1)
-         ON CONFLICT(key) DO UPDATE SET value = ?1",
-        rusqlite::params![req.text],
+        "INSERT INTO kv (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = ?2",
+        rusqlite::params![kv_key, req.text],
     );
     Json(serde_json::json!({ "ok": true })).into_response()
 }
@@ -1028,7 +1217,7 @@ async fn main() {
 
     let db_path = data_dir.join("emuserver.sqlite");
     let conn = init_db(&db_path).expect("database initialization failed");
-    admin::init_tables(&conn).expect("admin table initialization failed");
+    admin::init_tables(&conn, now_secs()).expect("admin table initialization failed");
     admin::seed_folders_if_empty(&conn, &roms_dirs, now_secs());
     let active_roms_dirs = admin::list_folders(&conn);
     for root in &active_roms_dirs {
@@ -1086,6 +1275,9 @@ async fn main() {
         .route("/api/games/{id}/saves/{version_id}", get(api_save_version).delete(api_delete_save))
         .route("/api/library/rescan", post(api_rescan))
         .route("/api/server/info", get(api_server_info))
+        .route("/api/server/profiles", get(api_server_list_profiles).post(api_server_create_profile))
+        .route("/api/server/profiles/switch", post(api_server_switch_profile))
+        .route("/api/server/profiles/{id}", axum::routing::delete(api_server_delete_profile))
         .route("/api/server/folders", post(api_server_add_folder).delete(api_server_remove_folder))
         .route("/api/server/keys", post(api_server_create_key))
         .route("/api/server/keys/{id}", axum::routing::delete(api_server_revoke_key))

@@ -70,17 +70,43 @@ pub fn load_or_create_root_key(data_dir: &Path) -> Result<(String, bool), String
     Ok((key, true))
 }
 
+/// Authenticated caller identity (root key, cookie session, or scoped `efk_` app key).
+#[derive(Clone, Debug)]
+pub struct AuthIdentity {
+    pub profile_id: String,
+    pub profile_name: String,
+    pub is_admin: bool,
+    pub key_id: Option<String>,
+    pub session_token: Option<String>,
+}
+
 /// Creates a new session row storing only the SHA-256 hash of the returned token.
-pub fn create_session(conn: &Connection, now_secs: i64) -> Result<String, String> {
+pub fn create_session(
+    conn: &Connection,
+    profile_id: &str,
+    is_admin: bool,
+    now_secs: i64,
+) -> Result<String, String> {
     let token = random_hex(32)?;
     let hash = sha256_hex(token.as_bytes());
     let expires = now_secs + 60 * 60 * 24 * 30;
     conn.execute(
-        "INSERT INTO sessions (token_hash, user_name, created_at, expires_at) VALUES (?1, ?2, ?3, ?4)",
-        params![hash, "admin", now_secs, expires],
+        "INSERT INTO sessions (token_hash, user_name, profile_id, is_admin, created_at, expires_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![hash, profile_id, profile_id, i64::from(is_admin), now_secs, expires],
     )
     .map_err(|e| format!("insert session: {e}"))?;
     Ok(token)
+}
+
+/// Updates the active profile bound to a browser session cookie (admin sessions only).
+pub fn switch_session_profile(conn: &Connection, token: &str, profile_id: &str) -> bool {
+    let hash = sha256_hex(token.as_bytes());
+    conn.execute(
+        "UPDATE sessions SET profile_id = ?1, user_name = ?1 WHERE token_hash = ?2 AND is_admin = 1",
+        params![profile_id, hash],
+    )
+    .map_or(false, |n| n > 0)
 }
 
 /// Deletes a session token hash if present.
@@ -89,15 +115,25 @@ pub fn delete_session(conn: &Connection, token: &str) {
     let _ = conn.execute("DELETE FROM sessions WHERE token_hash = ?1", params![hash]);
 }
 
-/// Checks whether a session token exists and is unexpired.
-pub fn valid_session(conn: &Connection, token: &str, now_secs: i64) -> bool {
+/// Resolves a valid session cookie into its [`AuthIdentity`].
+pub fn session_identity(conn: &Connection, token: &str, now_secs: i64) -> Option<AuthIdentity> {
     let hash = sha256_hex(token.as_bytes());
-    conn.query_row(
-        "SELECT 1 FROM sessions WHERE token_hash = ?1 AND expires_at > ?2",
-        params![hash, now_secs],
-        |_| Ok(()),
-    )
-    .is_ok()
+    let (profile_id, is_admin): (String, i64) = conn
+        .query_row(
+            "SELECT COALESCE(profile_id, 'admin'), COALESCE(is_admin, 1)
+             FROM sessions WHERE token_hash = ?1 AND expires_at > ?2",
+            params![hash, now_secs],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .ok()?;
+    let profile_name = crate::admin::profile_name(conn, &profile_id);
+    Some(AuthIdentity {
+        profile_id,
+        profile_name,
+        is_admin: is_admin != 0,
+        key_id: None,
+        session_token: Some(token.to_owned()),
+    })
 }
 
 /// Extracts the session cookie or bearer token from HTTP request headers.
@@ -124,19 +160,29 @@ pub fn extract_token(headers: &HeaderMap) -> Option<String> {
     None
 }
 
-/// Checks if incoming headers carry the root key, an active `efk_` app key, or a valid session.
-pub fn is_authorized(conn: &Connection, root_key_hash: &str, headers: &HeaderMap, now_secs: i64) -> bool {
-    let Some(token) = extract_token(headers) else {
-        return false;
-    };
+/// Resolves incoming headers into an [`AuthIdentity`] (root key, `efk_` app key, or session).
+pub fn auth_identity(
+    conn: &Connection,
+    root_key_hash: &str,
+    headers: &HeaderMap,
+    now_secs: i64,
+) -> Option<AuthIdentity> {
+    let raw_token = extract_token(headers)?;
+    let token = raw_token.split('@').next().unwrap_or(&raw_token).trim();
     let hash = sha256_hex(token.as_bytes());
     if constant_time_eq(hash.as_bytes(), root_key_hash.as_bytes()) {
-        return true;
+        return Some(AuthIdentity {
+            profile_id: "admin".into(),
+            profile_name: crate::admin::profile_name(conn, "admin"),
+            is_admin: true,
+            key_id: None,
+            session_token: None,
+        });
     }
     if token.starts_with("efk_") {
-        return crate::admin::verify_api_key(conn, &token, now_secs);
+        return crate::admin::verify_api_key(conn, token, now_secs);
     }
-    valid_session(conn, &token, now_secs)
+    session_identity(conn, token, now_secs)
 }
 
 /// Returns a `Set-Cookie` header value for a session token.
