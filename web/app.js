@@ -1402,7 +1402,7 @@ function attachInputListeners() {
     const { dpr } = viewport();
     const x = e.clientX * dpr;
     const y = e.clientY * dpr;
-    if (!isPaused && ui.ef_drag(0, x, y)) {
+    if (e.button === 0 && ui.ef_drag(0, x, y)) {
       dragging = true;
       feCanvas.setPointerCapture(e.pointerId);
       requestDraw();
