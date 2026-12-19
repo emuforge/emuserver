@@ -238,6 +238,18 @@ fn settings_kv_key(profile_id: &str) -> String {
     }
 }
 
+fn core_settings_kv_key(profile_id: &str, emulator_id: &str) -> Option<String> {
+    let clean: String = emulator_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    if clean.is_empty() || clean != emulator_id {
+        return None;
+    }
+    let prof = if profile_id.is_empty() { "admin" } else { profile_id };
+    Some(format!("core_settings:{prof}:{clean}"))
+}
+
 fn core_ids(cores_dir: &Path) -> HashSet<String> {
     scan::scan_wasm_cores(cores_dir).into_iter().map(|(id, _, _)| id).collect()
 }
@@ -1356,6 +1368,59 @@ async fn api_put_settings(
     Json(serde_json::json!({ "ok": true })).into_response()
 }
 
+async fn api_get_core_settings(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(emulator_id): AxumPath<String>,
+) -> Response {
+    let ident = match check_auth(&state, &headers) {
+        Ok(i) => i,
+        Err(resp) => return resp,
+    };
+    let Some(kv_key) = core_settings_kv_key(&ident.profile_id, &emulator_id) else {
+        return (StatusCode::BAD_REQUEST, "invalid emulator id").into_response();
+    };
+    let raw: String = {
+        let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        db.query_row("SELECT value FROM kv WHERE key = ?1", rusqlite::params![kv_key], |r| r.get(0))
+            .unwrap_or_else(|_| "{}".into())
+    };
+    let values: serde_json::Value =
+        serde_json::from_str(&raw).unwrap_or_else(|_| serde_json::json!({}));
+    Json(serde_json::json!({ "emulator_id": emulator_id, "values": values })).into_response()
+}
+
+#[derive(Deserialize)]
+struct CoreSettingsReq {
+    values: serde_json::Value,
+}
+
+async fn api_put_core_settings(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(emulator_id): AxumPath<String>,
+    Json(req): Json<CoreSettingsReq>,
+) -> Response {
+    let ident = match check_auth(&state, &headers) {
+        Ok(i) => i,
+        Err(resp) => return resp,
+    };
+    let Some(kv_key) = core_settings_kv_key(&ident.profile_id, &emulator_id) else {
+        return (StatusCode::BAD_REQUEST, "invalid emulator id").into_response();
+    };
+    if !req.values.is_object() {
+        return (StatusCode::BAD_REQUEST, "values must be a JSON object").into_response();
+    }
+    let raw = serde_json::to_string(&req.values).unwrap_or_else(|_| "{}".into());
+    let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _ = db.execute(
+        "INSERT INTO kv (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = ?2",
+        rusqlite::params![kv_key, raw],
+    );
+    Json(serde_json::json!({ "ok": true })).into_response()
+}
+
 async fn api_art(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1592,6 +1657,7 @@ async fn main() {
         .route("/api/meta/scrape", post(api_meta_scrape))
         .route("/api/meta/status", get(api_meta_status))
         .route("/api/settings", get(api_get_settings).put(api_put_settings))
+        .route("/api/core-settings/{emulator_id}", get(api_get_core_settings).put(api_put_core_settings))
         .route("/api/hotkeys", get(api_get_hotkeys).put(api_put_hotkeys))
         .route("/api/art/{*key}", get(api_art))
         .route("/", get(serve_index))

@@ -113,6 +113,15 @@ self.onmessage = async (ev) => {
       core.setTime(localSec);
       session = core.open(msg.romBytes, { name: msg.name || "game" });
       session.plug(1);
+      if (msg.coreSettings && typeof msg.coreSettings === "object") {
+        for (const [setting, value] of Object.entries(msg.coreSettings)) {
+          try {
+            session.call({ call: "set", setting, value });
+          } catch {
+            // ignore obsolete or unsupported core option keys
+          }
+        }
+      }
       if (msg.saveBytes && msg.saveBytes.byteLength > 0) {
         try {
           session.loadSaveData(msg.saveBytes);

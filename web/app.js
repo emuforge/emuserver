@@ -64,6 +64,7 @@ let ffHoldPad = false;
 let ffHoldKey = false;
 let activeStateSlot = 0;
 let hotkeysSaveTimer = null;
+let coreSettingsCache = {};
 let blockGameInput = false;
 let worker = null;
 let audioCtx = null;
@@ -569,6 +570,16 @@ async function dispatchPauseAction(raw) {
         appSettings[msg.setting] = msg.value;
         applyAppSetting(msg.setting, msg.value);
       } else {
+        if (activeGame?.emulator_id) {
+          coreSettingsCache[msg.setting] = msg.value;
+          const emuId = activeGame.emulator_id;
+          fetch(`/api/core-settings/${encodeURIComponent(emuId)}`, {
+            method: "PUT",
+            credentials: "same-origin",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ values: coreSettingsCache }),
+          }).catch(() => {});
+        }
         worker?.postMessage({ type: "set_setting", setting: msg.setting, value: msg.value });
       }
       break;
@@ -1283,11 +1294,14 @@ async function startGame(req) {
       progress: 0.9,
       detail: "",
     });
-    const saveRes = await fetch(
-      `/api/games/${encodeURIComponent(req.game_id)}/saves/latest?kind=battery`,
-      { credentials: "same-origin" },
-    );
+    const [saveRes, csRes] = await Promise.all([
+      fetch(`/api/games/${encodeURIComponent(req.game_id)}/saves/latest?kind=battery`, {
+        credentials: "same-origin",
+      }),
+      apiJson(`/api/core-settings/${encodeURIComponent(req.emulator_id)}`).catch(() => ({ values: {} })),
+    ]);
     const saveBytes = saveRes.status === 200 ? await saveRes.arrayBuffer() : null;
+    coreSettingsCache = csRes?.values && typeof csRes.values === "object" ? { ...csRes.values } : {};
 
     setLoading({
       title: req.title,
@@ -1353,7 +1367,10 @@ async function startGame(req) {
     };
     const transfer = [coreBytes, romBytes];
     if (saveBytes) transfer.push(saveBytes);
-    worker.postMessage({ type: "start", coreBytes, romBytes, saveBytes, name: req.title }, transfer);
+    worker.postMessage(
+      { type: "start", coreBytes, romBytes, saveBytes, coreSettings: coreSettingsCache, name: req.title },
+      transfer,
+    );
   } catch (e) {
     exitGame(String(e.message || e));
   }
@@ -1376,6 +1393,7 @@ function exitGame(errText = "") {
     gainNode = null;
   }
   activeGame = null;
+  coreSettingsCache = {};
   isPaused = false;
   isLoading = false;
   fastForward = false;
