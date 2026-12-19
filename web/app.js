@@ -1229,9 +1229,15 @@ function mapUiKey(e) {
   }
 }
 
+// How far each player presses the two triggers, for a game that reads that.
+let triggersHeld = [];
+
 // What each player holds, by the mapping of the app's Controls.
 function computeGameInput() {
   const pads = [...(navigator.getGamepads?.() || [])].filter((p) => p?.connected).map(padState);
+  triggersHeld = pads.map((pad) => pad.triggers);
+  const [left, right] = triggersHeld[0] ?? [0, 0];
+  triggersHeld[0] = [keyHeld.has("KeyQ") ? 1 : left, keyHeld.has("KeyE") ? 1 : right];
   const held = writeUtf8(JSON.stringify({ keys: [...keyHeld], pads }));
   const length = ui.ef_game_input(held.ptr, held.len);
   held.free();
@@ -1254,10 +1260,11 @@ function sendGameInput() {
   // One whose gamepad is gone holds nothing any more.
   while (players.length < lastInputs.length) players.push([0, [0, 0, 0, 0]]);
   players.forEach(([buttons, axes], player) => {
-    const key = `${buttons}:${axes}`;
+    const triggers = (blockGameInput ? null : triggersHeld[player]) ?? [0, 0];
+    const key = `${buttons}:${axes}:${triggers}`;
     if (key === lastInputs[player]) return;
     lastInputs[player] = key;
-    worker.postMessage({ type: "input", player, buttons, axes });
+    worker.postMessage({ type: "input", player, buttons, axes, triggers });
   });
 }
 
@@ -1458,9 +1465,7 @@ function attachInputListeners() {
     });
   };
   gameCanvas.addEventListener("pointerdown", (e) => sendGamePointer(e, e.button === 0, e.button === 2));
-  gameCanvas.addEventListener("pointermove", (e) => {
-    if (e.buttons) sendGamePointer(e, (e.buttons & 1) !== 0, (e.buttons & 2) !== 0);
-  });
+  gameCanvas.addEventListener("pointermove", (e) => sendGamePointer(e, (e.buttons & 1) !== 0, (e.buttons & 2) !== 0));
   gameCanvas.addEventListener("pointerup", (e) => sendGamePointer(e, false, false));
   gameCanvas.addEventListener("contextmenu", (e) => e.preventDefault());
 }

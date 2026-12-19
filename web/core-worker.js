@@ -16,6 +16,9 @@ const TAP = 3;
 const held = new Map();
 let frame = 0;
 
+// The mouse, or a finger on the picture.
+const pointer = { dot: null, buttons: [false, false], until: [0, 0] };
+
 function holdTaps() {
   for (const [player, { buttons, axes, until }] of held) {
     let mask = buttons;
@@ -25,6 +28,8 @@ function holdTaps() {
     }
     session.setInput(player, mask, axes);
   }
+  const { dot, buttons, until } = pointer;
+  session.setPointer(dot, buttons.map((down, i) => down || frame < until[i]));
   frame++;
 }
 
@@ -171,6 +176,7 @@ self.onmessage = async (ev) => {
       const player = msg.player || 0;
       if (!held.has(player) && player > 0) session.plug((1 << (player + 1)) - 1);
       const before = held.get(player) || { buttons: 0, axes: [0, 0, 0, 0], until: new Map() };
+      if (msg.triggers) session.setTriggers(player, msg.triggers);
       const buttons = msg.buttons || 0;
       for (let bits = buttons & ~before.buttons; bits; bits &= bits - 1) before.until.set(bits & -bits, frame + TAP);
       held.set(player, { ...before, buttons, axes: msg.axes || [0, 0, 0, 0] });
@@ -179,7 +185,13 @@ self.onmessage = async (ev) => {
     pictureOut = false;
   } else if (msg.type === "pointer") {
     if (session) {
-      session.setPointer(msg.dot, msg.buttons || [false, false]);
+      pointer.dot = msg.dot;
+      const buttons = msg.buttons || [false, false];
+      // However short a click was, the game sees it for a few frames.
+      buttons.forEach((down, i) => {
+        if (down && !pointer.buttons[i]) pointer.until[i] = frame + TAP;
+      });
+      pointer.buttons = buttons;
     }
   } else if (msg.type === "pause") {
     paused = Boolean(msg.paused);
