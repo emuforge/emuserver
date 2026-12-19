@@ -1,53 +1,210 @@
-# emuserver
+# [emuforge/emuserver](https://github.com/emuforge/emuserver)
 
-Self-hosted Rust server hosting the **real Rust emuforge `frontend`** compiled to WebAssembly
-as a single pane of glass in the browser, serving read-only game folders, `.wasm` emulator cores,
-server-side metadata scraping, household profiles, QR device pairing, and immutable versioned saves.
+[![GitHub Release](https://img.shields.io/github/release/emuforge/emuserver.svg?color=94398d&labelColor=555555&logoColor=ffffff&style=for-the-badge&logo=github)](https://github.com/emuforge/emuserver/releases)
+[![GitHub Package Repository](https://img.shields.io/static/v1.svg?color=94398d&labelColor=555555&logoColor=ffffff&style=for-the-badge&label=emuforge&message=GitHub%20Package&logo=github)](https://github.com/emuforge/emuserver/pkgs/container/emuserver)
 
-## Layout
+emuserver is a home for your own game library. It shows your games with their pictures and facts in
+any browser, plays them there, and keeps your saves and savestates for every device. The
+[emuforge](https://github.com/emuforge/frontend) app pairs with it, and plays the same library with
+its native cores. Discs are read as they are needed, and not downloaded first.
 
-- `server/` - `emuserver` binary (`axum` + `tokio` + bundled `rusqlite` + `frontend::meta::Meta` + `frontend::identify`).
-- `web-ui/` - thin zero-bindgen `cdylib` (`emuserver_web.wasm`) wrapping the full `frontend::front::Front` (`DECK`, `KART`, `FOLIO`, `FORGE-01` shells, `Settings`, `Server` admin, pure-Rust `QR` pairing modal, themed `LoadingView`, and in-canvas `PauseMenu`).
-- `web/` - browser host (`index.html`, `app.js`, `cache.js`, `core-worker.js`, `audio-worklet.js`, `emuforge-wasm.mjs`).
-- `docs/` - architecture, storage schema, API reference, and next-phase roadmap.
+It comes with no games, and its emulators need no BIOS.
 
-## Run
+## Supported Architectures
 
-```sh
-EMUSERVER_ROMS_DIR="$HOME/Roms" \
-EMUSERVER_DATA_DIR="./data" \
-EMUSERVER_CORES_DIR="./cores" \
-EMUSERVER_WEB_DIR="./web" \
-EMUSERVER_BIND="0.0.0.0:8080" \
-./target/release/emuserver
+Pulling `ghcr.io/emuforge/emuserver:latest` gets the right image for your machine. These are the tags:
+
+| Architecture | Available | Tag |
+| :----: | :----: | ---- |
+| x86-64 | ✅ | amd64-\<version tag\> |
+| arm64 | ✅ | arm64v8-\<version tag\> |
+
+## Version Tags
+
+| Tag | Available | Description |
+| :----: | :----: | ---- |
+| latest | ✅ | The last stable release |
+| \<0.0.0\> | ✅ | That release |
+| dev | ✅ | The last commit of `main` |
+| \<commit\> | ✅ | That commit of `main`, by the first seven characters of its name |
+
+## Application Setup
+
+The application can be accessed at:
+
+* https://yourhost:8443/
+
+It makes its own certificate when it first starts, so your browser asks if you trust it.
+
+**The first sign-in** takes the root key, which is in the log of the first start and in
+`/config/root_key`:
+
+```bash
+docker exec emuserver cat /config/root_key
 ```
 
-Optional environment variables:
-- `EMUSERVER_PUBLIC_URL` - explicit origin embedded in QR pairing codes (e.g. `https://emu.home.lan`). Defaults to `X-Forwarded-Proto` + `Host`.
-- `EMUSERVER_CORE_DOWNLOADS` - `off`: the native cores that say what a disc is are not downloaded.
+**Other people and devices** get their own: make a profile for each person in Settings -> Server, and
+a key for each device. A key comes as a QR code, as a link for a browser, and as text for the app. In
+the app, copy that text and choose Settings -> Server -> Pair Server. The app shows the server's
+certificate and asks if you accept it.
 
-On first start, a random root key (`efr_...`) is printed and saved to `./data/root_key` (`0600`).
-Open `http://localhost:8080`, enter the root key (or a scoped `efk_...` / `efk_...@host` pairing key),
-and browse, configure, pair devices, and play directly inside the emuforge frontend.
+### Games
 
-## Build
+`/roms` has a folder for each system, with the names that other front ends use too: `nes`, `snes`,
+`genesis` or `megadrive`, `segacd`, `psx`, `n64`, `gba`, `neogeo`, `arcade` and
+[many more](https://github.com/emuforge/frontend/blob/main/docs/library.md). A disc can have a folder
+of its own in there. The games are only read, and `:ro` makes sure of it.
 
-```sh
-cargo build -p emuserver --release
-cargo build -p emuserver-web --target wasm32-unknown-unknown --release
-cp target/wasm32-unknown-unknown/release/emuserver_web.wasm web/emuserver_web.wasm
+### Your own certificate
+
+Put it in place of the one in `/config/ssl`, as `cert.pem` (with its chain) and `cert.key`. It is used
+within a minute, and after it is renewed too.
+
+### Reverse proxies
+
+A proxy that does not check the certificate can be given `https://emuserver:8443`.
+
+For one that does, or that does the sign-in, there is plain HTTP on port 8000 inside of the container:
+put the proxy in the same Docker network, give it `http://emuserver:8000`, and do not publish that
+port. It has to send `X-Forwarded-Proto` and `Host` (or `X-Forwarded-Host`), as that is the address
+that new keys are for. `EMUSERVER_PUBLIC_URL` sets it by hand.
+
+## Usage
+
+To help you get started creating a container from this image you can either use docker-compose or the
+docker cli.
+
+> [!NOTE]
+> Unless a parameter is flagged as 'optional', it is *mandatory* and a value must be provided.
+
+### docker-compose (recommended, [click here for more info](https://docs.linuxserver.io/general/docker-compose))
+
+```yaml
+---
+services:
+  emuserver:
+    image: ghcr.io/emuforge/emuserver:latest
+    container_name: emuserver
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=Etc/UTC
+    volumes:
+      - /path/to/emuserver/config:/config
+      - /path/to/roms:/roms:ro
+    ports:
+      - 8443:8443
+    restart: unless-stopped
 ```
 
-See [docs/architecture.md](docs/architecture.md) for the full storage layout, API surface, client caching, and roadmap.
+### docker cli ([click here for more info](https://docs.docker.com/engine/reference/commandline/cli/))
 
-## Test
-
-```sh
-cargo test -p emuserver                       # the server over HTTP, and the app's screen against it
-python3 tools/browser-check.py --roms FOLDER  # the page in Chromium (needs Playwright for Python)
+```bash
+docker run -d \
+  --name=emuserver \
+  -e PUID=1000 \
+  -e PGID=1000 \
+  -e TZ=Etc/UTC \
+  -p 8443:8443 \
+  -v /path/to/emuserver/config:/config \
+  -v /path/to/roms:/roms:ro \
+  --restart unless-stopped \
+  ghcr.io/emuforge/emuserver:latest
 ```
 
-`browser-check.py` starts a server of its own with a temporary data folder. It only reads the
-folder of games, and looks nothing up online. The frontend's own tests need the forge next to it:
-`cargo test --lib --config 'patch."https://github.com/emuforge/forge".forge-app.path="../forge/crates/forge-app"'`,
-with a `patch` for each forge crate of its `Cargo.toml`.
+## Parameters
+
+Containers are configured using parameters passed at runtime (such as those above). These parameters
+are separated by a colon and indicate `<external>:<internal>` respectively. For example, `-p 8080:80`
+would expose port `80` from inside the container to be accessible from the host's IP on port `8080`
+outside the container.
+
+| Parameter | Function |
+| :----: | --- |
+| `-p 8443:8443` | The web interface and the app's connection, over HTTPS. |
+| `-e PUID=1000` | for UserID - see below for explanation |
+| `-e PGID=1000` | for GroupID - see below for explanation |
+| `-e TZ=Etc/UTC` | specify a timezone to use, see this [list](https://en.wikipedia.org/wiki/List_of_tz_database_time_zones#List). |
+| `-e EMUSERVER_PUBLIC_URL=` | Optional: the address that keys and QR codes are for, such as `https://games.example.com`. Without it, it is the one that you opened. |
+| `-e EMUSERVER_CORE_DOWNLOADS=` | Optional: `off`, and the emulators are not downloaded from emuforge. Those in `/config/own-cores` are used then. |
+| `-v /config` | Everything that emuserver keeps: settings, people, saves, pictures, its certificate and the emulators that it downloaded. |
+| `-v /roms:ro` | Your games, a folder for each system. They are only read. |
+
+## Environment variables from files (Docker secrets)
+
+You can set any environment variable from a file by using a special prepend `FILE__`.
+
+As an example:
+
+```bash
+-e FILE__MYVAR=/run/secrets/mysecretvariable
+```
+
+Will set the environment variable `MYVAR` based on the contents of the `/run/secrets/mysecretvariable`
+file.
+
+## User / Group Identifiers
+
+When using volumes (`-v` flags), permissions issues can arise between the host OS and the container, we
+avoid this issue by allowing you to specify the user `PUID` and group `PGID`.
+
+Ensure any volume directories on the host are owned by the same user you specify and any permissions
+issues will vanish like magic. That user has to be able to read your games.
+
+To find yours use `id your_user`:
+
+```text
+uid=1000(your_user) gid=1000(your_user) groups=1000(your_user)
+```
+
+## Support Info
+
+* Shell access whilst the container is running:
+
+    ```bash
+    docker exec -it emuserver /bin/bash
+    ```
+
+* To monitor the logs of the container in realtime:
+
+    ```bash
+    docker logs -f emuserver
+    ```
+
+* Container version number:
+
+    ```bash
+    docker inspect -f '{{ index .Config.Labels "build_version" }}' emuserver
+    ```
+
+## Updating Info
+
+Your saves and settings are in `/config`, and stay there when the container is replaced.
+
+### Via Docker Compose
+
+```bash
+docker-compose pull emuserver
+docker-compose up -d emuserver
+docker image prune
+```
+
+### Via Docker Run
+
+```bash
+docker pull ghcr.io/emuforge/emuserver:latest
+docker stop emuserver
+docker rm emuserver
+```
+
+Recreate it with the same docker run parameters as above, and remove the old image with
+`docker image prune`.
+
+## Building locally
+
+[docs/development.md](docs/development.md) says how to build the program, the page and the image, and
+how to test them. [docs/architecture.md](docs/architecture.md) says how it works, and
+[docs/releases.md](docs/releases.md) what is new.
+
+emuserver is under the [MPL-2.0](COPYING). Its container is based on an image of
+[LinuxServer.io](https://linuxserver.io).

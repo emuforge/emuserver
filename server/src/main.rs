@@ -159,7 +159,7 @@ fn public_url_for(headers: &HeaderMap) -> String {
         .and_then(|s| s.split(',').next())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("127.0.0.1:8080");
+        .unwrap_or("127.0.0.1:8000");
     format!("{proto}://{host}")
 }
 
@@ -1456,10 +1456,9 @@ async fn main() {
     let _ = log::set_logger(&LOGGER);
     log::set_max_level(log::LevelFilter::Info);
     let bind: SocketAddr = std::env::var("EMUSERVER_BIND")
-        .unwrap_or_else(|_| "0.0.0.0:8080".into())
+        .unwrap_or_else(|_| "0.0.0.0:8000".into())
         .parse()
         .expect("invalid EMUSERVER_BIND");
-    let port = bind.port();
     let secure = std::env::var("EMUSERVER_HTTPS_BIND").ok().filter(|bind| !bind.is_empty()).map(|bind| {
         let bind: SocketAddr = bind.parse().expect("invalid EMUSERVER_HTTPS_BIND");
         let cert = env_path("EMUSERVER_CERT", "./cert.pem");
@@ -1574,7 +1573,7 @@ async fn main() {
         .with_state(state);
 
     if let Some((bind, cert, key)) = secure {
-        tokio::spawn(serve_secure(app.clone(), bind, port, cert, key));
+        tokio::spawn(serve_secure(app.clone(), bind, cert, key));
     }
     let listener = tokio::net::TcpListener::bind(bind).await.expect("failed to bind");
     tokio::select! {
@@ -1598,32 +1597,76 @@ async fn told_to_stop() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-/// **The same over HTTPS**, which browsers want for gamepads, low-delay sound and streamed video. An
-/// app that pairs here is given the plain address, as it does not trust a certificate that the
-/// server made for itself.
-async fn serve_secure(app: Router, bind: SocketAddr, plain: u16, cert: PathBuf, key: PathBuf) {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let config = match axum_server::tls_rustls::RustlsConfig::from_pem_file(&cert, &key).await {
-        Ok(config) => config,
+/// HTTPS with a certificate and its key. Any certificate that fits the key will do, also one of X.509
+/// version 1, which the library itself would not take.
+fn certificate(cert: &Path, key: &Path) -> Result<Arc<rustls::ServerConfig>, String> {
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+    #[expect(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let chain = CertificateDer::pem_file_iter(cert)
+        .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+        .map_err(|e| e.to_string())?;
+    if chain.is_empty() {
+        return Err("there is no certificate".into());
+    }
+    let key = PrivateKeyDer::from_pem_file(key).map_err(|e| e.to_string())?;
+    let key = provider.key_provider.load_private_key(key).map_err(|e| e.to_string())?;
+    let pair = rustls::sign::CertifiedKey::new(chain, key);
+    if let Err(e @ rustls::Error::InconsistentKeys(rustls::InconsistentKeys::KeyMismatch)) =
+        pair.keys_match()
+    {
+        return Err(e.to_string());
+    }
+    let mut config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(pair)));
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(Arc::new(config))
+}
+
+/// **The same over HTTPS**, which browsers want for gamepads, low-delay sound and streamed video. A
+/// certificate that is replaced is taken within a minute.
+async fn serve_secure(app: Router, bind: SocketAddr, cert: PathBuf, key: PathBuf) {
+    let config = match certificate(&cert, &key) {
+        Ok(config) => axum_server::tls_rustls::RustlsConfig::from_config(config),
         Err(e) => {
             eprintln!("no HTTPS: {} and {}: {e}", cert.display(), key.display());
             return;
         }
     };
+    let files = (cert.clone(), key.clone());
+    let (current, changed) = (config.clone(), move || {
+        let time = |path: &PathBuf| path.metadata().and_then(|m| m.modified()).ok();
+        (time(&cert), time(&key))
+    });
+    let mut known = changed();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            let now = changed();
+            if now == known {
+                continue;
+            }
+            match certificate(&files.0, &files.1) {
+                Ok(config) => {
+                    current.reload_from_config(config);
+                    known = now;
+                }
+                Err(e) => eprintln!("the certificate of before is kept: {e}"),
+            }
+        }
+    });
     let app = app.layer(axum::middleware::from_fn(
         move |mut request: axum::extract::Request, next: axum::middleware::Next| {
-            let (uri, headers) = (request.uri(), request.headers());
-            let host = (uri.host().map(str::to_owned)).or_else(|| {
-                let host = headers.get(header::HOST)?.to_str().ok()?;
-                Some(host.rsplit_once(':').map_or(host, |(name, _)| name).to_owned())
-            });
-            if !headers.contains_key("x-forwarded-host")
-                && let Some(host) = host
-                && let Ok(host) = HeaderValue::from_str(&format!("{host}:{plain}"))
-            {
-                request.headers_mut().insert("x-forwarded-host", host);
-                request.headers_mut().insert("x-forwarded-proto", HeaderValue::from_static("http"));
+            // HTTP/2 has the host in the address.
+            let host = request.uri().authority().map(|host| HeaderValue::from_str(host.as_str()));
+            let headers = request.headers_mut();
+            if let Some(Ok(host)) = host {
+                headers.entry(header::HOST).or_insert(host);
             }
+            headers.entry("x-forwarded-proto").or_insert(HeaderValue::from_static("https"));
             next.run(request)
         },
     ));

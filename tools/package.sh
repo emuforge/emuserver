@@ -22,7 +22,7 @@ RUSTFLAGS="-C target-feature=+simd128" CARGO_PROFILE_RELEASE_PANIC=abort \
 stage=$(mktemp -d)
 trap 'rm -rf "${stage:?}"' EXIT
 mkdir -p "$stage/emuserver/web" dist
-cp "$target/release/emuserver" LICENSE README.md "$stage/emuserver/"
+cp "$target/release/emuserver" COPYING README.md "$stage/emuserver/"
 cp web/*.js web/*.html ../forge/crates/forge-wasm/js/emuforge-wasm.mjs "$stage/emuserver/web/"
 page="$target/wasm32-unknown-unknown/release/emuserver_web.wasm"
 if command -v wasm-opt > /dev/null; then

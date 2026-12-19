@@ -962,12 +962,14 @@ dependencies = [
  "png 0.18.1",
  "resvg",
  "rusqlite",
+ "rustls",
  "serde",
  "serde_json",
  "sha1",
  "sha2",
  "toml",
  "ureq",
+ "webpki-roots",
  "zune-jpeg",
 ]
 

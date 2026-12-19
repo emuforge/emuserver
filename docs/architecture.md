@@ -23,22 +23,36 @@ Every browser input is forwarded directly to `Front` and running cores:
 | `root_key` | Generated admin root key (`efr_...`, mode `0600`). |
 | `emuserver.sqlite` | `sessions`, `profiles`, `api_keys` (hashed secrets, profile, expiry, last use, revocation), `rom_folders`, `saves` (versions, each with the core and build that wrote it), `play_history`, and `kv` (settings per profile). |
 | `library.sqlite` | The frontend's own library and metadata, as in the app: what each file is, and what is known of each game. |
+| `web-cores/`, `cores/` | Downloaded cores: for browsers, and the native ones that say what a disc is. |
 | `pictures/` | Downloaded and resized artwork served via `/api/art/{key}`. |
 | `saves/<profile>/<system>-<game>/` | Battery saves and states. A game is known by what is in it, so its saves stay with it when its file is renamed or moved. |
 
 Game files under configured ROM folders are strictly read-only and never modified, moved, or deleted.
 
-## Client Cache (`web/cache.js`)
+## Cores for browsers
 
-The browser host caches downloads in three versioned Cache API buckets:
-- `emuserver-cores-v1` - keyed by `/api/cores/{id}?v={size}`
-- `emuserver-roms-v1` - keyed by `/api/games/{id}/rom?v={size}-{modified}`
-- `emuserver-art-v1` - keyed by `/api/art/{key}`
+The server gets the cores' WebAssembly from the emuforge hub, the first time that a game of theirs is
+there, and looks for newer ones once a day. What only a debugger reads is taken out, and they are kept
+and sent packed. A core in the folder of own cores is used in place of the hub's.
 
-Paired with HTTP `ETag`, `Cache-Control: private, max-age=604800`, and `304 Not Modified` on the
-server, repeat game launches and artwork renders complete immediately without re-downloading.
-Inspect or clear caches from the console via `window.__emuserverCache.getCacheStats()` /
-`window.__emuserverCache.clearAllCaches()`.
+## What a browser keeps
+
+The address of a core, a picture and a game has its version in it, so a browser keeps it for good and
+asks for another address when there is a newer one. The page's own files and its lists are sent packed
+with an `ETag`, and are asked about each time. Cartridges are also kept in the browser's Cache API
+(`web/cache.js`).
+
+## HTTPS
+
+The same application listens twice: for HTTPS, and for plain HTTP, which is for a reverse proxy and
+for development. Keys are made for the address that they were asked for at: the proxy's
+(`X-Forwarded-Proto`, `X-Forwarded-Host`), or the request's.
+
+The app asks about a certificate that nobody vouches for, and keeps its SHA-256 with the server's
+address (`frontend::server_tls`). It sends nothing, the key neither, before the answer.
+
+Over plain HTTP from another computer a browser has no audio worklet. The page plays sound itself then,
+with more delay.
 
 ## Auth, Profiles, and QR Pairing
 
@@ -59,7 +73,7 @@ Inspect or clear caches from the console via `window.__emuserverCache.getCacheSt
 | `GET` | `/api/status` | auth | Server version, counts, and ROM roots. |
 | `GET` | `/api/cache/manifest` | auth | Storage totals for cores, art, saves, metadata DB, and games. |
 | `GET` | `/api/cores` | auth | Available `.wasm` cores and sizes. |
-| `GET` | `/api/cores/{id}` | auth | `.wasm` binary with `ETag`, `304`, COOP/COEP headers. |
+| `GET` | `/api/cores/{id}` | auth | The core, packed; `?v=` is its version, and that address never changes what it has. |
 | `GET` | `/api/games` | auth | Each game's file (`frontend::remote::RemoteGame`): its system, name, size, what it is, and how often this person played it. |
 | `GET` | `/api/events` | auth | Server-sent events: `hello` (the number to ask with), `meta` (what the metadata worker says) and `library` (the list of games is a new one). |
 | `POST` | `/api/meta/ask?client=N` | auth | Asks the metadata worker, as that number. Only an admin may change or look up anything; the others see what is known. |

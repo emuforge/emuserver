@@ -196,3 +196,97 @@ fn server_client_roundtrip_against_live_emuserver() {
     assert!(guest.list_games().is_err());
     admin.delete_profile(&guest_prof.id).expect("delete_profile");
 }
+
+fn openssl(args: &[&str], at: &std::path::Path) {
+    let made = Command::new("openssl").args(args).current_dir(at).output().expect("openssl");
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+}
+
+/// Makes a certificate that nobody vouches for.
+fn own_certificate(at: &std::path::Path) {
+    let args = "req -x509 -newkey rsa:2048 -nodes -days 9 -subj /CN=emuserver -keyout cert.key -out cert.pem";
+    openssl(&args.split(' ').collect::<Vec<_>>(), at);
+}
+
+/// Makes it one of X.509 version 1, which many guides and older tools make: without the version and
+/// without extensions.
+fn of_version_1(at: &std::path::Path) {
+    fn value(der: &[u8]) -> (&[u8], &[u8]) {
+        let (head, len) = match der[1] {
+            0x81 => (3, usize::from(der[2])),
+            0x82 => (4, usize::from(der[2]) << 8 | usize::from(der[3])),
+            short => (2, usize::from(short)),
+        };
+        (&der[head..head + len], &der[head + len..])
+    }
+    let sequence = |of: &[u8]| [&[0x30, 0x82, (of.len() >> 8) as u8, of.len() as u8], of].concat();
+    openssl(&["x509", "-in", "cert.pem", "-outform", "DER", "-out", "cert.der"], at);
+    let der = fs::read(at.join("cert.der")).expect("the certificate");
+    let (told, signature) = value(value(&der).0);
+    let mut kept = Vec::new();
+    let mut rest = told;
+    while !rest.is_empty() {
+        let (_, after) = value(rest);
+        if rest[0] & 0xE0 != 0xA0 {
+            kept.extend_from_slice(&rest[..rest.len() - after.len()]);
+        }
+        rest = after;
+    }
+    fs::write(at.join("cert.der"), sequence(&[&sequence(&kept), signature].concat())).unwrap();
+    openssl(&["x509", "-inform", "DER", "-in", "cert.der", "-out", "cert.pem"], at);
+}
+
+#[test]
+fn a_certificate_of_its_own_is_asked_about_and_then_trusted() {
+    use frontend::server_sync::{Failed, pair, sync};
+    let tmp = TempDir::new("emuserver-tls");
+    let (plain, secure) = (free_port(), free_port());
+    let serve = || {
+        let child = Command::new(env!("CARGO_BIN_EXE_emuserver"))
+            .env("EMUSERVER_BIND", format!("127.0.0.1:{plain}"))
+            .env("EMUSERVER_HTTPS_BIND", format!("127.0.0.1:{secure}"))
+            .env("EMUSERVER_CERT", tmp.0.join("cert.pem"))
+            .env("EMUSERVER_KEY", tmp.0.join("cert.key"))
+            .env("EMUSERVER_CORE_DOWNLOADS", "off")
+            .env("EMUSERVER_DATA_DIR", tmp.0.join("data"))
+            .env("EMUSERVER_ROMS_DIR", tmp.0.join("roms"))
+            .env("EMUSERVER_CORES_DIR", tmp.0.join("cores"))
+            .env("EMUSERVER_WEB_DIR", tmp.0.join("web"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("the server");
+        let guard = ServerGuard(child);
+        wait_for_server(&ServerClient::new(&format!("http://127.0.0.1:{plain}"), ""));
+        let end = Instant::now() + Duration::from_secs(5);
+        while std::net::TcpStream::connect(("127.0.0.1", secure)).is_err() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        guard
+    };
+    let accepted = |failed: Failed, before: bool| match failed {
+        Failed::Certificate { sha256, url, key, changed } => {
+            assert_eq!(changed, before);
+            format!("{key}@{}", frontend::server_tls::with_certificate(&url, &sha256))
+        }
+        Failed::Other(e) => panic!("{e}"),
+    };
+
+    own_certificate(&tmp.0);
+    let first = serve();
+    let key = fs::read_to_string(tmp.0.join("data/root_key")).expect("the key");
+    let text = format!("{}@https://127.0.0.1:{secure}", key.trim());
+    let text = accepted(pair(&text).expect_err("nobody vouches for it"), false);
+    let paired = pair(&text).expect("it was accepted");
+    assert_eq!(paired.name, format!("127.0.0.1:{secure}"));
+    sync(&tmp.0, &paired).expect("the library");
+    drop(first);
+
+    // Another one is asked about again, also one that the TLS library itself does not read.
+    own_certificate(&tmp.0);
+    of_version_1(&tmp.0);
+    let _second = serve();
+    let text = accepted(sync(&tmp.0, &paired).expect_err("it is another one"), true);
+    let paired = pair(&text).expect("it was accepted");
+    sync(&tmp.0, &paired).expect("the library");
+}

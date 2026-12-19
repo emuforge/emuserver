@@ -464,7 +464,7 @@ async function dispatchFrontAction(raw) {
       "Pair emuserver",
       "Paste a sealskin-style pairing string (efk_...@host), emuforge://pair?..., or browser link.",
       "",
-      "efk_...@http://192.168.1.50:8080",
+      "efk_...@https://192.168.1.50:8443",
     );
     if (!raw || !raw.trim()) return;
     const trimmed = raw.trim();
