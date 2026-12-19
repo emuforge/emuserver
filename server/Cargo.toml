@@ -18,6 +18,8 @@ forge-disc = { path = "../../forge/crates/forge-disc" }
 frontend = { path = "../../frontend" }
 futures-core = "0.3"
 getrandom = "0.3"
+forge-zip = { path = "../../forge/crates/forge-zip" }
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 http = "1"
 log = "0.4"
 rusqlite = { version = "0.37", features = ["bundled"] }

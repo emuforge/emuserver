@@ -6,6 +6,8 @@ mod auth;
 mod live;
 mod saves;
 mod shelf;
+mod web;
+mod webcores;
 
 use std::io::SeekFrom;
 use std::net::SocketAddr;
@@ -21,7 +23,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use rusqlite::Connection;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 
@@ -51,7 +53,8 @@ struct AppState {
     db: Mutex<Connection>,
     root_key_hash: String,
     data_dir: PathBuf,
-    cores_dir: PathBuf,
+    web_cores: Arc<webcores::WebCores>,
+    pages: web::Pages,
     saves_dir: PathBuf,
     art_dir: PathBuf,
     web_dir: PathBuf,
@@ -175,20 +178,6 @@ fn core_settings_kv_key(profile_id: &str, emulator_id: &str) -> Option<String> {
 }
 
 /// The `.wasm` cores of the cores folder: each one's id, file and size.
-fn wasm_cores(cores_dir: &Path) -> Vec<(String, PathBuf, u64)> {
-    let Ok(entries) = std::fs::read_dir(cores_dir) else { return Vec::new() };
-    let mut all: Vec<(String, PathBuf, u64)> = entries
-        .flatten()
-        .filter_map(|entry| {
-            let path = entry.path();
-            let id = path.file_name()?.to_str()?.strip_suffix(".wasm")?.to_owned();
-            let meta = std::fs::metadata(&path).ok().filter(|m| m.is_file())?;
-            Some((id, path, meta.len()))
-        })
-        .collect();
-    all.sort();
-    all
-}
 
 fn with_isolation_headers(mut resp: Response) -> Response {
     let h = resp.headers_mut();
@@ -297,7 +286,7 @@ async fn api_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
     if let Err(resp) = check_auth(&state, &headers) {
         return resp;
     }
-    let cores = wasm_cores(&state.cores_dir);
+    let cores = state.web_cores.list();
     let game_count = state.shelf.list().games.len();
     let roms_dirs = admin::list_folders(&state.db());
     Json(serde_json::json!({
@@ -309,22 +298,12 @@ async fn api_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
     .into_response()
 }
 
-#[derive(Serialize)]
-struct CoreInfo {
-    id: String,
-    url: String,
-    size: u64,
-}
-
+/// `GET /api/cores`: the cores that play in a browser, and are ready.
 async fn api_cores(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if let Err(resp) = check_auth(&state, &headers) {
         return resp;
     }
-    let list: Vec<CoreInfo> = wasm_cores(&state.cores_dir)
-        .into_iter()
-        .map(|(id, _, size)| CoreInfo { url: format!("/api/cores/{id}"), id, size })
-        .collect();
-    Json(list).into_response()
+    Json(state.web_cores.list()).into_response()
 }
 
 fn file_etag(path: &Path, size: u64) -> String {
@@ -361,42 +340,45 @@ fn dir_size(dir: &Path) -> (usize, u64) {
     (files, bytes)
 }
 
+/// `GET /api/cores/{id}?v={version}`: a core, packed. With its version in the address, it is kept for
+/// good, as another one has another address.
 async fn api_core_wasm(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
+    Query(q): Query<VersionQuery>,
 ) -> Response {
     if let Err(resp) = check_auth(&state, &headers) {
         return resp;
     }
-    let found = wasm_cores(&state.cores_dir)
-        .into_iter()
-        .find(|(cid, _, _)| cid == &id);
-    let Some((_, path, size)) = found else {
-        return (StatusCode::NOT_FOUND, "core not found").into_response();
+    let Some((core, path)) = state.web_cores.get(&id) else {
+        return not_found("there is no such core");
     };
-    let etag = file_etag(&path, size);
+    let etag = format!("\"{}\"", core.version);
+    let cache = if q.v.as_deref() == Some(&core.version) { FOR_GOOD } else { "no-cache" };
     if if_none_match(&headers, &etag) {
-        let mut resp = StatusCode::NOT_MODIFIED.into_response();
-        if let Ok(v) = HeaderValue::from_str(&etag) {
-            resp.headers_mut().insert(header::ETAG, v);
-        }
-        return with_isolation_headers(resp);
+        return web::not_modified(&etag, cache);
     }
-    let Ok(bytes) = tokio::fs::read(&path).await else {
-        return (StatusCode::NOT_FOUND, "core unreadable").into_response();
+    let Ok(packed) = tokio::fs::read(&path).await else {
+        return not_found("the core cannot be read");
     };
-    let mut resp = (StatusCode::OK, bytes).into_response();
-    let h = resp.headers_mut();
-    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/wasm"));
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=604800"));
-    if let Ok(v) = HeaderValue::from_str(&etag) {
-        h.insert(header::ETAG, v);
-    }
-    if let Ok(len) = HeaderValue::from_str(&size.to_string()) {
-        h.insert(header::CONTENT_LENGTH, len);
-    }
-    with_isolation_headers(resp)
+    let (body, is_packed) = if web::takes_gzip(&headers) {
+        (packed, true)
+    } else {
+        match tokio::task::spawn_blocking(move || webcores::unpack(&packed)).await {
+            Ok(Ok(wasm)) => (wasm, false),
+            _ => return failed("the core cannot be unpacked".into()),
+        }
+    };
+    web::answer(body, is_packed, "application/wasm", &etag, cache)
+}
+
+/// What an address with what it is in it is kept as.
+const FOR_GOOD: &str = "private, max-age=31536000, immutable";
+
+#[derive(Deserialize)]
+struct VersionQuery {
+    v: Option<String>,
 }
 
 async fn api_games(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -416,7 +398,7 @@ async fn api_games(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
             RemoteGame::of(id.clone(), entry, plays, last)
         })
         .collect();
-    Json(games).into_response()
+    web::json(&games, &headers)
 }
 
 fn not_found(what: &str) -> Response {
@@ -461,7 +443,7 @@ async fn api_cache_manifest(State(state): State<Arc<AppState>>, headers: HeaderM
     if let Err(resp) = check_auth(&state, &headers) {
         return resp;
     }
-    let (core_files, core_bytes) = dir_size(&state.cores_dir);
+    let (core_files, core_bytes) = dir_size(&state.data_dir.join("web-cores"));
     let (art_files, art_bytes) = dir_size(&state.art_dir);
     let (save_files, save_bytes) = dir_size(&state.saves_dir);
     let games = state.shelf.list().games.len();
@@ -1055,7 +1037,7 @@ async fn api_server_info(State(state): State<Arc<AppState>>, headers: HeaderMap)
         Ok(i) => i,
         Err(resp) => return resp,
     };
-    let cores = wasm_cores(&state.cores_dir).len();
+    let cores = state.web_cores.list().len();
     let now = now_secs();
     let list = state.shelf.list();
     let (folders, keys, profiles) = {
@@ -1414,36 +1396,31 @@ async fn api_art(
     let mut resp = (StatusCode::OK, bytes).into_response();
     let h = resp.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime_for(&path)));
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=604800"));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static(FOR_GOOD));
     if let Ok(v) = HeaderValue::from_str(&etag) {
         h.insert(header::ETAG, v);
     }
     with_isolation_headers(resp)
 }
 
-async fn serve_index(State(state): State<Arc<AppState>>) -> Response {
-    serve_web_file(&state.web_dir, "index.html").await
+async fn serve_index(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    serve_web_file(&state, "index.html", &headers).await
 }
 
 async fn serve_static(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     AxumPath(path): AxumPath<String>,
 ) -> Response {
-    serve_web_file(&state.web_dir, &path).await
+    serve_web_file(&state, &path, &headers).await
 }
 
-async fn serve_web_file(web_dir: &Path, req_path: &str) -> Response {
+async fn serve_web_file(state: &AppState, req_path: &str, headers: &HeaderMap) -> Response {
     let target = if req_path.is_empty() { "index.html" } else { req_path };
-    let Some(path) = safe_join(web_dir, target) else {
+    let Some(path) = safe_join(&state.web_dir, target) else {
         return (StatusCode::BAD_REQUEST, "invalid path").into_response();
     };
-    let Ok(bytes) = tokio::fs::read(&path).await else {
-        return (StatusCode::NOT_FOUND, "not found").into_response();
-    };
-    let mut resp = (StatusCode::OK, bytes).into_response();
-    resp.headers_mut()
-        .insert(header::CONTENT_TYPE, HeaderValue::from_static(mime_for(&path)));
-    with_isolation_headers(resp)
+    state.pages.file(&path, mime_for(&path), headers).await
 }
 
 fn env_path(name: &str, default: &str) -> PathBuf {
@@ -1502,7 +1479,13 @@ async fn main() {
     let loaded = frontend::cores::load_installed(&data_dir);
     let online = std::env::var("EMUSERVER_CORE_DOWNLOADS").map_or(true, |v| v.trim() != "off");
     let cores = online.then(|| frontend::cores::CoreUpdater::new(data_dir.clone()));
-    let shelf = shelf::Shelf::open(&library, active_roms_dirs.clone(), cores, move || {
+    let came = live.clone();
+    let web_cores = Arc::new(webcores::WebCores::open(&data_dir, &cores_dir, online, move || {
+        came.library_changed();
+    }));
+    let wants = web_cores.clone();
+    let shelf = shelf::Shelf::open(&library, active_roms_dirs.clone(), cores, move |list| {
+        wants.want(list.emulators());
         listed.library_changed();
     })
     .expect("the library cannot be opened");
@@ -1510,7 +1493,7 @@ async fn main() {
     eprintln!("emuserver {}", env!("CARGO_PKG_VERSION"));
     eprintln!("  bind:      http://{bind}");
     eprintln!("  data dir:  {}", data_dir.display());
-    eprintln!("  cores dir: {} ({} wasm cores)", cores_dir.display(), wasm_cores(&cores_dir).len());
+    eprintln!("  own cores: {}", cores_dir.display());
     eprintln!("  native cores: {loaded} (downloads {})", if online { "on" } else { "off" });
     eprintln!("  web dir:   {}", web_dir.display());
     eprintln!(
@@ -1527,7 +1510,8 @@ async fn main() {
         db: Mutex::new(conn),
         root_key_hash,
         data_dir,
-        cores_dir,
+        web_cores,
+        pages: web::Pages::default(),
         saves_dir,
         art_dir,
         web_dir,

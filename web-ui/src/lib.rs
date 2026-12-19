@@ -1027,6 +1027,28 @@ pub extern "C" fn ef_back_from_game(err_ptr: *const u8, err_len: usize) {
     });
 }
 
+/// A picture that the page unpacked: four bytes for each dot.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_set_image_rgba(
+    key_ptr: *const u8,
+    key_len: usize,
+    data_ptr: *const u8,
+    data_len: usize,
+    width: u32,
+    height: u32,
+) {
+    let file = read_str(key_ptr, key_len).to_owned();
+    let rgba = read_bytes(data_ptr, data_len).to_vec();
+    with_state(|st| st.remote.teller.pixels(file, rgba, (width, height)));
+}
+
+/// A picture that was asked for does not come, as it is not on the screen any more.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_image_not_now(key_ptr: *const u8, key_len: usize) {
+    let file = read_str(key_ptr, key_len).to_owned();
+    with_state(|st| st.remote.teller.not_now(file));
+}
+
 /// The files of pictures that are to be shown, as a JSON list, or nothing.
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_take_wanted_images() -> usize {

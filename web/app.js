@@ -2,7 +2,7 @@
 // The real Rust emuforge frontend (emuserver_web.wasm) owns ALL screens:
 // Home, Settings (including Server admin, Profiles, QR Pairing & Metadata), LoadingScreen, and PauseMenu.
 
-import { fetchArtCached, fetchCoreCached, fetchRomCached, getCacheStats, clearAllCaches } from "/cache.js";
+import { fetchCore, fetchRomCached, getCacheStats, clearAllCaches } from "/cache.js";
 
 const loginOverlay = document.getElementById("login-overlay");
 const loginForm = document.getElementById("login-form");
@@ -96,7 +96,7 @@ let lastCreatedQr = null;
 let lastCreatedBrowserUrl = null;
 let lastCreatedKeyName = null;
 let lastCreatedKeyProfile = null;
-let coreSizesById = new Map();
+let coresById = new Map();
 let gamesById = new Map();
 let lastPadSig = "";
 
@@ -233,9 +233,7 @@ async function refreshServerInfo() {
     const [info, cs] = await Promise.all([apiJson("/api/server/info"), getCacheStats()]);
     info.cache_entries = cs.entries || 0;
     info.cache_bytes = cs.bytes || 0;
-    info.cache_cores_bytes = cs.cores_bytes || 0;
     info.cache_roms_bytes = cs.roms_bytes || 0;
-    info.cache_art_bytes = cs.art_bytes || 0;
     if (lastCreatedKey) {
       info.last_created_key = lastCreatedKey;
       info.last_created_qr = lastCreatedQr;
@@ -254,7 +252,7 @@ async function refreshServerInfo() {
 
 async function refreshLibrary() {
   const [cores, games] = await Promise.all([apiJson("/api/cores"), apiJson("/api/games")]);
-  coreSizesById = new Map(cores.map((c) => [c.id, c.size]));
+  coresById = new Map(cores.map((c) => [c.id, c]));
   gamesById = new Map(games.map((g) => [g.id, g]));
   const cBuf = writeUtf8(JSON.stringify(cores.map((c) => c.id)));
   ui.ef_set_available_cores(cBuf.ptr, cBuf.len);
@@ -776,24 +774,57 @@ function requestDraw() {
   }
 }
 
+// --- Pictures: the ones that were asked for last come first, are unpacked by a worker, and are given
+// to the screen a few at a time, so that scrolling stays smooth. ---
+
+const MOST_COMING = 6;
+const MOST_WAITING = 64;
+let pictureWorker = null;
+let picturesWaiting = [];
+let picturesCome = [];
+
 function drainWantedImages() {
   const len = ui.ef_take_wanted_images();
   if (!len) return;
-  const keys = readOutJson(len) || [];
-  for (const key of keys) {
-    if (imageInFlight.has(key)) continue;
+  for (const key of readOutJson(len) || []) {
+    if (!imageInFlight.has(key) && !picturesWaiting.includes(key)) picturesWaiting.push(key);
+  }
+  // What was asked for long ago has scrolled away. It is asked for again when it is shown again.
+  for (const key of picturesWaiting.splice(0, Math.max(0, picturesWaiting.length - MOST_WAITING))) {
+    const kb = writeUtf8(key);
+    ui.ef_image_not_now(kb.ptr, kb.len);
+    kb.free();
+  }
+  bringPictures();
+}
+
+function bringPictures() {
+  if (!pictureWorker) {
+    pictureWorker = new Worker("/picture-worker.js");
+    pictureWorker.onmessage = (ev) => {
+      imageInFlight.delete(ev.data.key);
+      picturesCome.push(ev.data);
+      bringPictures();
+    };
+  }
+  while (picturesWaiting.length && imageInFlight.size < MOST_COMING) {
+    const key = picturesWaiting.pop();
     imageInFlight.add(key);
-    fetchArtCached(key)
-      .then((buf) => {
-        if (!ui) return;
-        const kb = writeUtf8(key);
-        const db = writeBytes(buf ? new Uint8Array(buf) : new Uint8Array(0));
-        ui.ef_set_image(kb.ptr, kb.len, db.ptr, db.len);
-        kb.free();
-        db.free();
-        requestDraw();
-      })
-      .finally(() => imageInFlight.delete(key));
+    pictureWorker.postMessage({ key, url: `/api/art/${key.split("/").map(encodeURIComponent).join("/")}` });
+  }
+}
+
+// Gives the screen what came, for a few milliseconds of each frame at most. It draws itself again then.
+function showPictures() {
+  const until = performance.now() + 6;
+  while (picturesCome.length && performance.now() < until) {
+    const { key, rgba, bytes, width, height } = picturesCome.shift();
+    const kb = writeUtf8(key);
+    const db = writeBytes(new Uint8Array(rgba || bytes || 0));
+    if (rgba) ui.ef_set_image_rgba(kb.ptr, kb.len, db.ptr, db.len, width, height);
+    else ui.ef_set_image(kb.ptr, kb.len, db.ptr, db.len);
+    kb.free();
+    db.free();
   }
 }
 
@@ -1028,6 +1059,7 @@ function loop() {
   if (ui) {
     syncClock();
     pollGamepad();
+    if (!activeGame || isPaused) showPictures();
     if ((!activeGame || isPaused || isLoading) && ui.ef_changed()) {
       requestDraw();
     }
@@ -1444,78 +1476,41 @@ async function startGame(req) {
   isPaused = false;
   fastForward = false;
 
-  setLoading({
-    title: req.title,
-    system: req.system,
-    emulator_id: req.emulator_id,
-    phase: `Downloading ${req.emulator_id} core...`,
-    progress: 0.05,
-    detail: "",
-  });
+  // The core, the game and its save come at once. How far it is, is how much of them is there.
+  const parts = new Map();
+  const tell = (part, loaded, total) => {
+    parts.set(part, { loaded, total: total || loaded });
+    if (activeGame !== req) return;
+    const all = [...parts.values()];
+    const [there, size] = [all.reduce((n, p) => n + p.loaded, 0), all.reduce((n, p) => n + p.total, 0)];
+    setLoading({
+      title: req.title,
+      system: req.system,
+      emulator_id: req.emulator_id,
+      phase: there < size || !size ? "Getting the game..." : "Starting...",
+      progress: size ? 0.05 + 0.9 * (there / size) : 0.05,
+      detail: size ? `${fmtBytes(there)} / ${fmtBytes(size)}` : "",
+    });
+  };
+  tell("core", 0, 0);
 
   try {
-    const coreVer = coreSizesById.get(req.emulator_id) || "0";
-    const { buf: coreBytes, cached: coreCached } = await fetchCoreCached(
-      req.emulator_id,
-      coreVer,
-      (loaded, total) => {
-        setLoading({
-          title: req.title,
-          system: req.system,
-          emulator_id: req.emulator_id,
-          phase: `Loading ${req.emulator_id} core...`,
-          progress: total ? 0.05 + 0.4 * (loaded / total) : 0.25,
-          detail: total ? `${fmtBytes(loaded)} / ${fmtBytes(total)}` : fmtBytes(loaded),
-        });
-      },
-    );
-    if (coreCached) console.info(`[emuserver] cache hit: core ${req.emulator_id}`);
+    const core = coresById.get(req.emulator_id);
+    if (!core) throw new Error(`the server has no ${req.emulator_id} for browsers yet`);
     const gMeta = gamesById.get(req.game_id);
-    const source = await gameSource(
-      gMeta,
-      req.game_id,
-      (loaded, total) => {
-        setLoading({
-          title: req.title,
-          system: req.system,
-          emulator_id: req.emulator_id,
-          phase: "Loading game...",
-          progress: total ? 0.45 + 0.4 * (loaded / total) : 0.65,
-          detail: total ? `${fmtBytes(loaded)} / ${fmtBytes(total)}` : fmtBytes(loaded),
-        });
-      },
-    );
-    const files = await setsBeside(gMeta);
-    // Record play count & timestamp for this profile on emuserver (fire-and-forget).
-    fetch(`/api/plays/${encodeURIComponent(req.game_id)}`, {
-      method: "POST",
-      credentials: "same-origin",
-    }).catch(() => {});
-    setLoading({
-      title: req.title,
-      system: req.system,
-      emulator_id: req.emulator_id,
-      phase: "Syncing save RAM...",
-      progress: 0.9,
-      detail: "",
-    });
-    const [saveRes, csRes] = await Promise.all([
+    const [coreBytes, source, files, saveBytes, kept] = await Promise.all([
+      fetchCore(core, (loaded, total) => tell("core", loaded, total)),
+      gameSource(gMeta, req.game_id, (loaded, total) => tell("game", loaded, total)),
+      setsBeside(gMeta),
       fetch(`/api/games/${encodeURIComponent(req.game_id)}/saves/latest?kind=battery`, {
         credentials: "same-origin",
-      }),
-      apiJson(`/api/core-settings/${encodeURIComponent(req.emulator_id)}`).catch(() => ({ values: {} })),
+      }).then((res) => (res.status === 200 ? res.arrayBuffer() : null)),
+      apiJson(`/api/core-settings/${encodeURIComponent(req.emulator_id)}`).catch(() => null),
     ]);
-    const saveBytes = saveRes.status === 200 ? await saveRes.arrayBuffer() : null;
-    coreSettingsCache = csRes?.values && typeof csRes.values === "object" ? { ...csRes.values } : {};
-
-    setLoading({
-      title: req.title,
-      system: req.system,
-      emulator_id: req.emulator_id,
-      phase: "Starting emulator core...",
-      progress: 0.96,
-      detail: "",
-    });
+    // The player left while it came.
+    if (activeGame !== req) return;
+    fetch(`/api/plays/${encodeURIComponent(req.game_id)}`, { method: "POST", credentials: "same-origin" }).catch(() => {});
+    coreSettingsCache = kept?.values && typeof kept.values === "object" ? { ...kept.values } : {};
 
     worker = new Worker("/core-worker.js", { type: "module" });
     worker.onmessage = async (ev) => {
@@ -1636,10 +1631,11 @@ async function bootFrontend() {
     return;
   }
   started = true;
+  // It is made ready while it comes, and the browser keeps what it made.
   const res = await fetch("/emuserver_web.wasm", { credentials: "same-origin" });
   if (!res.ok) throw new Error("Failed to load emuserver_web.wasm");
-  const bytes = await res.arrayBuffer();
-  const { instance } = await WebAssembly.instantiate(bytes, {});
+  const whole = async () => WebAssembly.instantiate(await (await fetch("/emuserver_web.wasm")).arrayBuffer(), {});
+  const { instance } = await WebAssembly.instantiateStreaming(res, {}).catch(whole);
   ui = instance.exports;
   uiMemory = ui.memory;
 

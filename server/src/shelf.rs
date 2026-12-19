@@ -2,7 +2,7 @@
 //! the server's read-only folders, on a thread of its own. Requests read what it last listed, and
 //! never wait for a scan.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, PoisonError, RwLock};
@@ -49,6 +49,12 @@ impl List {
     /// The game whose file has this id.
     pub fn file(&self, id: &str) -> Option<&Entry> {
         self.by_file.get(id).map(|&at| &self.games[at].1)
+    }
+
+    /// The emulators that play its games.
+    pub fn emulators(&self) -> BTreeSet<String> {
+        let systems: BTreeSet<usize> = self.games.iter().map(|(_, game)| game.system).collect();
+        systems.into_iter().filter_map(|at| SYSTEMS[at].emulator_id().map(str::to_owned)).collect()
     }
 
     /// The games that a front end means, as the metadata worker is asked about them. Only what
@@ -108,7 +114,7 @@ impl Shelf {
         file: &Path,
         roots: Vec<PathBuf>,
         cores: Option<CoreUpdater>,
-        changed: impl Fn() + Send + 'static,
+        changed: impl Fn(&List) + Send + 'static,
     ) -> Result<Self, String> {
         let library = Library::open(file, &[])?;
         let list = Arc::new(RwLock::new(Arc::new(List::default())));
@@ -178,7 +184,7 @@ fn run(
     wake: &Sender<Job>,
     list: &RwLock<Arc<List>>,
     cores: Option<&CoreUpdater>,
-    changed: &dyn Fn(),
+    changed: &dyn Fn(&List),
 ) {
     let found = wake.clone();
     library.set_waker(Waker::from_fn(move || {
@@ -238,9 +244,10 @@ fn run(
             None => {}
         }
         waiting = false;
-        *list.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(List::of(&library));
+        let now = Arc::new(List::of(&library));
+        *list.write().unwrap_or_else(PoisonError::into_inner) = now.clone();
         listed = Instant::now();
-        changed();
+        changed(&now);
         if let Some((tell, result)) = done {
             let _ = tell.send(result);
         }
@@ -277,7 +284,7 @@ mod tests {
         nes(&root.join("nes"), "Another name.nes", 1);
         nes(&root.join("nes"), "Two.nes", 2);
         let file = home.path().join("library.sqlite");
-        let shelf = Shelf::open(&file, vec![root.clone()], None, || {}).expect("a library");
+        let shelf = Shelf::open(&file, vec![root.clone()], None, |_| {}).expect("a library");
         let list = known(&shelf, 3).await;
         let key = |name: &str| {
             let (id, entry) =
@@ -287,7 +294,7 @@ mod tests {
         assert_eq!(key("One.nes"), key("Another name.nes"));
         assert_ne!(key("One.nes"), key("Two.nes"));
         // The same files have the same ids after a restart.
-        let again = Shelf::open(&file, vec![root], None, || {}).expect("a library");
+        let again = Shelf::open(&file, vec![root], None, |_| {}).expect("a library");
         let ids = |list: &Arc<List>| list.games.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
         assert_eq!(ids(&known(&again, 3).await), ids(&list));
     }
@@ -299,7 +306,7 @@ mod tests {
         nes(&root.join("fds"), "Disk.nes", 3);
         nes(&root, "One.nes", 1);
         let file = home.path().join("library.sqlite");
-        let shelf = Shelf::open(&file, Vec::new(), None, || {}).expect("a library");
+        let shelf = Shelf::open(&file, Vec::new(), None, |_| {}).expect("a library");
         assert_eq!(shelf.scan(vec![root.clone()]).await, Ok(2));
         assert_eq!(shelf.scan(vec![root.clone(), root]).await, Ok(2));
         assert_eq!(shelf.scan(Vec::new()).await, Ok(0));
@@ -310,7 +317,7 @@ mod tests {
         let home = tempfile::tempdir().expect("a folder");
         nes(&home.path().join("nes"), "One.nes", 1);
         let file = home.path().join("library.sqlite");
-        let shelf = Shelf::open(&file, vec![home.path().into()], None, || {}).expect("a library");
+        let shelf = Shelf::open(&file, vec![home.path().into()], None, |_| {}).expect("a library");
         let list = known(&shelf, 1).await;
         let id = list.games[0].1.identity.clone().expect("what it is").id;
         let ask = |system: &str, ids: &[&str]| {

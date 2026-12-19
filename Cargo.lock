@@ -609,8 +609,10 @@ name = "emuserver"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "flate2",
  "forge-app",
  "forge-disc",
+ "forge-zip",
  "frontend",
  "futures-core",
  "getrandom 0.3.4",

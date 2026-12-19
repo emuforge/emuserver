@@ -1,18 +1,22 @@
 // Client-side Cache API layer for emuserver cores, ROMs, and artwork.
 // Gives instant 0ms repeat launches and zero-flicker artwork reloads.
 
-const CORE_CACHE = "emuserver-cores-v1";
 const ROM_CACHE = "emuserver-roms-v1";
-const ART_CACHE = "emuserver-art-v1";
+
+// Cores and pictures were kept here once.
+if (typeof caches !== "undefined") {
+  for (const old of ["emuserver-cores-v1", "emuserver-art-v1"]) caches.delete(old).catch(() => {});
+}
 
 function canCache() {
   return typeof caches !== "undefined" && typeof caches.open === "function";
 }
 
-async function fetchStreamedBytes(url, onProgress) {
+async function fetchStreamedBytes(url, onProgress, size) {
   const res = await fetch(url, { credentials: "same-origin" });
   if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
-  const total = Number(res.headers.get("content-length")) || 0;
+  // Of what is packed on its way, the length says nothing of what comes out.
+  const total = size || (res.headers.get("content-encoding") ? 0 : Number(res.headers.get("content-length")) || 0);
   if (!res.body) {
     const buf = await res.arrayBuffer();
     if (onProgress) onProgress(buf.byteLength, total || buf.byteLength);
@@ -62,10 +66,11 @@ async function getCachedOrFetch(bucketName, cacheKey, url, onProgress, contentTy
   return { buf, cached: false };
 }
 
-export function fetchCoreCached(emulatorId, versionTag, onProgress) {
-  const url = `/api/cores/${encodeURIComponent(emulatorId)}`;
-  const key = `${url}?v=${encodeURIComponent(versionTag || "0")}`;
-  return getCachedOrFetch(CORE_CACHE, key, url, onProgress, "application/wasm");
+// A core's address has its version in it, so the browser's own cache keeps it, packed, for good.
+export async function fetchCore(core, onProgress) {
+  const url = `/api/cores/${encodeURIComponent(core.id)}?v=${encodeURIComponent(core.version)}`;
+  const { buf } = await fetchStreamedBytes(url, onProgress, core.size);
+  return buf;
 }
 
 export function fetchRomCached(gameId, versionTag, onProgress) {
@@ -74,61 +79,23 @@ export function fetchRomCached(gameId, versionTag, onProgress) {
   return getCachedOrFetch(ROM_CACHE, key, url, onProgress, "application/octet-stream");
 }
 
-export async function fetchArtCached(artKey) {
-  const encKey = artKey.split("/").map(encodeURIComponent).join("/");
-  const url = `/api/art/${encKey}`;
-  try {
-    const { buf } = await getCachedOrFetch(ART_CACHE, url, url, null, "image/webp");
-    return buf;
-  } catch {
-    return null;
-  }
-}
-
+// The games that are kept whole here. Cores, pictures and discs are in the browser's own cache.
 export async function getCacheStats() {
-  if (!canCache()) {
-    return { cores: 0, roms: 0, art: 0, entries: 0, bytes: 0, cores_bytes: 0, roms_bytes: 0, art_bytes: 0 };
-  }
-  let bytes = 0;
-  let entries = 0;
-  const counts = {};
-  const bucketBytes = { cores: 0, roms: 0, art: 0 };
-  for (const [label, name] of [["cores", CORE_CACHE], ["roms", ROM_CACHE], ["art", ART_CACHE]]) {
-    try {
-      const cache = await caches.open(name);
-      const keys = await cache.keys();
-      counts[label] = keys.length;
-      entries += keys.length;
-      for (const req of keys) {
-        const resp = await cache.match(req);
-        if (resp) {
-          let sz = Number(resp.headers.get("content-length")) || 0;
-          if (!sz) {
-            try { sz = (await resp.clone().blob()).size; } catch { sz = 0; }
-          }
-          bucketBytes[label] += sz;
-          bytes += sz;
-        }
-      }
-    } catch {
-      counts[label] = 0;
+  const stats = { entries: 0, roms_bytes: 0 };
+  if (!canCache()) return stats;
+  try {
+    const cache = await caches.open(ROM_CACHE);
+    for (const key of await cache.keys()) {
+      const kept = await cache.match(key);
+      stats.entries++;
+      stats.roms_bytes += Number(kept?.headers.get("content-length")) || 0;
     }
+  } catch {
+    // Without them there is nothing to show.
   }
-  return {
-    ...counts,
-    entries,
-    bytes,
-    cores_bytes: bucketBytes.cores,
-    roms_bytes: bucketBytes.roms,
-    art_bytes: bucketBytes.art,
-  };
+  return stats;
 }
 
 export async function clearAllCaches() {
-  if (!canCache()) return;
-  await Promise.all([
-    caches.delete(CORE_CACHE),
-    caches.delete(ROM_CACHE),
-    caches.delete(ART_CACHE),
-  ]);
+  if (canCache()) await caches.delete(ROM_CACHE);
 }
