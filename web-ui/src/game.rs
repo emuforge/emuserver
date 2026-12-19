@@ -10,7 +10,7 @@ use forge_app::mirror::{self, Game};
 use forge_app::picture::place_of;
 use forge_app::names::{KeyCode, PadAxis, PadButton, PadRead};
 use forge_app::session::{FarSlot, Owner, ResetHow, Session};
-use forge_app::standalone::{Controls, Input};
+use forge_app::standalone::{Axis, Controls, Input};
 use frontend::controllers::spec_for_system;
 use frontend::core_settings::{ProfileData, parse_setting_now_value};
 use serde::Deserialize;
@@ -22,6 +22,10 @@ pub struct Running {
     system: String,
     session: Session,
     controls: Controls,
+    /// The sticks that the game reads: its system's, until it says so itself.
+    axes: &'static [Axis],
+    /// What the player mapped, as a file.
+    mapped: String,
     slots: Vec<(i64, FarSlot)>,
     /// Its save, of which only the size matters here.
     save: Vec<u8>,
@@ -111,6 +115,8 @@ impl Running {
             system: system.to_owned(),
             session,
             controls,
+            axes,
+            mapped: String::new(),
             slots: Vec::new(),
             save: Vec::new(),
             size: (0, 0),
@@ -143,7 +149,12 @@ impl Running {
     }
 
     /// It runs now, and this is what its core says of it.
-    pub fn runs(&mut self, game: &Game) -> Result<(), String> {
+    pub fn runs(&mut self, game: &Game, info: &Value) -> Result<(), String> {
+        if let Some(axes) = mirror::axes(info) {
+            self.axes = axes;
+            let mapped = std::mem::take(&mut self.mapped);
+            self.set_controls_text(&mapped);
+        }
         let values: Vec<_> = (self.session.settings().iter())
             .map(|now| (now.id.to_owned(), shown(now.values, now.value)))
             .collect();
@@ -292,8 +303,8 @@ impl Control for Running {
 
     fn set_controls_text(&mut self, text: &str) {
         let emulator = self.session.emulator();
-        let axes = spec_for_system(&self.system).axes;
-        let defaults = Controls::new(emulator.name, emulator.buttons, axes);
+        let defaults = Controls::new(emulator.name, emulator.buttons, self.axes);
+        text.clone_into(&mut self.mapped);
         self.controls = defaults.clone().read(text).unwrap_or(defaults);
     }
 

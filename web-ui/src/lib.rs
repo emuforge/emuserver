@@ -865,15 +865,19 @@ pub extern "C" fn ef_game_runs(ptr: *const u8, len: usize) {
         title: String,
         frame_rate: f64,
         changes_discs: bool,
+        /// What the core says of the running game.
+        #[serde(default)]
+        info: serde_json::Value,
     }
-    let Ok(Runs { id, title, frame_rate, changes_discs }) = serde_json::from_str(read_str(ptr, len))
+    let Ok(Runs { id, title, frame_rate, changes_discs, info }) =
+        serde_json::from_str(read_str(ptr, len))
     else {
         return;
     };
     with_state(|st| {
         if let Some(running) = st.game.as_mut() {
             // The core said what it is before, so this is as good.
-            let _ = running.runs(&Game { id, title, frame_rate, changes_discs });
+            let _ = running.runs(&Game { id, title, frame_rate, changes_discs }, &info);
         }
     });
 }

@@ -1732,6 +1732,7 @@ async function startGame(req) {
           title: req.title,
           frame_rate: msg.fps,
           changes_discs: Boolean(msg.info.changes_discs),
+          info: msg.info,
         }));
         squareAspect = msg.info.square || 0;
         ui.ef_game_runs(runs.ptr, runs.len);
