@@ -49,6 +49,12 @@ impl log::Log for StderrLogger {
 
 static LOGGER: StderrLogger = StderrLogger;
 
+/// Its version: a release's, or the commit of another build.
+const VERSION: &str = match option_env!("EMUSERVER_BUILD") {
+    Some(build) => build,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
 struct AppState {
     db: Mutex<Connection>,
     root_key_hash: String,
@@ -290,7 +296,7 @@ async fn api_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
     let game_count = state.shelf.list().games.len();
     let roms_dirs = admin::list_folders(&state.db());
     Json(serde_json::json!({
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": VERSION,
         "games": game_count,
         "cores": cores.len(),
         "roms_dirs": roms_dirs.iter().map(|p| p.display().to_string()).collect::<Vec<_>>()
@@ -1048,7 +1054,7 @@ async fn api_server_info(State(state): State<Arc<AppState>>, headers: HeaderMap)
     };
     let creds = frontend::meta::creds::Credentials::read(&state.data_dir);
     Json(serde_json::json!({
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": VERSION,
         "public_url": public_url_for(&headers),
         "current_profile": ident.profile_id,
         "current_profile_name": ident.profile_name,
@@ -1453,6 +1459,12 @@ async fn main() {
         .unwrap_or_else(|_| "0.0.0.0:8080".into())
         .parse()
         .expect("invalid EMUSERVER_BIND");
+    let port = bind.port();
+    let secure = std::env::var("EMUSERVER_HTTPS_BIND").ok().filter(|bind| !bind.is_empty()).map(|bind| {
+        let bind: SocketAddr = bind.parse().expect("invalid EMUSERVER_HTTPS_BIND");
+        let cert = env_path("EMUSERVER_CERT", "./cert.pem");
+        (bind, cert, env_path("EMUSERVER_KEY", "./cert.key"))
+    });
     let data_dir = env_path("EMUSERVER_DATA_DIR", "./data");
     let cores_dir = env_path("EMUSERVER_CORES_DIR", "./cores");
     let web_dir = env_path("EMUSERVER_WEB_DIR", "./web");
@@ -1490,8 +1502,11 @@ async fn main() {
     })
     .expect("the library cannot be opened");
 
-    eprintln!("emuserver {}", env!("CARGO_PKG_VERSION"));
+    eprintln!("emuserver {}", VERSION);
     eprintln!("  bind:      http://{bind}");
+    if let Some((bind, ..)) = &secure {
+        eprintln!("             https://{bind}");
+    }
     eprintln!("  data dir:  {}", data_dir.display());
     eprintln!("  own cores: {}", cores_dir.display());
     eprintln!("  native cores: {loaded} (downloads {})", if online { "on" } else { "off" });
@@ -1558,8 +1573,63 @@ async fn main() {
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
         .with_state(state);
 
+    if let Some((bind, cert, key)) = secure {
+        tokio::spawn(serve_secure(app.clone(), bind, port, cert, key));
+    }
     let listener = tokio::net::TcpListener::bind(bind).await.expect("failed to bind");
-    axum::serve(listener, app).await.expect("server error");
+    tokio::select! {
+        done = async { axum::serve(listener, app).await } => done.expect("server error"),
+        () = told_to_stop() => eprintln!("emuserver stops"),
+    }
+}
+
+/// Waits until this program is asked to end, as a container's is when it is stopped.
+async fn told_to_stop() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let Ok(mut end) = signal(SignalKind::terminate()) else { return std::future::pending().await };
+        tokio::select! {
+            _ = end.recv() => {}
+            _ = tokio::signal::ctrl_c() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+/// **The same over HTTPS**, which browsers want for gamepads, low-delay sound and streamed video. An
+/// app that pairs here is given the plain address, as it does not trust a certificate that the
+/// server made for itself.
+async fn serve_secure(app: Router, bind: SocketAddr, plain: u16, cert: PathBuf, key: PathBuf) {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let config = match axum_server::tls_rustls::RustlsConfig::from_pem_file(&cert, &key).await {
+        Ok(config) => config,
+        Err(e) => {
+            eprintln!("no HTTPS: {} and {}: {e}", cert.display(), key.display());
+            return;
+        }
+    };
+    let app = app.layer(axum::middleware::from_fn(
+        move |mut request: axum::extract::Request, next: axum::middleware::Next| {
+            let (uri, headers) = (request.uri(), request.headers());
+            let host = (uri.host().map(str::to_owned)).or_else(|| {
+                let host = headers.get(header::HOST)?.to_str().ok()?;
+                Some(host.rsplit_once(':').map_or(host, |(name, _)| name).to_owned())
+            });
+            if !headers.contains_key("x-forwarded-host")
+                && let Some(host) = host
+                && let Ok(host) = HeaderValue::from_str(&format!("{host}:{plain}"))
+            {
+                request.headers_mut().insert("x-forwarded-host", host);
+                request.headers_mut().insert("x-forwarded-proto", HeaderValue::from_static("http"));
+            }
+            next.run(request)
+        },
+    ));
+    if let Err(e) = axum_server::bind_rustls(bind, config).serve(app.into_make_service()).await {
+        eprintln!("no HTTPS: {e}");
+    }
 }
 
 #[cfg(test)]

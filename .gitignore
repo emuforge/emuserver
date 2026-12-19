@@ -1,5 +1,6 @@
 /target
 /data
+/dist
 /cores
 /web/emuserver_web.wasm
 /web/emuforge-wasm.mjs

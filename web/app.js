@@ -1378,18 +1378,62 @@ function applyAppSetting(id, value) {
   }
 }
 
+// Browsers have worklets only over HTTPS or on this computer. Elsewhere the page itself gives the
+// device its samples, with somewhat more delay.
+function plainAudioNode(ctx) {
+  const node = ctx.createScriptProcessor(1024, 0, 2);
+  const queue = [];
+  let [at, waiting] = [0, 0];
+  const take = ({ pcm }) => {
+    const samples = new Int16Array(pcm);
+    queue.push(samples);
+    waiting += samples.length / 2;
+    // It does not fall behind: what is too old is left out.
+    while (waiting > ctx.sampleRate / 5 && queue.length > 1) {
+      waiting -= queue.shift().length / 2 - at;
+      at = 0;
+    }
+  };
+  node.onaudioprocess = ({ outputBuffer }) => {
+    const [left, right] = [outputBuffer.getChannelData(0), outputBuffer.getChannelData(1)];
+    for (let i = 0; i < left.length; i++) {
+      const now = queue[0];
+      if (!now) {
+        left[i] = right[i] = 0;
+        continue;
+      }
+      left[i] = now[at * 2] / 32768;
+      right[i] = now[at * 2 + 1] / 32768;
+      at++;
+      waiting--;
+      if (at * 2 >= now.length) {
+        queue.shift();
+        at = 0;
+      }
+    }
+  };
+  // It is spoken to as a worklet is.
+  Object.defineProperty(node, "port", { value: { postMessage: take } });
+  return node;
+}
+
 async function initAudio(sampleRate) {
   try {
     audioCtx = new AudioContext({ sampleRate: Math.round(sampleRate || 48000) });
-    await audioCtx.audioWorklet.addModule("/audio-worklet.js");
-    audioNode = new AudioWorkletNode(audioCtx, "emuforge-audio", { outputChannelCount: [2] });
+    if (audioCtx.audioWorklet) {
+      await audioCtx.audioWorklet.addModule("/audio-worklet.js");
+      audioNode = new AudioWorkletNode(audioCtx, "emuforge-audio", { outputChannelCount: [2] });
+    } else {
+      audioNode = plainAudioNode(audioCtx);
+    }
     gainNode = audioCtx.createGain();
     gainNode.gain.value = Math.max(0, Math.min(1, Number(appSettings.volume) / 100));
     audioNode.connect(gainNode);
     gainNode.connect(audioCtx.destination);
     if (audioCtx.state === "suspended") await audioCtx.resume();
   } catch (e) {
-    console.warn("AudioWorklet unavailable:", e);
+    console.warn("there is no sound:", e);
+    toast("There is no sound in this browser");
   }
 }
 
