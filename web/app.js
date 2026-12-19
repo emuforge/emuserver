@@ -261,34 +261,6 @@ function setLoading(state) {
   requestDraw();
 }
 
-async function fetchWithProgress(url, onProgress) {
-  const res = await fetch(url, { credentials: "same-origin" });
-  if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
-  const total = Number(res.headers.get("content-length")) || 0;
-  if (!res.body) {
-    const buf = await res.arrayBuffer();
-    onProgress(buf.byteLength, total || buf.byteLength);
-    return buf;
-  }
-  const reader = res.body.getReader();
-  const chunks = [];
-  let loaded = 0;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    chunks.push(value);
-    loaded += value.byteLength;
-    onProgress(loaded, total);
-  }
-  const out = new Uint8Array(loaded);
-  let off = 0;
-  for (const c of chunks) {
-    out.set(c, off);
-    off += c.byteLength;
-  }
-  return out.buffer;
-}
-
 function fmtBytes(n) {
   if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
   if (n >= 1024) return `${(n / 1024).toFixed(0)} KB`;
@@ -514,12 +486,12 @@ async function dispatchFrontAction(raw) {
     window.open(msg.url, "_blank", "noopener");
   } else if (msg.action === "server_copy") {
     if (msg.text && navigator.clipboard) {
-      navigator.clipboard.writeText(msg.text).then(() => toast("Copied pairing string")).catch(() => {});
+      navigator.clipboard.writeText(msg.text).then(() => toast("Copied the pairing key")).catch(() => {});
     }
   } else if (msg.action === "server_create_profile") {
     const name = await askText(
       "New Profile",
-      "Create an isolated household/player profile with its own saves and settings.",
+      "A profile has its own saves and settings.",
       "",
       "e.g. Kids, Player 2",
     );
@@ -545,7 +517,7 @@ async function dispatchFrontAction(raw) {
   } else if (msg.action === "server_pair") {
     const raw = await askText(
       "Pair emuserver",
-      "Paste a sealskin-style pairing string (efk_...@host), emuforge://pair?..., or browser link.",
+      "Paste a pairing key or a browser link.",
       "",
       "efk_...@https://192.168.1.50:8443",
     );

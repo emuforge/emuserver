@@ -1,22 +1,21 @@
-# emuserver Architecture & API
+# Architecture and API
 
-## Single Pane of Glass
+## The page
 
-All interactive screens are rendered directly by the real Rust `emuforge` `frontend` compiled to
-`wasm32-unknown-unknown` (`web-ui/` -> `web/emuserver_web.wasm`). HTML/CSS is limited strictly to
-the initial sign-in gate (`#login-overlay`), the full-viewport `#game-canvas` and
-`#frontend-canvas`, and transient toast text.
+Every screen is the app's own (`emuforge/frontend`), as WebAssembly: `web-ui/` becomes
+`web/emuserver_web.wasm`. HTML has only the sign-in, two canvases (the game's and the interface's) and
+short messages.
 
-Every browser input is forwarded directly to `Front` and running cores:
-- Actual pointer coordinates (`pointermove` / `pointerleave`) via `ef_hover` / `ef_hover_leave` (drives native hit-testing and `cursor: pointer`, with no top-layer overlay boxes painted over artwork or selected items).
-- Click, double-click, right-click, touch (`ef_point` + `ef_scroll_end`), drag (`ef_drag`), and vertical/horizontal wheel (`ef_scroll` / `ef_scroll_x`).
-- Full keyboard navigation, search (`/` or `Ctrl+F`), and text entry (`ef_typing` / `ef_text`).
-- Live connected gamepad snapshots (`ef_pads`) mapped into `forge_app::shell::PadSnapshot` (including L3, R3, Guide/Xbox button, analog sticks, and triggers) for `Settings -> Controllers` and gameplay.
-- Guide / Xbox button (`buttons[16]`), `Select+Start`, and `L3+R3` toggle the menu over a game and `Settings` in the frontend.
-- Shared `forge_app::hotkeys::HotkeyTracker` runs live in-game against connected gamepads (`ef_poll_game_hotkeys`), honoring `enable`, `block_delay`, `menu_combo`, `quit_combo`, `guide_opens_menu`, and all 11 chord + keyboard actions (`ef_hotkey_for_key`). Edits made inside `Settings -> Controllers -> Hotkeys & Combos` persist per profile via `GET/PUT /api/hotkeys`.
-- Direct pointer/touch forwarding into running cores (`DS` touchscreen, light guns, mice).
+The page gives the screens and the running core what a browser hears:
 
-## Server Storage (`$EMUSERVER_DATA_DIR`)
+- The pointer (`ef_hover`, `ef_point`, `ef_drag`, `ef_scroll`), touches, and the keyboard, also for
+  typing (`ef_typing`, `ef_text`).
+- Gamepads (`ef_pads`), for the menus, for Settings -> Controllers and for games.
+- Shortcuts: the app's own (`forge_app::hotkeys`, `ef_poll_game_hotkeys`, `ef_hotkey_for_key`). Each
+  profile has its own, kept by `/api/hotkeys`.
+- In a game, also the pointer and touches: a DS's touch screen, light guns and mice.
+
+## What the server keeps (`$EMUSERVER_DATA_DIR`)
 
 | Path | Contents |
 |---|---|
@@ -62,14 +61,17 @@ address (`frontend::server_tls`). It sends nothing, the key neither, before the 
 Over plain HTTP from another computer a browser has no audio worklet. The page plays sound itself then,
 with more delay.
 
-## Auth, Profiles, and QR Pairing
+## Signing in
 
-- **Admin root key**: `efr_...` (grants `admin` profile with `is_admin = true`).
-- **Application / pairing keys**: sealskin-style `efk_<id>_<secret>` (optionally `@<url>`). Only the SHA-256 hash of `emuserver-key <secret>` is stored on disk. Keys bind to a profile, optional client label, and optional expiry timestamp (`expires_days`).
-- **RBAC**: Non-admin profiles can browse, launch games, store/load their own isolated saves and settings, and record play history, while receiving `403 Forbidden` on ROM folders, pairing keys, profile mutations, metadata credentials, and scrapes.
-- **QR codes**: Rendered locally on `Canvas` via pure-Rust ISO/IEC 18004 `frontend::qr` (zero external dependencies). Supports both:
-  - `efk_<id>_<secret>@<server_url>` (native app pairing)
-  - `<server_url>/#key=efk_<id>_<secret>` (browser auto-sign-in via URL fragment, never sent in HTTP access logs)
+- **The root key** (`efr_...`) signs in the admin.
+- **Pairing keys** (`efk_<id>_<secret>`) sign in a profile's devices. Each has a name, and an expiry if
+  the admin wants one. The server keeps only the SHA-256 of `emuserver-key <secret>`.
+- **Who may do what:** every profile can play, has its own saves, settings and shortcuts, and can look
+  up what is known of a game. Only the admin changes folders, profiles, keys and metadata; others get a
+  `403`.
+- **QR codes** are made by the frontend (`frontend::qr`): for the app the key with the server's address
+  (`efk_<id>_<secret>@<url>`), and for a browser `<url>/#key=efk_<id>_<secret>`, whose last part a
+  browser does not send, so that no log has it.
 
 ## HTTP API
 
@@ -78,8 +80,6 @@ with more delay.
 | `GET` | `/api/me` | public | Returns active session authentication, profile ID/name, and `is_admin`. |
 | `POST` | `/api/auth/login` | public | Accepts `efr_...`, `efk_...`, or `efk_...@host`; sets `HttpOnly; SameSite=Strict` cookie. |
 | `POST` | `/api/auth/logout` | any | Clears active session. |
-| `GET` | `/api/status` | auth | Server version, counts, and ROM roots. |
-| `GET` | `/api/cache/manifest` | auth | Storage totals for cores, art, saves, metadata DB, and games. |
 | `GET` | `/api/cores` | auth | The cores that play in a browser: sizes, release (`tag`, `channel`), the releases that there are (`stable`, `nightly`), the channel that is `wanted`, and what each says of itself (`hello`). |
 | `PUT` | `/api/cores/{id}/channel` | admin | Takes a core from another channel: `{"channel": "stable"}`, `"nightly"`, or `"own"` for the one in the folder of own cores. |
 | `POST` | `/api/cores/check` | admin | Looks for newer cores now. |
@@ -99,7 +99,7 @@ with more delay.
 | `POST` | `/api/saves/{id}/use` | auth | Every device plays on with this save. |
 | `POST` | `/api/library/rescan` | admin | Re-scans read-only folders and computes `frontend::identify` hashes. |
 | `GET` | `/api/server/info` | auth | Live server overview, public URL, active profile, folders, profiles, keys, scraper status. |
-| `GET/POST` | `/api/server/profiles` | auth/admin | Lists or creates household profiles. |
+| `GET/POST` | `/api/server/profiles` | auth/admin | Lists or makes profiles. |
 | `POST` | `/api/server/profiles/switch` | admin | Switches active browser session profile. |
 | `DELETE` | `/api/server/profiles/{id}` | admin | Deletes a non-admin profile and revokes its keys (`admin` is protected). |
 | `POST/DELETE` | `/api/server/folders` | admin | Adds/removes read-only ROM folders and rescans. |
@@ -124,7 +124,7 @@ and what it says (`frontend::meta::link`):
   one asked for is told to that one.
 - A connection that ends is made again, and what is on the screen is asked about again.
 
-## What is there, and what is not yet
+## What works where
 
 | | Browser | App |
 |---|---|---|

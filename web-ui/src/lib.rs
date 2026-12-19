@@ -744,36 +744,6 @@ pub extern "C" fn ef_inspect() -> usize {
     })
 }
 
-/// Switches the active UI shell (`"deck"`, `"kart"`, `"folio"`, `"forge01"`).
-#[unsafe(no_mangle)]
-pub extern "C" fn ef_set_shell(ptr: *const u8, len: usize) {
-    let style = match read_str(ptr, len) {
-        "kart" => UiStyle::Kart,
-        "folio" => UiStyle::Folio,
-        "forge01" => UiStyle::Forge01,
-        _ => UiStyle::Deck,
-    };
-    with_state(|st| {
-        let mut spec = st.front.settings.theme.clone();
-        spec.style = style;
-        st.front.settings.theme = spec.clone();
-        st.front.home.set_theme_spec(spec);
-        st.front.mark_changed();
-    });
-}
-
-/// Switches between dark (`1`) and light (`0`) themes.
-#[unsafe(no_mangle)]
-pub extern "C" fn ef_set_dark(dark: u32) {
-    with_state(|st| {
-        let mut spec = st.front.settings.theme.clone();
-        spec.mode = if dark != 0 { Some(ThemeMode::Dark) } else { Some(ThemeMode::Light) };
-        st.front.settings.theme = spec.clone();
-        st.front.home.set_theme_spec(spec);
-        st.front.mark_changed();
-    });
-}
-
 /// The icon (PNG) of an emulator, by its id: its length, or 0.
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_emulator_icon(ptr: *const u8, len: usize) -> usize {

@@ -282,22 +282,6 @@ async fn api_logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
     resp
 }
 
-async fn api_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if let Err(resp) = check_auth(&state, &headers) {
-        return resp;
-    }
-    let cores = state.web_cores.list();
-    let game_count = state.shelf.list().games.len();
-    let roms_dirs = admin::list_folders(&state.db());
-    Json(serde_json::json!({
-        "version": VERSION,
-        "games": game_count,
-        "cores": cores.len(),
-        "roms_dirs": roms_dirs.iter().map(|p| p.display().to_string()).collect::<Vec<_>>()
-    }))
-    .into_response()
-}
-
 /// `GET /api/cores`: the cores that play in a browser, and are ready.
 async fn api_cores(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if let Err(resp) = check_auth(&state, &headers) {
@@ -384,24 +368,6 @@ fn if_none_match(headers: &HeaderMap, etag: &str) -> bool {
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|raw| raw.split(',').any(|p| p.trim() == etag || p.trim() == "*"))
-}
-
-fn dir_size(dir: &Path) -> (usize, u64) {
-    let mut files = 0usize;
-    let mut bytes = 0u64;
-    let Ok(entries) = std::fs::read_dir(dir) else { return (0, 0) };
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if p.is_dir() {
-            let (f, b) = dir_size(&p);
-            files += f;
-            bytes += b;
-        } else if let Ok(m) = entry.metadata() {
-            files += 1;
-            bytes += m.len();
-        }
-    }
-    (files, bytes)
 }
 
 /// `GET /api/cores/{id}?v={version}`: a core, packed. With its version in the address, it is kept for
@@ -501,26 +467,6 @@ async fn api_record_play(
     let (plays, last_played) =
         admin::record_play(&state.db(), &ident.profile_id, &key, now_secs());
     Json(serde_json::json!({ "ok": true, "plays": plays, "played": last_played })).into_response()
-}
-
-async fn api_cache_manifest(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if let Err(resp) = check_auth(&state, &headers) {
-        return resp;
-    }
-    let (core_files, core_bytes) = dir_size(&state.data_dir.join("web-cores"));
-    let (art_files, art_bytes) = dir_size(&state.art_dir);
-    let (save_files, save_bytes) = dir_size(&state.saves_dir);
-    let games = state.shelf.list().games.len();
-    let meta_db_bytes = std::fs::metadata(state.data_dir.join("library.sqlite"))
-        .map_or(0, |m| m.len());
-    Json(serde_json::json!({
-        "cores": { "files": core_files, "bytes": core_bytes },
-        "art": { "files": art_files, "bytes": art_bytes },
-        "saves": { "files": save_files, "bytes": save_bytes },
-        "meta_db_bytes": meta_db_bytes,
-        "games": games,
-    }))
-    .into_response()
 }
 
 async fn api_rescan(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -1268,7 +1214,7 @@ async fn api_server_create_key(
     let public_url = public_url_for(&headers);
     match res {
         Ok((info, key)) => {
-            let pairing_string = frontend::qr::build_sealskin_pairing(&key, &public_url);
+            let pairing_string = frontend::qr::pairing_text(&key, &public_url);
             let browser_url = frontend::qr::build_browser_link(&public_url, &key);
             (
                 StatusCode::CREATED,
@@ -1640,8 +1586,6 @@ async fn main() {
         .route("/api/me", get(api_me))
         .route("/api/auth/login", post(api_login))
         .route("/api/auth/logout", post(api_logout))
-        .route("/api/status", get(api_status))
-        .route("/api/cache/manifest", get(api_cache_manifest))
         .route("/api/cores", get(api_cores))
         .route("/api/cores/coming", get(api_cores_coming))
         .route("/api/cores/check", post(api_cores_check))
