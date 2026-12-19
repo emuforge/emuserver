@@ -2,6 +2,7 @@
 // The real Rust emuforge frontend (emuserver_web.wasm) owns ALL screens:
 // Home, Settings (including Server admin, Profiles, QR Pairing & Metadata), LoadingScreen, and PauseMenu.
 
+import { GamePicture } from "/game-picture.js";
 import { fetchCore, fetchRomCached, getCacheStats, clearAllCaches } from "/cache.js";
 
 const loginOverlay = document.getElementById("login-overlay");
@@ -46,7 +47,7 @@ function askText(title, label, defaultValue = "", placeholder = "") {
 const feCanvas = document.getElementById("frontend-canvas");
 const feCtx = feCanvas.getContext("2d", { alpha: true });
 const gameCanvas = document.getElementById("game-canvas");
-const gameCtx = gameCanvas.getContext("2d", { alpha: false });
+let gamePicture = null;
 const gameToast = document.getElementById("game-toast");
 
 const encoder = new TextEncoder();
@@ -74,10 +75,9 @@ let audioCtx = null;
 let audioNode = null;
 let gainNode = null;
 let coreAspect = 0;
-let firstAspect = "Console";
+// The shape with dots that are as wide as they are high, where the core says it.
+let squareAspect = 0;
 let appSettings = {
-  aspect: "Console",
-  integer_scale: false,
   volume: 100,
   show_fps: false,
 };
@@ -564,11 +564,12 @@ async function stateSlots() {
 // Saves in the first free slot. When there is none, the state is kept beside them.
 // What the game shows now, for the list of its states.
 async function bringPicture(id) {
-  const scale = Math.min(1, 480 / gameCanvas.width);
+  if (!gamePicture.last) return;
+  const { width, height } = gamePicture.last;
   const small = document.createElement("canvas");
-  small.width = Math.max(1, Math.round(gameCanvas.width * scale));
-  small.height = Math.max(1, Math.round(small.width / (coreAspect || gameCanvas.width / gameCanvas.height)));
-  small.getContext("2d").drawImage(gameCanvas, 0, 0, small.width, small.height);
+  small.width = Math.min(480, width);
+  small.height = Math.max(1, Math.round(small.width / (coreAspect || width / height)));
+  small.getContext("2d").drawImage(gamePicture.alone(), 0, 0, small.width, small.height);
   const picture = await new Promise((done) => small.toBlob(done, "image/png"));
   if (picture) await fetch(`/api/saves/${id}/picture`, { method: "PUT", credentials: "same-origin", body: picture });
 }
@@ -620,9 +621,10 @@ async function loadSlot(slot) {
 }
 
 function takeScreenshot() {
+  if (!gamePicture.last) return;
   const a = document.createElement("a");
   a.download = `${(activeGame?.title || "emuforge").replace(/[^\p{L}\p{N} _-]+/gu, "").trim() || "emuforge"}.png`;
-  a.href = gameCanvas.toDataURL("image/png");
+  a.href = gamePicture.alone().toDataURL("image/png");
   a.click();
 }
 
@@ -893,7 +895,7 @@ function setPaused(next) {
     const opening = writeUtf8(JSON.stringify({
       slot: activeStateSlot,
       save: saveSize,
-      size: [gameCanvas.width, gameCanvas.height],
+      size: [gamePicture.last?.width || 0, gamePicture.last?.height || 0],
     }));
     ui.ef_menu_open(opening.ptr, opening.len);
     opening.free();
@@ -1336,14 +1338,9 @@ function attachInputListeners() {
   // Pointer / touch forwarding straight into cores (DS touchscreen, light-guns, mice).
   const sendGamePointer = (e, left, right) => {
     if (!activeGame || !worker || isPaused) return;
-    const r = gameCanvas.getBoundingClientRect();
-    if (r.width <= 0 || r.height <= 0) return;
-    const x = Math.round(((e.clientX - r.left) / r.width) * gameCanvas.width);
-    const y = Math.round(((e.clientY - r.top) / r.height) * gameCanvas.height);
-    const inside = x >= 0 && y >= 0 && x < gameCanvas.width && y < gameCanvas.height;
     worker.postMessage({
       type: "pointer",
-      dot: inside ? [x, y] : null,
+      dot: gamePicture.dotAt(e.clientX, e.clientY),
       buttons: [Boolean(left), Boolean(right)],
     });
   };
@@ -1363,17 +1360,9 @@ function applyAppSetting(id, value) {
     } else if (!value && document.fullscreenElement) {
       document.exitFullscreen?.().catch(() => {});
     }
-  } else if (id === "aspect") {
-    // Until the player chooses one, it is as the core says. Dots can be square too.
-    const own = coreAspect > 0 ? coreAspect : 4 / 3;
-    const dots = gameCanvas.width / gameCanvas.height;
-    const shape = value === firstAspect ? own : { "4:3": 4 / 3, "16:9": 16 / 9, Console: dots }[value] || own;
-    const stretch = value === "Stretch";
-    gameCanvas.style.aspectRatio = stretch ? "auto" : String(shape);
-    gameCanvas.style.width = stretch ? "100vw" : `min(100vw, calc(100vh * ${shape}))`;
-    gameCanvas.style.height = stretch ? "100vh" : "auto";
-  } else if (id === "integer_scale") {
-    gameCanvas.style.imageRendering = value ? "pixelated" : "auto";
+  } else if (id === "aspect" || id === "integer_scale") {
+    // The menu's session has them, which says where the picture is.
+    gamePicture?.draw();
   } else if (id === "volume" && gainNode) {
     const v = Math.max(0, Math.min(1, Number(value) / 100));
     gainNode.gain.value = v;
@@ -1535,6 +1524,7 @@ async function startGame(req) {
   playSession = Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, "0")).join("");
   activeGame = req;
   coreAspect = 0;
+  squareAspect = 0;
   coreHello = null;
   lastInputs = [];
   keyHeld.clear();
@@ -1590,7 +1580,6 @@ async function startGame(req) {
         const chosen = readOutJson(ui.ef_game_comes(comes.ptr, comes.len)) || {};
         comes.free();
         if (chosen.error) return exitGame(chosen.error);
-        firstAspect = msg.hello.settings?.find((s) => s.id === "aspect")?.default || "4:3";
         for (const [id, value] of Object.entries(chosen.page)) if (id !== "fullscreen") applyAppSetting(id, value);
         const transfer = [source.bytes, saveBytes].filter(Boolean);
         worker.postMessage(
@@ -1604,6 +1593,7 @@ async function startGame(req) {
           frame_rate: msg.fps,
           changes_discs: Boolean(msg.info.changes_discs),
         }));
+        squareAspect = msg.info.square || 0;
         ui.ef_game_runs(runs.ptr, runs.len);
         runs.free();
         setLoading(null);
@@ -1612,16 +1602,8 @@ async function startGame(req) {
         toast(`${coreHello.emulator.name} ${coreHello.emulator.version} - Press Guide / Esc for menu`);
         await initAudio(msg.soundRate);
       } else if (msg.type === "frame") {
-        if (gameCanvas.width !== msg.width || gameCanvas.height !== msg.height) {
-          gameCanvas.width = msg.width;
-          gameCanvas.height = msg.height;
-        }
-        if (msg.aspect > 0 && msg.aspect !== coreAspect) {
-          coreAspect = msg.aspect;
-          applyAppSetting("aspect", appSettings.aspect);
-        }
-        const rgba = new Uint8ClampedArray(msg.rgba);
-        gameCtx.putImageData(new ImageData(rgba, msg.width, msg.height), 0, 0);
+        if (msg.aspect > 0) coreAspect = msg.aspect;
+        gamePicture.show(new Uint8ClampedArray(msg.rgba), msg.width, msg.height);
         if (msg.pcm && audioNode) {
           audioNode.port.postMessage({ pcm: msg.pcm }, [msg.pcm]);
         }
@@ -1683,6 +1665,7 @@ function exitGame(errText = "") {
   blockGameInput = false;
   keyHeld.clear();
   gameCanvas.classList.add("hidden");
+  gamePicture?.clear();
   feCanvas.classList.remove("hidden");
   feCanvas.classList.remove("over-game");
   if (ui) {
@@ -1731,6 +1714,12 @@ async function bootFrontend() {
   feCanvas.height = h;
   ui.ef_init(w, h, dpr, touch ? 1 : 0);
 
+  const shaders = [0, 1].map((which) => decoder.decode(readOutBytes(ui.ef_picture_shader(which))));
+  gamePicture = new GamePicture(gameCanvas, shaders, ([width, height], [dots, lines]) => {
+    const square = squareAspect || dots / lines;
+    const length = ui.ef_game_place(width, height, dots, lines, coreAspect || 4 / 3, square);
+    return length ? new Int32Array(readOutBytes(length).buffer) : [0, 0, width, height];
+  });
   attachInputListeners();
   await bringPersonsFiles();
   await refreshLibrary();

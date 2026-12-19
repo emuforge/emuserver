@@ -849,6 +849,34 @@ pub extern "C" fn ef_game_input(ptr: *const u8, len: usize) -> usize {
     })
 }
 
+/// The app's shaders for the game's picture: the vertex one (0) and the fragment one (1).
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_picture_shader(which: u32) -> usize {
+    with_state(|st| {
+        st.out_buf = forge_app::picture::shaders()[usize::from(which != 0)].clone().into_bytes();
+        st.out_buf.len()
+    })
+}
+
+/// Where the game's picture is in a window of this size, as four numbers of 32 bits: its left and
+/// bottom edges, and its size ([`Running::place`]).
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_game_place(
+    window_width: u32,
+    window_height: u32,
+    width: u32,
+    height: u32,
+    core: f64,
+    square: f64,
+) -> usize {
+    with_state(|st| {
+        let Some(running) = &st.game else { return 0 };
+        let place = running.place((window_width, window_height), (width, height), core, square);
+        st.out_buf = place.iter().flat_map(|at| at.to_le_bytes()).collect();
+        st.out_buf.len()
+    })
+}
+
 /// Opens the app's own menu over the game, which is held.
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_menu_open(ptr: *const u8, len: usize) {

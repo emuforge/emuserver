@@ -7,6 +7,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use forge_app::control::{Control, Itself, Target, shown};
 use forge_app::mirror::{self, Game};
+use forge_app::picture::place_of;
 use forge_app::names::{KeyCode, PadAxis, PadButton, PadRead};
 use forge_app::session::{FarSlot, Owner, ResetHow, Session};
 use forge_app::standalone::{Controls, Input};
@@ -149,6 +150,25 @@ impl Running {
         self.session = mirror::open(&self.hello, game, &values)?;
         self.show_slots();
         Ok(())
+    }
+
+    /// Where the game's picture is in the window: its left and bottom edges, and its size. `core` is
+    /// the shape that the core gives it until the player chooses one, and `square` the one with dots
+    /// that are as wide as they are high.
+    pub fn place(&self, window: (u32, u32), size: (u32, u32), core: f64, square: f64) -> [i32; 4] {
+        let settings = self.session.settings();
+        let now = |id: &str| settings.iter().find(|s| s.id == id);
+        let integer = now("integer_scale").is_some_and(|s| s.value != 0);
+        let chosen = now("aspect").filter(|s| s.value != s.default);
+        let chosen = chosen.map(|s| shown(s.values, s.value));
+        let shape = match chosen.as_ref().and_then(Value::as_str) {
+            None => Some(core),
+            Some("4:3") => Some(4.0 / 3.0),
+            Some("16:9") => Some(16.0 / 9.0),
+            Some("Console") => Some(square),
+            Some(_) => None,
+        };
+        place_of(window, size, shape, integer)
     }
 
     pub fn opens(&mut self, with: &Opening) {

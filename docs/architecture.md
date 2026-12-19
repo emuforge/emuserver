@@ -142,6 +142,12 @@ each player holds.
 The app keeps profiles, controls and layouts in small files (`forge_app::texts`). In a browser they
 are in memory, come from `/api/files` when a person signs in, and go there when they change.
 
+## The game's picture
+
+The page draws it with the app's own shader (`forge_app::picture`, `web/game-picture.js`), where the app
+would have it for the settings Aspect and Integer scaling. The canvas has a dot for each pixel of the
+screen, so the browser scales nothing.
+
 ## Saves
 
 Of what a game keeps by itself, one save is **in use**: the one that was written last, unless a
