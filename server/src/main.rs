@@ -1,6 +1,7 @@
 //! `emuserver`: self-hosted server for emuforge games, wasm cores, versioned saves, and the
 //! browser-compiled emuforge frontend.
 
+mod admin;
 mod auth;
 mod saves;
 mod scan;
@@ -26,12 +27,14 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 struct AppState {
     db: Mutex<Connection>,
     root_key_hash: String,
-    roms_dirs: Vec<PathBuf>,
+    data_dir: PathBuf,
     cores_dir: PathBuf,
     saves_dir: PathBuf,
     art_dir: PathBuf,
     extra_art_dirs: Vec<PathBuf>,
     web_dir: PathBuf,
+    meta: Mutex<Option<frontend::meta::Meta>>,
+    scrape_status: Mutex<Option<String>>,
 }
 
 #[derive(Deserialize)]
@@ -233,16 +236,17 @@ async fn api_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
         return resp;
     }
     let cores = scan::scan_wasm_cores(&state.cores_dir);
-    let game_count: usize = {
+    let (game_count, roms_dirs): (usize, Vec<PathBuf>) = {
         let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        db.query_row("SELECT COUNT(*) FROM games", [], |r| r.get::<_, i64>(0))
-            .map_or(0, |n| n as usize)
+        let n = db.query_row("SELECT COUNT(*) FROM games", [], |r| r.get::<_, i64>(0))
+            .map_or(0, |n| n as usize);
+        (n, admin::list_folders(&db))
     };
     Json(serde_json::json!({
         "version": env!("CARGO_PKG_VERSION"),
         "games": game_count,
         "cores": cores.len(),
-        "roms_dirs": state.roms_dirs.iter().map(|p| p.display().to_string()).collect::<Vec<_>>()
+        "roms_dirs": roms_dirs.iter().map(|p| p.display().to_string()).collect::<Vec<_>>()
     }))
     .into_response()
 }
@@ -302,7 +306,12 @@ async fn api_games(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
     };
     match games {
         Ok(mut list) => {
-            enrich_from_catalogs(&state.roms_dirs, &mut list);
+            let roms_dirs = {
+                let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                admin::list_folders(&db)
+            };
+            admin::enrich_from_meta_db(&state.data_dir, &mut list);
+            enrich_from_catalogs(&roms_dirs, &mut list);
             Json(list).into_response()
         }
         Err(e) => (
@@ -320,7 +329,8 @@ async fn api_rescan(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
     let cores = core_ids(&state.cores_dir);
     let result = {
         let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        scan::rescan_into_db(&db, &state.roms_dirs, &cores)
+        let roms_dirs = admin::list_folders(&db);
+        scan::rescan_into_db(&db, &roms_dirs, &cores)
     };
     match result {
         Ok(count) => Json(serde_json::json!({ "ok": true, "games": count })).into_response(),
@@ -561,6 +571,319 @@ fn mime_for(path: &Path) -> &'static str {
     }
 }
 
+async fn api_server_info(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(resp) = check_auth(&state, &headers) {
+        return resp;
+    }
+    let cores = scan::scan_wasm_cores(&state.cores_dir).len();
+    let (games, folders, keys) = {
+        let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let n = db.query_row("SELECT COUNT(*) FROM games", [], |r| r.get::<_, i64>(0))
+            .map_or(0, |n| n as usize);
+        (n, admin::list_folders(&db), admin::list_keys(&db))
+    };
+    let creds = frontend::meta::creds::Credentials::read(&state.data_dir);
+    let scrape_status = state.scrape_status.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    Json(serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "games": games,
+        "cores": cores,
+        "folders": folders.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+        "keys": keys,
+        "has_igdb": !creds.igdb_client_id.is_empty() && !creds.igdb_client_secret.is_empty(),
+        "has_sgdb": !creds.steamgriddb_api_key.is_empty(),
+        "scrape_status": scrape_status,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct FolderReq {
+    path: String,
+}
+
+async fn api_server_add_folder(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<FolderReq>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers) {
+        return resp;
+    }
+    let cores = core_ids(&state.cores_dir);
+    let res = {
+        let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        admin::add_folder(&db, &req.path, now_secs()).and_then(|p| {
+            let dirs = admin::list_folders(&db);
+            let count = scan::rescan_into_db(&db, &dirs, &cores)?;
+            Ok((p, count))
+        })
+    };
+    match res {
+        Ok((path, games)) => Json(serde_json::json!({ "ok": true, "path": path.display().to_string(), "games": games })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_server_remove_folder(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<FolderReq>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers) {
+        return resp;
+    }
+    let cores = core_ids(&state.cores_dir);
+    let (ok, games) = {
+        let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ok = admin::remove_folder(&db, &req.path);
+        let dirs = admin::list_folders(&db);
+        let count = scan::rescan_into_db(&db, &dirs, &cores).unwrap_or(0);
+        (ok, count)
+    };
+    Json(serde_json::json!({ "ok": ok, "games": games })).into_response()
+}
+
+#[derive(Deserialize)]
+struct CreateKeyReq {
+    name: String,
+}
+
+async fn api_server_create_key(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<CreateKeyReq>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers) {
+        return resp;
+    }
+    let res = {
+        let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        admin::create_key(&db, &req.name, now_secs())
+    };
+    match res {
+        Ok((info, key)) => (StatusCode::CREATED, Json(serde_json::json!({ "info": info, "key": key }))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_server_revoke_key(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers) {
+        return resp;
+    }
+    let ok = {
+        let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        admin::revoke_key(&db, &id)
+    };
+    Json(serde_json::json!({ "ok": ok })).into_response()
+}
+
+#[derive(Deserialize)]
+struct CredsReq {
+    igdb_id: Option<String>,
+    igdb_secret: Option<String>,
+    sgdb_key: Option<String>,
+}
+
+async fn api_meta_creds(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<CredsReq>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers) {
+        return resp;
+    }
+    let mut creds = frontend::meta::creds::Credentials::read(&state.data_dir);
+    if let Some(v) = req.igdb_id {
+        creds.igdb_client_id = v.trim().to_owned();
+    }
+    if let Some(v) = req.igdb_secret {
+        creds.igdb_client_secret = v.trim().to_owned();
+    }
+    if let Some(v) = req.sgdb_key {
+        creds.steamgriddb_api_key = v.trim().to_owned();
+    }
+    if let Err(e) = creds.write(&state.data_dir) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response();
+    }
+    if let Some(meta) = state.meta.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref() {
+        meta.reload_credentials();
+    }
+    Json(serde_json::json!({ "ok": true })).into_response()
+}
+
+#[derive(Deserialize)]
+struct ScrapeReq {
+    system: Option<String>,
+}
+
+async fn api_meta_scrape(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<ScrapeReq>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers) {
+        return resp;
+    }
+    let cores = core_ids(&state.cores_dir);
+    let games = {
+        let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        scan::list_games(&db, &cores).unwrap_or_default()
+    };
+    let meta_games: Vec<frontend::meta::Game> = games
+        .into_iter()
+        .filter(|g| req.system.as_deref().is_none_or(|s| s.eq_ignore_ascii_case(&g.system)))
+        .filter_map(|g| {
+            let sys_idx = frontend::system(&g.system)?;
+            Some(frontend::meta::Game {
+                versions: vec![frontend::meta::Version {
+                    system: sys_idx,
+                    name: g.filename.clone(),
+                    tags: g.tags,
+                    identity: frontend::identify::Identity { id: g.id, ..Default::default() },
+                    title: None,
+                    disc: matches!(g.system.as_str(), "psx" | "ps2" | "xbox" | "segacd"),
+                }],
+            })
+        })
+        .collect();
+    let count = meta_games.len();
+    {
+        let mut guard = state.meta.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(meta) = guard.as_mut() {
+            let label = req.system.clone().unwrap_or_else(|| "All Systems".into());
+            meta.scrape(meta_games, frontend::meta::ProviderChoice::RegVault, true, label);
+        }
+    }
+    *state.scrape_status.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+        Some(format!("Queued {count} games for scraping..."));
+    Json(serde_json::json!({ "ok": true, "queued": count })).into_response()
+}
+
+#[derive(Deserialize)]
+struct TestIgdbReq {
+    client_id: String,
+    client_secret: String,
+}
+
+#[derive(Deserialize)]
+struct TestSgdbReq {
+    api_key: String,
+}
+
+async fn api_meta_test_igdb(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<TestIgdbReq>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers) {
+        return resp;
+    }
+    {
+        let mut guard = state.meta.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(meta) = guard.as_mut() else {
+            return Json(serde_json::json!({ "ok": false, "message": "Metadata worker unavailable" }))
+                .into_response();
+        };
+        meta.test_igdb(req.client_id, req.client_secret);
+    }
+    for _ in 0..120 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let res = {
+            let mut guard = state.meta.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.as_mut().and_then(|m| m.take_igdb_test())
+        };
+        if let Some(outcome) = res {
+            return match outcome {
+                Ok(msg) => Json(serde_json::json!({ "ok": true, "message": msg })).into_response(),
+                Err(msg) => Json(serde_json::json!({ "ok": false, "message": msg })).into_response(),
+            };
+        }
+    }
+    Json(serde_json::json!({ "ok": false, "message": "Timed out testing IGDB credentials" }))
+        .into_response()
+}
+
+async fn api_meta_test_sgdb(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<TestSgdbReq>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers) {
+        return resp;
+    }
+    {
+        let mut guard = state.meta.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(meta) = guard.as_mut() else {
+            return Json(serde_json::json!({ "ok": false, "message": "Metadata worker unavailable" }))
+                .into_response();
+        };
+        meta.test_steamgriddb(req.api_key);
+    }
+    for _ in 0..120 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let res = {
+            let mut guard = state.meta.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.as_mut().and_then(|m| m.take_sgdb_test())
+        };
+        if let Some(outcome) = res {
+            return match outcome {
+                Ok(msg) => Json(serde_json::json!({ "ok": true, "message": msg })).into_response(),
+                Err(msg) => Json(serde_json::json!({ "ok": false, "message": msg })).into_response(),
+            };
+        }
+    }
+    Json(serde_json::json!({ "ok": false, "message": "Timed out testing SteamGridDB API key" }))
+        .into_response()
+}
+
+async fn api_meta_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(resp) = check_auth(&state, &headers) {
+        return resp;
+    }
+    let (status, today, limit) = {
+        let mut guard = state.meta.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(meta) = guard.as_mut() {
+            let _ = meta.take_found();
+            let p = meta.progress().map(|p| {
+                serde_json::json!({
+                    "active": p.active,
+                    "done": p.done,
+                    "total": p.total,
+                    "matched": p.matched,
+                    "missed": p.missed,
+                    "label": p.label,
+                    "now": p.now,
+                    "note": p.note,
+                })
+            });
+            if let Some(prog) = meta.progress() {
+                *state.scrape_status.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    if prog.active {
+                        Some(format!("Scraping {}/{}: {}", prog.done, prog.total, prog.now))
+                    } else if let Some(note) = &prog.note {
+                        Some(note.clone())
+                    } else {
+                        Some(format!("Done: {} matched of {}", prog.matched, prog.total))
+                    };
+            }
+            (p, meta.regvault_today(), meta.regvault_limit())
+        } else {
+            (None, 0, 1000)
+        }
+    };
+    Json(serde_json::json!({
+        "progress": status,
+        "regvault_today": today,
+        "regvault_limit": limit,
+    }))
+    .into_response()
+}
+
 async fn api_get_settings(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if let Err(resp) = check_auth(&state, &headers) {
         return resp;
@@ -603,8 +926,17 @@ async fn api_art(
     if let Err(resp) = check_auth(&state, &headers) {
         return resp;
     }
+    let mut dynamic_dirs: Vec<PathBuf> = {
+        let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        admin::list_folders(&db)
+            .into_iter()
+            .filter_map(|p| p.parent().map(|par| par.join("art")))
+            .filter(|p| p.is_dir())
+            .collect()
+    };
+    dynamic_dirs.extend(state.extra_art_dirs.iter().cloned());
     let mut found = None;
-    for dir in std::iter::once(&state.art_dir).chain(state.extra_art_dirs.iter()) {
+    for dir in std::iter::once(&state.art_dir).chain(dynamic_dirs.iter()) {
         if let Some(path) = safe_join(dir, &key)
             && path.is_file()
         {
@@ -693,7 +1025,13 @@ async fn main() {
     if let Some(env_art) = std::env::var_os("EMUSERVER_ART_DIR") {
         extra_art_dirs.push(PathBuf::from(env_art));
     }
-    for root in &roms_dirs {
+
+    let db_path = data_dir.join("emuserver.sqlite");
+    let conn = init_db(&db_path).expect("database initialization failed");
+    admin::init_tables(&conn).expect("admin table initialization failed");
+    admin::seed_folders_if_empty(&conn, &roms_dirs, now_secs());
+    let active_roms_dirs = admin::list_folders(&conn);
+    for root in &active_roms_dirs {
         if let Some(parent) = root.parent() {
             let sibling_art = parent.join("art");
             if sibling_art.is_dir() {
@@ -701,11 +1039,9 @@ async fn main() {
             }
         }
     }
-
-    let db_path = data_dir.join("emuserver.sqlite");
-    let conn = init_db(&db_path).expect("database initialization failed");
     let available = core_ids(&cores_dir);
-    let game_count = scan::rescan_into_db(&conn, &roms_dirs, &available).unwrap_or(0);
+    let game_count = scan::rescan_into_db(&conn, &active_roms_dirs, &available).unwrap_or(0);
+    let meta = frontend::meta::Meta::open(&data_dir, &data_dir.join("library.sqlite"), true).ok();
 
     eprintln!("emuserver {}", env!("CARGO_PKG_VERSION"));
     eprintln!("  bind:      http://{bind}");
@@ -714,7 +1050,7 @@ async fn main() {
     eprintln!("  web dir:   {}", web_dir.display());
     eprintln!(
         "  roms dirs: {} ({} games found, read-only)",
-        roms_dirs.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "),
+        active_roms_dirs.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "),
         game_count
     );
     if created {
@@ -726,12 +1062,14 @@ async fn main() {
     let state = Arc::new(AppState {
         db: Mutex::new(conn),
         root_key_hash,
-        roms_dirs,
+        data_dir,
         cores_dir,
         saves_dir,
         art_dir,
         extra_art_dirs,
         web_dir,
+        meta: Mutex::new(meta),
+        scrape_status: Mutex::new(None),
     });
 
     let app = Router::new()
@@ -747,6 +1085,15 @@ async fn main() {
         .route("/api/games/{id}/saves/latest", get(api_save_latest))
         .route("/api/games/{id}/saves/{version_id}", get(api_save_version).delete(api_delete_save))
         .route("/api/library/rescan", post(api_rescan))
+        .route("/api/server/info", get(api_server_info))
+        .route("/api/server/folders", post(api_server_add_folder).delete(api_server_remove_folder))
+        .route("/api/server/keys", post(api_server_create_key))
+        .route("/api/server/keys/{id}", axum::routing::delete(api_server_revoke_key))
+        .route("/api/meta/creds", post(api_meta_creds))
+        .route("/api/meta/test-igdb", post(api_meta_test_igdb))
+        .route("/api/meta/test-sgdb", post(api_meta_test_sgdb))
+        .route("/api/meta/scrape", post(api_meta_scrape))
+        .route("/api/meta/status", get(api_meta_status))
         .route("/api/settings", get(api_get_settings).put(api_put_settings))
         .route("/api/art/{*key}", get(api_art))
         .route("/", get(serve_index))

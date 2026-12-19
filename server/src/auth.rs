@@ -124,7 +124,7 @@ pub fn extract_token(headers: &HeaderMap) -> Option<String> {
     None
 }
 
-/// Checks if incoming headers carry either the root key (as Bearer) or a valid session token.
+/// Checks if incoming headers carry the root key, an active `efk_` app key, or a valid session.
 pub fn is_authorized(conn: &Connection, root_key_hash: &str, headers: &HeaderMap, now_secs: i64) -> bool {
     let Some(token) = extract_token(headers) else {
         return false;
@@ -132,6 +132,9 @@ pub fn is_authorized(conn: &Connection, root_key_hash: &str, headers: &HeaderMap
     let hash = sha256_hex(token.as_bytes());
     if constant_time_eq(hash.as_bytes(), root_key_hash.as_bytes()) {
         return true;
+    }
+    if token.starts_with("efk_") {
+        return crate::admin::verify_api_key(conn, &token, now_secs);
     }
     valid_session(conn, &token, now_secs)
 }

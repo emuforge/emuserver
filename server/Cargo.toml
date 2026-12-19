@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 axum = "0.8"
+frontend = { path = "../../frontend" }
 getrandom = "0.3"
 http = "1"
 rusqlite = { version = "0.37", features = ["bundled"] }

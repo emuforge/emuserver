@@ -1,55 +1,51 @@
-// emuserver browser host: mounts the FULL Rust emuforge Front view (Home + Settings + all 4
-// shells + Controllers + Touch Controls + Core Settings + Saves) onto a full-viewport canvas,
-// and launches any of the 20 forge-wasm cores inside a Web Worker with AudioWorklet, pointer/touch,
-// analog gamepad axes, live core settings, and immutable versioned battery + state saves.
+// emuserver browser host: single pane of glass.
+// The real Rust emuforge frontend (emuserver_web.wasm) owns ALL screens:
+// Home, Settings (including Server admin & Metadata), LoadingScreen, and PauseMenu.
 
 const loginOverlay = document.getElementById("login-overlay");
 const loginForm = document.getElementById("login-form");
 const keyInput = document.getElementById("key-input");
 const loginError = document.getElementById("login-error");
-const cornerChip = document.getElementById("corner-chip");
-const logoutBtn = document.getElementById("logout-btn");
 
 const feCanvas = document.getElementById("frontend-canvas");
-const feCtx = feCanvas.getContext("2d", { alpha: false });
-
-const gameOverlay = document.getElementById("game-overlay");
+const feCtx = feCanvas.getContext("2d", { alpha: true });
 const gameCanvas = document.getElementById("game-canvas");
 const gameCtx = gameCanvas.getContext("2d", { alpha: false });
-const gameMenuBtn = document.getElementById("game-menu-btn");
 const gameToast = document.getElementById("game-toast");
-
-const pauseOverlay = document.getElementById("pause-overlay");
-const pauseTitle = document.getElementById("pause-title");
-const pauseSub = document.getElementById("pause-sub");
-const pauseBody = document.getElementById("pause-body");
-const resumeBtn = document.getElementById("resume-btn");
-const pauseTabBtns = [...document.querySelectorAll(".pause-tabs button")];
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
 let ui = null;
 let uiMemory = null;
-let rafId = 0;
+let started = false;
+let dragging = false;
+let activeGame = null;
+let isLoading = false;
+let isPaused = false;
+let fastForward = false;
 let worker = null;
 let audioCtx = null;
 let audioNode = null;
-let activeGame = null;
+let gainNode = null;
+let coreAspect = 0;
+let appSettings = {
+  aspect: "4:3",
+  integer_scale: false,
+  volume: 100,
+  show_fps: false,
+};
 let coreHello = null;
-let coreSettings = [];
 let buttonsMeta = [];
 let keyHeld = new Set();
 let lastInputKey = "";
 let lastUiPadMask = 0;
+let lastGuideHeld = false;
 let imageInFlight = new Set();
-let started = false;
-let dragging = false;
-let isPaused = false;
-let pauseTab = "main";
-let fastForward = false;
 let toastTimer = null;
 let settingsSaveTimer = null;
+let scrapePollTimer = null;
+let lastCreatedKey = null;
 
 const BTN = {
   Up: 0, Down: 1, Left: 2, Right: 3,
@@ -61,17 +57,13 @@ const BTN = {
 function writeUtf8(str) {
   const bytes = encoder.encode(str);
   const ptr = ui.ef_alloc(bytes.length || 1);
-  if (bytes.length > 0) {
-    new Uint8Array(uiMemory.buffer, ptr, bytes.length).set(bytes);
-  }
+  if (bytes.length > 0) new Uint8Array(uiMemory.buffer, ptr, bytes.length).set(bytes);
   return { ptr, len: bytes.length, free: () => ui.ef_dealloc(ptr, bytes.length || 1) };
 }
 
 function writeBytes(bytes) {
   const ptr = ui.ef_alloc(bytes.length || 1);
-  if (bytes.length > 0) {
-    new Uint8Array(uiMemory.buffer, ptr, bytes.length).set(bytes);
-  }
+  if (bytes.length > 0) new Uint8Array(uiMemory.buffer, ptr, bytes.length).set(bytes);
   return { ptr, len: bytes.length, free: () => ui.ef_dealloc(ptr, bytes.length || 1) };
 }
 
@@ -87,16 +79,14 @@ function readOutJson(len) {
 }
 
 function syncClock() {
-  if (ui) {
-    ui.ef_set_clock(performance.now(), BigInt(Math.floor(Date.now() / 1000)));
-  }
+  if (ui) ui.ef_set_clock(performance.now(), BigInt(Math.floor(Date.now() / 1000)));
 }
 
 function toast(text) {
   gameToast.textContent = text;
   gameToast.classList.remove("hidden");
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => gameToast.classList.add("hidden"), 2000);
+  toastTimer = setTimeout(() => gameToast.classList.add("hidden"), 2200);
 }
 
 async function apiJson(url, opts = {}) {
@@ -111,51 +101,12 @@ async function apiJson(url, opts = {}) {
 
 function showLogin() {
   loginOverlay.classList.remove("hidden");
-  cornerChip.classList.add("hidden");
   keyInput.focus();
 }
 
 function hideLogin() {
   loginOverlay.classList.add("hidden");
-  cornerChip.classList.remove("hidden");
   feCanvas.focus();
-}
-
-async function bootFrontend() {
-  if (started) {
-    await refreshLibrary();
-    hideLogin();
-    return;
-  }
-  started = true;
-  const res = await fetch("/emuserver_web.wasm", { credentials: "same-origin" });
-  if (!res.ok) throw new Error("Failed to load emuserver_web.wasm");
-  const bytes = await res.arrayBuffer();
-  const { instance } = await WebAssembly.instantiate(bytes, {});
-  ui = instance.exports;
-  uiMemory = ui.memory;
-
-  syncClock();
-  const { w, h, dpr, touch } = viewport();
-  feCanvas.width = w;
-  feCanvas.height = h;
-  ui.ef_init(w, h, dpr, touch ? 1 : 0);
-
-  attachInputListeners();
-  try {
-    const saved = await apiJson("/api/settings");
-    if (saved && saved.text) {
-      const sb = writeUtf8(saved.text);
-      ui.ef_set_settings(sb.ptr, sb.len);
-      sb.free();
-    }
-  } catch {
-    // ignore missing settings
-  }
-  await refreshLibrary();
-  hideLogin();
-  requestDraw();
-  loop();
 }
 
 function viewport() {
@@ -175,20 +126,289 @@ function resizeCanvas() {
   requestDraw();
 }
 
+function setLoading(state) {
+  isLoading = Boolean(state);
+  if (!ui) return;
+  if (state) {
+    feCanvas.classList.remove("hidden");
+    feCanvas.classList.remove("over-game");
+    const sb = writeUtf8(JSON.stringify(state));
+    ui.ef_set_loading(sb.ptr, sb.len);
+    sb.free();
+  } else {
+    ui.ef_clear_loading();
+  }
+  requestDraw();
+}
+
+async function fetchWithProgress(url, onProgress) {
+  const res = await fetch(url, { credentials: "same-origin" });
+  if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
+  const total = Number(res.headers.get("content-length")) || 0;
+  if (!res.body) {
+    const buf = await res.arrayBuffer();
+    onProgress(buf.byteLength, total || buf.byteLength);
+    return buf;
+  }
+  const reader = res.body.getReader();
+  const chunks = [];
+  let loaded = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    loaded += value.byteLength;
+    onProgress(loaded, total);
+  }
+  const out = new Uint8Array(loaded);
+  let off = 0;
+  for (const c of chunks) {
+    out.set(c, off);
+    off += c.byteLength;
+  }
+  return out.buffer;
+}
+
+function fmtBytes(n) {
+  if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  if (n >= 1024) return `${(n / 1024).toFixed(0)} KB`;
+  return `${n} B`;
+}
+
+async function refreshServerInfo() {
+  try {
+    const info = await apiJson("/api/server/info");
+    if (lastCreatedKey) info.last_created_key = lastCreatedKey;
+    const sb = writeUtf8(JSON.stringify(info));
+    ui.ef_set_server_info(sb.ptr, sb.len);
+    sb.free();
+    requestDraw();
+  } catch {
+    // ignore transient errors
+  }
+}
+
 async function refreshLibrary() {
-  const [cores, games] = await Promise.all([
-    apiJson("/api/cores"),
-    apiJson("/api/games"),
-  ]);
-  const coreIds = cores.map((c) => c.id);
-  const cBuf = writeUtf8(JSON.stringify(coreIds));
+  const [cores, games] = await Promise.all([apiJson("/api/cores"), apiJson("/api/games")]);
+  const cBuf = writeUtf8(JSON.stringify(cores.map((c) => c.id)));
   ui.ef_set_available_cores(cBuf.ptr, cBuf.len);
   cBuf.free();
-
   const gBuf = writeUtf8(JSON.stringify(games));
   ui.ef_set_games(gBuf.ptr, gBuf.len);
   gBuf.free();
+  await refreshServerInfo();
   requestDraw();
+}
+
+async function pollScrapeStatus() {
+  clearInterval(scrapePollTimer);
+  scrapePollTimer = setInterval(async () => {
+    try {
+      const st = await apiJson("/api/meta/status");
+      await refreshServerInfo();
+      if (!st.progress || !st.progress.active) {
+        clearInterval(scrapePollTimer);
+        scrapePollTimer = null;
+        await refreshLibrary();
+      }
+    } catch {
+      clearInterval(scrapePollTimer);
+      scrapePollTimer = null;
+    }
+  }, 1500);
+}
+
+async function dispatchFrontAction(raw) {
+  let msg;
+  try {
+    msg = JSON.parse(raw);
+  } catch {
+    return;
+  }
+  if (msg.action === "server_rescan") {
+    await apiJson("/api/library/rescan", { method: "POST" });
+    await refreshLibrary();
+  } else if (msg.action === "server_add_folder") {
+    const path = window.prompt("Server read-only ROM folder path (e.g. /home/user/Roms):");
+    if (path && path.trim()) {
+      await apiJson("/api/server/folders", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: path.trim() }),
+      }).catch((e) => toast(e.message));
+      await refreshLibrary();
+    }
+  } else if (msg.action === "server_remove_folder") {
+    await apiJson("/api/server/folders", {
+      method: "DELETE",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: msg.path }),
+    });
+    await refreshLibrary();
+  } else if (msg.action === "server_create_key") {
+    const name = window.prompt("Name for this pairing key:", "Living Room / Phone") || "Client Key";
+    const res = await apiJson("/api/server/keys", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name }),
+    });
+    lastCreatedKey = res.key;
+    await refreshServerInfo();
+    if (navigator.clipboard) navigator.clipboard.writeText(res.key).catch(() => {});
+  } else if (msg.action === "server_revoke_key") {
+    await apiJson(`/api/server/keys/${encodeURIComponent(msg.id)}`, { method: "DELETE" });
+    await refreshServerInfo();
+  } else if (msg.action === "scrape") {
+    await apiJson("/api/meta/scrape", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ system: msg.system || null }),
+    });
+    await refreshServerInfo();
+    pollScrapeStatus();
+  } else if (msg.action === "save_creds") {
+    await apiJson("/api/meta/creds", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        igdb_id: msg.igdb_id,
+        igdb_secret: msg.igdb_secret,
+        sgdb_key: msg.sgdb_key,
+      }),
+    });
+    await refreshServerInfo();
+  } else if (msg.action === "test_igdb") {
+    try {
+      const res = await apiJson("/api/meta/test-igdb", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          client_id: msg.client_id || "",
+          client_secret: msg.client_secret || "",
+        }),
+      });
+      const pb = writeUtf8("igdb");
+      const mb = writeUtf8(res.message || (res.ok ? "Connected" : "Failed"));
+      ui.ef_apply_meta_test(pb.ptr, pb.len, res.ok ? 1 : 0, mb.ptr, mb.len);
+      pb.free();
+      mb.free();
+      requestDraw();
+    } catch (e) {
+      const pb = writeUtf8("igdb");
+      const mb = writeUtf8(String(e.message || e));
+      ui.ef_apply_meta_test(pb.ptr, pb.len, 0, mb.ptr, mb.len);
+      pb.free();
+      mb.free();
+      requestDraw();
+    }
+  } else if (msg.action === "test_sgdb") {
+    try {
+      const res = await apiJson("/api/meta/test-sgdb", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ api_key: msg.api_key || "" }),
+      });
+      const pb = writeUtf8("sgdb");
+      const mb = writeUtf8(res.message || (res.ok ? "Connected" : "Failed"));
+      ui.ef_apply_meta_test(pb.ptr, pb.len, res.ok ? 1 : 0, mb.ptr, mb.len);
+      pb.free();
+      mb.free();
+      requestDraw();
+    } catch (e) {
+      const pb = writeUtf8("sgdb");
+      const mb = writeUtf8(String(e.message || e));
+      ui.ef_apply_meta_test(pb.ptr, pb.len, 0, mb.ptr, mb.len);
+      pb.free();
+      mb.free();
+      requestDraw();
+    }
+  } else if (msg.action === "server_signout") {
+    await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" });
+    lastCreatedKey = null;
+    showLogin();
+  }
+}
+
+async function refreshPauseStates() {
+  if (!activeGame) return;
+  try {
+    const saves = await apiJson(`/api/games/${encodeURIComponent(activeGame.game_id)}/saves`);
+    const states = saves.filter((s) => s.kind === "state");
+    const sb = writeUtf8(JSON.stringify(states));
+    ui.ef_pause_set_states(sb.ptr, sb.len);
+    sb.free();
+    requestDraw();
+  } catch {
+    // ignore
+  }
+}
+
+async function dispatchPauseAction(raw) {
+  let msg;
+  try {
+    msg = JSON.parse(raw);
+  } catch {
+    return;
+  }
+  switch (msg.action) {
+    case "resume":
+      setPaused(false);
+      break;
+    case "refresh_states":
+      await refreshPauseStates();
+      break;
+    case "save_state":
+      worker?.postMessage({ type: "save_state", note: new Date().toLocaleTimeString() });
+      setTimeout(refreshPauseStates, 450);
+      break;
+    case "load_state": {
+      const r = await fetch(`/api/games/${encodeURIComponent(activeGame.game_id)}/saves/${msg.id}`, {
+        credentials: "same-origin",
+      });
+      if (r.ok && worker) {
+        const buf = await r.arrayBuffer();
+        worker.postMessage({ type: "load_state", bytes: buf }, [buf]);
+        setPaused(false);
+      }
+      break;
+    }
+    case "delete_state":
+      await fetch(`/api/games/${encodeURIComponent(activeGame.game_id)}/saves/${msg.id}`, {
+        method: "DELETE",
+        credentials: "same-origin",
+      });
+      await refreshPauseStates();
+      break;
+    case "save_battery":
+      worker?.postMessage({ type: "request_battery_save", note: "manual" });
+      break;
+    case "fast_forward":
+      fastForward = Boolean(msg.on);
+      worker?.postMessage({ type: "fast_forward", on: fastForward });
+      break;
+    case "screenshot": {
+      const a = document.createElement("a");
+      a.download = `${(activeGame?.title || "emuforge").replace(/[^\w-]+/g, "_")}.png`;
+      a.href = gameCanvas.toDataURL("image/png");
+      a.click();
+      break;
+    }
+    case "reset":
+      worker?.postMessage({ type: "reset" });
+      setPaused(false);
+      break;
+    case "set_setting":
+      if (msg.owner === "app") {
+        appSettings[msg.setting] = msg.value;
+        applyAppSetting(msg.setting, msg.value);
+      } else {
+        worker?.postMessage({ type: "set_setting", setting: msg.setting, value: msg.value });
+      }
+      break;
+    case "quit":
+      exitGame();
+      break;
+  }
 }
 
 function syncDirtyState() {
@@ -206,14 +426,23 @@ function syncDirtyState() {
     }, 250);
   }
   if (ui.ef_take_rescan()) {
-    apiJson("/api/library/rescan", { method: "POST" })
-      .then(() => refreshLibrary())
-      .catch(() => {});
+    apiJson("/api/library/rescan", { method: "POST" }).then(refreshLibrary).catch(() => {});
+  }
+  const aLen = ui.ef_take_action();
+  if (aLen > 0) {
+    const list = readOutJson(aLen) || [];
+    for (const raw of list) dispatchFrontAction(raw);
+  }
+  const pLen = ui.ef_pause_take_actions();
+  if (pLen > 0) {
+    const list = readOutJson(pLen) || [];
+    for (const raw of list) dispatchPauseAction(raw);
   }
 }
 
 function requestDraw() {
   if (!ui) return;
+  if (activeGame && !isLoading && !isPaused) return;
   syncClock();
   const ptr = ui.ef_draw();
   const len = ui.ef_draw_len();
@@ -224,9 +453,7 @@ function requestDraw() {
   const launchLen = ui.ef_take_launch();
   if (launchLen > 0) {
     const req = readOutJson(launchLen);
-    if (req && req.game_id) {
-      startGame(req);
-    }
+    if (req && req.game_id) startGame(req);
   }
 }
 
@@ -253,51 +480,80 @@ function drainWantedImages() {
   }
 }
 
-function pollUiGamepad() {
-  if (activeGame || !ui) return;
+function setPaused(next) {
+  isPaused = next;
+  if (worker) worker.postMessage({ type: "pause", paused: next });
+  if (next) {
+    feCanvas.classList.remove("hidden");
+    feCanvas.classList.add("over-game");
+    const openJson = JSON.stringify({
+      title: activeGame?.title || "Paused",
+      subtitle: coreHello ? `${coreHello.emulator.name} ${coreHello.emulator.version}` : "",
+      fast_forward: fastForward,
+    });
+    const ob = writeUtf8(openJson);
+    ui.ef_pause_open(ob.ptr, ob.len);
+    ob.free();
+    refreshPauseStates();
+    requestDraw();
+  } else {
+    ui.ef_pause_close();
+    feCanvas.classList.add("hidden");
+    feCanvas.classList.remove("over-game");
+  }
+}
+
+function pollGamepad() {
   const pads = navigator.getGamepads ? navigator.getGamepads() : [];
   const pad = pads.find((p) => p && p.connected);
   if (!pad) {
+    lastGuideHeld = false;
     lastUiPadMask = 0;
     return;
   }
   const b = (i) => Boolean(pad.buttons[i]?.pressed);
+  // Xbox / PlayStation Guide button (buttons[16]) OR Select+Start OR L3+R3 toggles menu!
+  const guide = b(16) || (b(8) && b(9)) || (b(10) && b(11));
+  if (guide && !lastGuideHeld) {
+    if (activeGame && !isLoading) {
+      setPaused(!isPaused);
+    } else if (!activeGame && ui) {
+      ui.ef_toggle_settings();
+      requestDraw();
+    }
+  }
+  lastGuideHeld = guide;
+
+  if (!ui) return;
+  if (activeGame && !isPaused && !isLoading) {
+    sendGameInput();
+    return;
+  }
   const ax = pad.axes[0] || 0;
   const ay = pad.axes[1] || 0;
   const state = [
-    b(12) || ay < -0.5,
-    b(13) || ay > 0.5,
-    b(14) || ax < -0.5,
-    b(15) || ax > 0.5,
-    b(0), b(1), b(2), b(3),
-    b(4), b(5), b(6), b(7),
-    b(9), b(8),
+    b(12) || ay < -0.5, b(13) || ay > 0.5, b(14) || ax < -0.5, b(15) || ax > 0.5,
+    b(0), b(1), b(2), b(3), b(4), b(5), b(6), b(7), b(9), b(8),
   ];
   let mask = 0;
-  for (let i = 0; i < state.length; i++) {
-    if (state[i]) mask |= 1 << i;
-  }
+  for (let i = 0; i < state.length; i++) if (state[i]) mask |= 1 << i;
   const pressed = mask & ~lastUiPadMask;
   lastUiPadMask = mask;
   if (pressed) {
-    for (let i = 0; i < 14; i++) {
-      if (pressed & (1 << i)) ui.ef_press(i);
-    }
+    for (let i = 0; i < 14; i++) if (pressed & (1 << i)) ui.ef_press(i);
     requestDraw();
   }
 }
 
 function loop() {
-  if (ui && !activeGame) {
+  if (ui) {
     syncClock();
-    pollUiGamepad();
-    if (ui.ef_changed()) {
+    pollGamepad();
+    if ((!activeGame || isPaused || isLoading) && ui.ef_changed()) {
       requestDraw();
     }
-  } else if (activeGame && worker && !isPaused) {
-    sendGameInput();
   }
-  rafId = requestAnimationFrame(loop);
+  requestAnimationFrame(loop);
 }
 
 function mapUiKey(e) {
@@ -319,150 +575,6 @@ function mapUiKey(e) {
     default: return null;
   }
 }
-
-function attachInputListeners() {
-  window.addEventListener("resize", resizeCanvas);
-
-  window.addEventListener("keydown", (e) => {
-    if (!loginOverlay.classList.contains("hidden")) return;
-    if (activeGame) {
-      if (e.code === "Escape" || e.code === "F1") {
-        e.preventDefault();
-        setPaused(!isPaused);
-        return;
-      }
-      if (isPaused) return;
-      keyHeld.add(e.code);
-      sendGameInput();
-      if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Space", "Tab"].includes(e.code)) {
-        e.preventDefault();
-      }
-      return;
-    }
-    if (!ui) return;
-    if ((e.ctrlKey && e.code === "KeyF") || (!ui.ef_typing() && e.key === "/")) {
-      e.preventDefault();
-      ui.ef_find();
-      requestDraw();
-      return;
-    }
-    if (ui.ef_typing()) {
-      if (e.key.length === 1 && !e.ctrlKey && !e.metaKey) {
-        e.preventDefault();
-        const tb = writeUtf8(e.key);
-        ui.ef_text(tb.ptr, tb.len);
-        tb.free();
-        requestDraw();
-        return;
-      }
-      if (!["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Enter", "Escape", "Backspace", "Tab"].includes(e.code)) {
-        return;
-      }
-    }
-    const btn = mapUiKey(e);
-    if (btn !== null) {
-      e.preventDefault();
-      ui.ef_press(btn);
-      requestDraw();
-    }
-  });
-
-  window.addEventListener("keyup", (e) => {
-    keyHeld.delete(e.code);
-    if (activeGame && worker && !isPaused) sendGameInput();
-  });
-
-  feCanvas.addEventListener("pointerdown", (e) => {
-    if (!ui || activeGame) return;
-    feCanvas.focus();
-    const { dpr } = viewport();
-    const x = e.clientX * dpr;
-    const y = e.clientY * dpr;
-    if (ui.ef_drag(0, x, y)) {
-      dragging = true;
-      feCanvas.setPointerCapture(e.pointerId);
-      requestDraw();
-      return;
-    }
-    const how = e.button === 2 ? 2 : e.pointerType === "touch" ? 3 : 0;
-    ui.ef_point(x, y, how);
-    requestDraw();
-  });
-
-  feCanvas.addEventListener("pointermove", (e) => {
-    if (!dragging || !ui || activeGame) return;
-    const { dpr } = viewport();
-    ui.ef_drag(1, e.clientX * dpr, e.clientY * dpr);
-    requestDraw();
-  });
-
-  feCanvas.addEventListener("pointerup", (e) => {
-    if (!dragging || !ui) return;
-    dragging = false;
-    const { dpr } = viewport();
-    ui.ef_drag(2, e.clientX * dpr, e.clientY * dpr);
-    requestDraw();
-  });
-
-  feCanvas.addEventListener("dblclick", (e) => {
-    if (!ui || activeGame) return;
-    const { dpr } = viewport();
-    ui.ef_point(e.clientX * dpr, e.clientY * dpr, 1);
-    requestDraw();
-  });
-
-  feCanvas.addEventListener("contextmenu", (e) => e.preventDefault());
-
-  feCanvas.addEventListener("wheel", (e) => {
-    if (!ui || activeGame) return;
-    e.preventDefault();
-    const { dpr } = viewport();
-    if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
-      ui.ef_scroll_x(e.clientX * dpr, e.clientY * dpr, e.deltaX * dpr);
-    } else {
-      ui.ef_scroll(e.deltaY * dpr);
-    }
-    requestDraw();
-  }, { passive: false });
-
-  // Pointer / touchscreen forwarding straight to cores (DS touchscreen, light-guns, mice).
-  const sendGamePointer = (e, downLeft, downRight) => {
-    if (!activeGame || !worker || isPaused) return;
-    const r = gameCanvas.getBoundingClientRect();
-    if (r.width <= 0 || r.height <= 0) return;
-    const x = Math.round(((e.clientX - r.left) / r.width) * gameCanvas.width);
-    const y = Math.round(((e.clientY - r.top) / r.height) * gameCanvas.height);
-    const inside = x >= 0 && y >= 0 && x < gameCanvas.width && y < gameCanvas.height;
-    worker.postMessage({
-      type: "pointer",
-      dot: inside ? [x, y] : null,
-      buttons: [Boolean(downLeft), Boolean(downRight)],
-    });
-  };
-  gameCanvas.addEventListener("pointerdown", (e) => sendGamePointer(e, e.button === 0, e.button === 2));
-  gameCanvas.addEventListener("pointermove", (e) => {
-    if (e.buttons) sendGamePointer(e, (e.buttons & 1) !== 0, (e.buttons & 2) !== 0);
-  });
-  gameCanvas.addEventListener("pointerup", (e) => sendGamePointer(e, false, false));
-  gameCanvas.addEventListener("contextmenu", (e) => e.preventDefault());
-
-  logoutBtn.addEventListener("click", async () => {
-    await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" });
-    showLogin();
-  });
-
-  gameMenuBtn.addEventListener("click", () => setPaused(!isPaused));
-  resumeBtn.addEventListener("click", () => setPaused(false));
-  for (const btn of pauseTabBtns) {
-    btn.addEventListener("click", () => {
-      pauseTab = btn.dataset.tab;
-      for (const b of pauseTabBtns) b.classList.toggle("active", b === btn);
-      renderPauseBody();
-    });
-  }
-}
-
-// --- In-game input (all buttons + analog axes) ---
 
 function computeGameInput() {
   let mask = 0;
@@ -512,169 +624,166 @@ function sendGameInput() {
   }
 }
 
-// --- Pause Menu (Game / Save States / Core Settings) ---
+function attachInputListeners() {
+  window.addEventListener("resize", resizeCanvas);
 
-function setPaused(next) {
-  isPaused = next;
-  if (worker) worker.postMessage({ type: "pause", paused: next });
-  pauseOverlay.classList.toggle("hidden", !next);
-  if (next) {
-    pauseTitle.textContent = activeGame ? activeGame.title : "Paused";
-    pauseSub.textContent = coreHello
-      ? `${coreHello.emulator.name} ${coreHello.emulator.version}`
-      : "";
-    renderPauseBody();
-  }
-}
-
-async function renderPauseBody() {
-  pauseBody.innerHTML = "";
-  if (pauseTab === "main") {
-    const grid = document.createElement("div");
-    grid.className = "action-grid";
-    const mk = (label, cls, fn) => {
-      const b = document.createElement("button");
-      b.className = `btn ${cls || ""}`;
-      b.textContent = label;
-      b.onclick = fn;
-      grid.appendChild(b);
-    };
-    mk("Save State", "primary", () => {
-      if (worker) worker.postMessage({ type: "save_state", note: new Date().toLocaleTimeString() });
-    });
-    mk("Save Battery RAM", "", () => {
-      if (worker) worker.postMessage({ type: "request_battery_save", note: "manual" });
-    });
-    mk(fastForward ? "Speed: 2x" : "Speed: 1x", "", () => {
-      fastForward = !fastForward;
-      if (worker) worker.postMessage({ type: "fast_forward", on: fastForward });
-      renderPauseBody();
-    });
-    mk("Screenshot", "", () => {
-      const a = document.createElement("a");
-      a.download = `${(activeGame?.title || "emuforge").replace(/[^\w-]+/g, "_")}.png`;
-      a.href = gameCanvas.toDataURL("image/png");
-      a.click();
-      toast("Screenshot downloaded");
-    });
-    mk("Reset Console", "", () => {
-      if (worker) worker.postMessage({ type: "reset" });
-      setPaused(false);
-    });
-    mk("Exit to Library", "danger", () => exitGame());
-    pauseBody.appendChild(grid);
-  } else if (pauseTab === "states") {
-    const topBtn = document.createElement("button");
-    topBtn.className = "btn primary";
-    topBtn.textContent = "Create New Save State";
-    topBtn.onclick = () => {
-      if (worker) worker.postMessage({ type: "save_state", note: new Date().toLocaleTimeString() });
-      setTimeout(renderPauseBody, 450);
-    };
-    pauseBody.appendChild(topBtn);
-
-    try {
-      const saves = await apiJson(`/api/games/${encodeURIComponent(activeGame.game_id)}/saves`);
-      const states = saves.filter((s) => s.kind === "state");
-      if (!states.length) {
-        const note = document.createElement("div");
-        note.className = "empty-note";
-        note.textContent = "No save states on the server for this game yet.";
-        pauseBody.appendChild(note);
+  window.addEventListener("keydown", (e) => {
+    if (!loginOverlay.classList.contains("hidden")) return;
+    if (activeGame && !isLoading) {
+      if (e.code === "Escape" || e.code === "F1") {
+        e.preventDefault();
+        setPaused(!isPaused);
         return;
       }
-      for (const s of states) {
-        const row = document.createElement("div");
-        row.className = "row";
-        const info = document.createElement("div");
-        const when = new Date(s.created_at * 1000).toLocaleString();
-        info.innerHTML = `<strong>State v${s.id}</strong><small>${s.note || when} - ${(s.size / 1024).toFixed(1)} KB</small>`;
-        const actions = document.createElement("div");
-        actions.style.display = "flex";
-        actions.style.gap = "6px";
-        const loadBtn = document.createElement("button");
-        loadBtn.className = "btn primary";
-        loadBtn.textContent = "Load";
-        loadBtn.onclick = async () => {
-          const r = await fetch(`/api/games/${encodeURIComponent(activeGame.game_id)}/saves/${s.id}`, {
-            credentials: "same-origin",
-          });
-          if (r.ok && worker) {
-            const buf = await r.arrayBuffer();
-            worker.postMessage({ type: "load_state", bytes: buf }, [buf]);
-            setPaused(false);
-          }
-        };
-        const delBtn = document.createElement("button");
-        delBtn.className = "btn danger";
-        delBtn.textContent = "Delete";
-        delBtn.onclick = async () => {
-          await fetch(`/api/games/${encodeURIComponent(activeGame.game_id)}/saves/${s.id}`, {
-            method: "DELETE",
-            credentials: "same-origin",
-          });
-          renderPauseBody();
-        };
-        actions.append(loadBtn, delBtn);
-        row.append(info, actions);
-        pauseBody.appendChild(row);
+      if (!isPaused) {
+        keyHeld.add(e.code);
+        sendGameInput();
+        if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Space", "Tab"].includes(e.code)) {
+          e.preventDefault();
+        }
+        return;
       }
-    } catch (e) {
-      const note = document.createElement("div");
-      note.className = "empty-note";
-      note.textContent = `Could not load saves: ${e.message}`;
-      pauseBody.appendChild(note);
     }
-  } else if (pauseTab === "settings") {
-    if (!coreSettings.length) {
-      const note = document.createElement("div");
-      note.className = "empty-note";
-      note.textContent = "No runtime settings reported by this core.";
-      pauseBody.appendChild(note);
+    if (!ui) return;
+    if (!isPaused && ((e.ctrlKey && e.code === "KeyF") || (!ui.ef_typing() && e.key === "/"))) {
+      e.preventDefault();
+      ui.ef_find();
+      requestDraw();
       return;
     }
-    for (const s of coreSettings) {
-      const row = document.createElement("div");
-      row.className = "row";
-      const label = document.createElement("div");
-      label.innerHTML = `<strong>${s.name || s.id}</strong><small>${s.owner || "core"}${s.at_reset ? " - takes effect on reset" : ""}</small>`;
-      let control;
-      if (s.kind === "toggle") {
-        control = document.createElement("input");
-        control.type = "checkbox";
-        control.checked = Boolean(s.value ?? s.default);
-        control.onchange = () => {
-          worker?.postMessage({ type: "set_setting", setting: s.id, value: control.checked });
-        };
-      } else if (s.kind === "choice" && Array.isArray(s.choices)) {
-        control = document.createElement("select");
-        for (const ch of s.choices) {
-          const opt = document.createElement("option");
-          opt.value = ch;
-          opt.textContent = ch;
-          if (String(s.value ?? s.default) === ch) opt.selected = true;
-          control.appendChild(opt);
-        }
-        control.onchange = () => {
-          worker?.postMessage({ type: "set_setting", setting: s.id, value: control.value });
-        };
-      } else if (s.kind === "range") {
-        control = document.createElement("input");
-        control.type = "range";
-        control.min = String(s.min ?? 0);
-        control.max = String(s.max ?? 100);
-        control.step = String(s.step ?? 1);
-        control.value = String(s.value ?? s.default ?? 0);
-        control.oninput = () => {
-          worker?.postMessage({ type: "set_setting", setting: s.id, value: Number(control.value) });
-        };
-      } else {
-        control = document.createElement("span");
-        control.textContent = String(s.value ?? s.default ?? "");
+    if (!isPaused && ui.ef_typing()) {
+      if (e.key.length === 1 && !e.ctrlKey && !e.metaKey) {
+        e.preventDefault();
+        const tb = writeUtf8(e.key);
+        ui.ef_text(tb.ptr, tb.len);
+        tb.free();
+        requestDraw();
+        return;
       }
-      row.append(label, control);
-      pauseBody.appendChild(row);
+      if (!["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Enter", "Escape", "Backspace", "Tab"].includes(e.code)) {
+        return;
+      }
     }
+    const btn = mapUiKey(e);
+    if (btn !== null) {
+      e.preventDefault();
+      ui.ef_press(btn);
+      requestDraw();
+    }
+  });
+
+  window.addEventListener("keyup", (e) => {
+    keyHeld.delete(e.code);
+    if (activeGame && worker && !isPaused) sendGameInput();
+  });
+
+  feCanvas.addEventListener("pointermove", (e) => {
+    if (!ui || (activeGame && !isPaused)) return;
+    const { dpr } = viewport();
+    const x = e.clientX * dpr;
+    const y = e.clientY * dpr;
+    if (dragging) {
+      ui.ef_drag(1, x, y);
+      requestDraw();
+      return;
+    }
+    const interactive = ui.ef_hover(x, y);
+    feCanvas.style.cursor = interactive ? "pointer" : "default";
+    if (ui.ef_changed()) requestDraw();
+  });
+
+  feCanvas.addEventListener("pointerleave", () => {
+    if (!ui) return;
+    ui.ef_hover_leave();
+    feCanvas.style.cursor = "default";
+    if (ui.ef_changed()) requestDraw();
+  });
+
+  feCanvas.addEventListener("pointerdown", (e) => {
+    if (!ui || (activeGame && !isPaused)) return;
+    feCanvas.focus();
+    const { dpr } = viewport();
+    const x = e.clientX * dpr;
+    const y = e.clientY * dpr;
+    if (!isPaused && ui.ef_drag(0, x, y)) {
+      dragging = true;
+      feCanvas.setPointerCapture(e.pointerId);
+      requestDraw();
+      return;
+    }
+    const how = e.button === 2 ? 2 : e.pointerType === "touch" ? 3 : 0;
+    ui.ef_point(x, y, how);
+    requestDraw();
+  });
+
+  feCanvas.addEventListener("pointerup", (e) => {
+    if (!dragging || !ui) return;
+    dragging = false;
+    const { dpr } = viewport();
+    ui.ef_drag(2, e.clientX * dpr, e.clientY * dpr);
+    requestDraw();
+  });
+
+  feCanvas.addEventListener("dblclick", (e) => {
+    if (!ui || (activeGame && !isPaused)) return;
+    const { dpr } = viewport();
+    ui.ef_point(e.clientX * dpr, e.clientY * dpr, 1);
+    requestDraw();
+  });
+
+  feCanvas.addEventListener("contextmenu", (e) => e.preventDefault());
+
+  feCanvas.addEventListener("wheel", (e) => {
+    if (!ui || (activeGame && !isPaused)) return;
+    e.preventDefault();
+    const { dpr } = viewport();
+    if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
+      ui.ef_scroll_x(e.clientX * dpr, e.clientY * dpr, e.deltaX * dpr);
+    } else {
+      ui.ef_scroll(e.deltaY * dpr);
+    }
+    requestDraw();
+  }, { passive: false });
+
+  // Pointer / touch forwarding straight into cores (DS touchscreen, light-guns, mice).
+  const sendGamePointer = (e, left, right) => {
+    if (!activeGame || !worker || isPaused) return;
+    const r = gameCanvas.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return;
+    const x = Math.round(((e.clientX - r.left) / r.width) * gameCanvas.width);
+    const y = Math.round(((e.clientY - r.top) / r.height) * gameCanvas.height);
+    const inside = x >= 0 && y >= 0 && x < gameCanvas.width && y < gameCanvas.height;
+    worker.postMessage({
+      type: "pointer",
+      dot: inside ? [x, y] : null,
+      buttons: [Boolean(left), Boolean(right)],
+    });
+  };
+  gameCanvas.addEventListener("pointerdown", (e) => sendGamePointer(e, e.button === 0, e.button === 2));
+  gameCanvas.addEventListener("pointermove", (e) => {
+    if (e.buttons) sendGamePointer(e, (e.buttons & 1) !== 0, (e.buttons & 2) !== 0);
+  });
+  gameCanvas.addEventListener("pointerup", (e) => sendGamePointer(e, false, false));
+  gameCanvas.addEventListener("contextmenu", (e) => e.preventDefault());
+}
+
+function applyAppSetting(id, value) {
+  if (id === "fullscreen") {
+    if (value && !document.fullscreenElement) {
+      document.documentElement.requestFullscreen?.().catch(() => {});
+    } else if (!value && document.fullscreenElement) {
+      document.exitFullscreen?.().catch(() => {});
+    }
+  } else if (id === "aspect") {
+    if (value === "4:3") gameCanvas.style.aspectRatio = "4 / 3";
+    else if (value === "16:9") gameCanvas.style.aspectRatio = "16 / 9";
+    else if (value === "Stretch") gameCanvas.style.aspectRatio = "auto";
+    else if (coreAspect > 0) gameCanvas.style.aspectRatio = String(coreAspect);
+  } else if (id === "integer_scale") {
+    gameCanvas.style.imageRendering = value ? "pixelated" : "auto";
+  } else if (id === "volume" && gainNode) {
+    const v = Math.max(0, Math.min(1, Number(value) / 100));
+    gainNode.gain.value = v;
   }
 }
 
@@ -682,13 +791,12 @@ async function initAudio(sampleRate) {
   try {
     audioCtx = new AudioContext({ sampleRate: Math.round(sampleRate || 48000) });
     await audioCtx.audioWorklet.addModule("/audio-worklet.js");
-    audioNode = new AudioWorkletNode(audioCtx, "emuforge-audio", {
-      outputChannelCount: [2],
-    });
-    audioNode.connect(audioCtx.destination);
-    if (audioCtx.state === "suspended") {
-      await audioCtx.resume();
-    }
+    audioNode = new AudioWorkletNode(audioCtx, "emuforge-audio", { outputChannelCount: [2] });
+    gainNode = audioCtx.createGain();
+    gainNode.gain.value = Math.max(0, Math.min(1, Number(appSettings.volume) / 100));
+    audioNode.connect(gainNode);
+    gainNode.connect(audioCtx.destination);
+    if (audioCtx.state === "suspended") await audioCtx.resume();
   } catch (e) {
     console.warn("AudioWorklet unavailable:", e);
   }
@@ -708,7 +816,14 @@ async function uploadSave(gameId, kind, bytes, note = "auto") {
     );
     if (res.ok) {
       const meta = await res.json();
-      toast(`Saved ${kind} v${meta.id}`);
+      const msg = `Saved ${kind} v${meta.id}`;
+      toast(msg);
+      if (isPaused && ui) {
+        const tb = writeUtf8(msg);
+        ui.ef_pause_toast(tb.ptr, tb.len);
+        tb.free();
+        requestDraw();
+      }
     }
   } catch (e) {
     toast(`Save failed: ${e.message}`);
@@ -718,42 +833,94 @@ async function uploadSave(gameId, kind, bytes, note = "auto") {
 async function startGame(req) {
   activeGame = req;
   coreHello = null;
-  coreSettings = [];
   buttonsMeta = [];
   lastInputKey = "";
   keyHeld.clear();
   isPaused = false;
   fastForward = false;
-  pauseOverlay.classList.add("hidden");
-  gameOverlay.classList.remove("hidden");
-  cornerChip.classList.add("hidden");
-  toast(`Loading ${req.emulator_id}...`);
+
+  setLoading({
+    title: req.title,
+    system: req.system,
+    emulator_id: req.emulator_id,
+    phase: `Downloading ${req.emulator_id} core...`,
+    progress: 0.05,
+    detail: "",
+  });
 
   try {
-    const [coreRes, romRes, saveRes] = await Promise.all([
-      fetch(`/api/cores/${encodeURIComponent(req.emulator_id)}`, { credentials: "same-origin" }),
-      fetch(`/api/games/${encodeURIComponent(req.game_id)}/rom`, { credentials: "same-origin" }),
-      fetch(`/api/games/${encodeURIComponent(req.game_id)}/saves/latest?kind=battery`, { credentials: "same-origin" }),
-    ]);
-    if (!coreRes.ok) throw new Error(`Core ${req.emulator_id} unavailable (${coreRes.status})`);
-    if (!romRes.ok) throw new Error(`ROM load failed (${romRes.status})`);
-    const [coreBytes, romBytes] = await Promise.all([coreRes.arrayBuffer(), romRes.arrayBuffer()]);
+    const coreBytes = await fetchWithProgress(
+      `/api/cores/${encodeURIComponent(req.emulator_id)}`,
+      (loaded, total) => {
+        setLoading({
+          title: req.title,
+          system: req.system,
+          emulator_id: req.emulator_id,
+          phase: `Downloading ${req.emulator_id} core...`,
+          progress: total ? 0.05 + 0.4 * (loaded / total) : 0.25,
+          detail: total ? `${fmtBytes(loaded)} / ${fmtBytes(total)}` : fmtBytes(loaded),
+        });
+      },
+    );
+    const romBytes = await fetchWithProgress(
+      `/api/games/${encodeURIComponent(req.game_id)}/rom`,
+      (loaded, total) => {
+        setLoading({
+          title: req.title,
+          system: req.system,
+          emulator_id: req.emulator_id,
+          phase: "Downloading game...",
+          progress: total ? 0.45 + 0.4 * (loaded / total) : 0.65,
+          detail: total ? `${fmtBytes(loaded)} / ${fmtBytes(total)}` : fmtBytes(loaded),
+        });
+      },
+    );
+    setLoading({
+      title: req.title,
+      system: req.system,
+      emulator_id: req.emulator_id,
+      phase: "Syncing save RAM...",
+      progress: 0.9,
+      detail: "",
+    });
+    const saveRes = await fetch(
+      `/api/games/${encodeURIComponent(req.game_id)}/saves/latest?kind=battery`,
+      { credentials: "same-origin" },
+    );
     const saveBytes = saveRes.ok ? await saveRes.arrayBuffer() : null;
+
+    setLoading({
+      title: req.title,
+      system: req.system,
+      emulator_id: req.emulator_id,
+      phase: "Starting emulator core...",
+      progress: 0.96,
+      detail: "",
+    });
 
     worker = new Worker("/core-worker.js", { type: "module" });
     worker.onmessage = async (ev) => {
       const msg = ev.data;
       if (msg.type === "ready") {
         coreHello = msg.hello;
-        coreSettings = msg.settings || msg.hello.settings || [];
         buttonsMeta = msg.hello.buttons || [];
-        toast(`${msg.hello.emulator.name} ${msg.hello.emulator.version}`);
+        const settings = msg.settings || msg.hello.settings || [];
+        const sb = writeUtf8(JSON.stringify(settings));
+        ui.ef_pause_set_settings(sb.ptr, sb.len);
+        sb.free();
+        setLoading(null);
+        gameCanvas.classList.remove("hidden");
+        feCanvas.classList.add("hidden");
+        toast(`${msg.hello.emulator.name} ${msg.hello.emulator.version} - Press Guide / Esc for menu`);
         await initAudio(msg.soundRate);
       } else if (msg.type === "frame") {
         if (gameCanvas.width !== msg.width || gameCanvas.height !== msg.height) {
           gameCanvas.width = msg.width;
           gameCanvas.height = msg.height;
-          if (msg.aspect > 0) gameCanvas.style.aspectRatio = String(msg.aspect);
+          if (msg.aspect > 0) {
+            coreAspect = msg.aspect;
+            applyAppSetting("aspect", appSettings.aspect);
+          }
         }
         const rgba = new Uint8ClampedArray(msg.rgba);
         gameCtx.putImageData(new ImageData(rgba, msg.width, msg.height), 0, 0);
@@ -761,21 +928,32 @@ async function startGame(req) {
           audioNode.port.postMessage({ pcm: msg.pcm }, [msg.pcm]);
         }
       } else if (msg.type === "settings") {
-        coreSettings = msg.settings || [];
+        const merged = (msg.settings || []).map((s) =>
+          s.owner === "app" && Object.prototype.hasOwnProperty.call(appSettings, s.id)
+            ? { ...s, value: appSettings[s.id] }
+            : s,
+        );
+        const sb = writeUtf8(JSON.stringify(merged));
+        ui.ef_pause_set_settings(sb.ptr, sb.len);
+        sb.free();
+        if (isPaused) requestDraw();
       } else if (msg.type === "save") {
         await uploadSave(req.game_id, msg.kind || "battery", msg.bytes, msg.note || "auto");
       } else if (msg.type === "toast") {
         toast(msg.text);
+        if (isPaused && ui) {
+          const tb = writeUtf8(msg.text);
+          ui.ef_pause_toast(tb.ptr, tb.len);
+          tb.free();
+          requestDraw();
+        }
       } else if (msg.type === "error") {
         exitGame(msg.message);
       }
     };
     const transfer = [coreBytes, romBytes];
     if (saveBytes) transfer.push(saveBytes);
-    worker.postMessage(
-      { type: "start", coreBytes, romBytes, saveBytes, name: req.title },
-      transfer,
-    );
+    worker.postMessage({ type: "start", coreBytes, romBytes, saveBytes, name: req.title }, transfer);
   } catch (e) {
     exitGame(String(e.message || e));
   }
@@ -795,13 +973,15 @@ function exitGame(errText = "") {
     audioCtx.close().catch(() => {});
     audioCtx = null;
     audioNode = null;
+    gainNode = null;
   }
   activeGame = null;
   isPaused = false;
+  isLoading = false;
   keyHeld.clear();
-  pauseOverlay.classList.add("hidden");
-  gameOverlay.classList.add("hidden");
-  cornerChip.classList.remove("hidden");
+  gameCanvas.classList.add("hidden");
+  feCanvas.classList.remove("hidden");
+  feCanvas.classList.remove("over-game");
   if (ui) {
     const eb = writeUtf8(errText);
     ui.ef_back_from_game(eb.ptr, eb.len);
@@ -811,7 +991,42 @@ function exitGame(errText = "") {
   feCanvas.focus();
 }
 
-// --- Boot / Auth ---
+async function bootFrontend() {
+  if (started) {
+    await refreshLibrary();
+    hideLogin();
+    return;
+  }
+  started = true;
+  const res = await fetch("/emuserver_web.wasm", { credentials: "same-origin" });
+  if (!res.ok) throw new Error("Failed to load emuserver_web.wasm");
+  const bytes = await res.arrayBuffer();
+  const { instance } = await WebAssembly.instantiate(bytes, {});
+  ui = instance.exports;
+  uiMemory = ui.memory;
+
+  syncClock();
+  const { w, h, dpr, touch } = viewport();
+  feCanvas.width = w;
+  feCanvas.height = h;
+  ui.ef_init(w, h, dpr, touch ? 1 : 0);
+
+  attachInputListeners();
+  try {
+    const saved = await apiJson("/api/settings");
+    if (saved && saved.text) {
+      const sb = writeUtf8(saved.text);
+      ui.ef_set_settings(sb.ptr, sb.len);
+      sb.free();
+    }
+  } catch {
+    // ignore missing settings
+  }
+  await refreshLibrary();
+  hideLogin();
+  requestDraw();
+  loop();
+}
 
 loginForm.addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -837,11 +1052,8 @@ loginForm.addEventListener("submit", async (e) => {
 (async () => {
   try {
     const me = await fetch("/api/me", { credentials: "same-origin" }).then((r) => r.json());
-    if (me.authenticated) {
-      await bootFrontend();
-    } else {
-      showLogin();
-    }
+    if (me.authenticated) await bootFrontend();
+    else showLogin();
   } catch {
     showLogin();
   }

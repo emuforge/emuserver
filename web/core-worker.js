@@ -127,13 +127,19 @@ self.onmessage = async (ev) => {
       paused = false;
       fastForward = false;
       lastSaveAt = performance.now();
-      let settings = [];
-      try {
-        const ans = session.call({ call: "settings" });
-        if (ans && Array.isArray(ans.settings)) settings = ans.settings;
-      } catch {
-        settings = core.hello.settings || [];
-      }
+      const liveCore = (() => {
+        try {
+          const ans = session.call({ call: "settings" });
+          return Array.isArray(ans) ? ans : Array.isArray(ans?.settings) ? ans.settings : [];
+        } catch {
+          return [];
+        }
+      })();
+      const coreById = new Map(liveCore.map((s) => [s.id, s]));
+      const helloSettings = core.hello.settings || [];
+      const settings = helloSettings.length
+        ? helloSettings.map((s) => coreById.get(s.id) || s)
+        : liveCore;
       self.postMessage({
         type: "ready",
         hello: core.hello,
@@ -192,10 +198,17 @@ self.onmessage = async (ev) => {
   } else if (msg.type === "set_setting") {
     if (session) {
       try {
-        session.call({ call: "set", setting: msg.setting, value: msg.value });
+        const res = session.call({ call: "set", setting: msg.setting, value: msg.value });
         const ans = session.call({ call: "settings" });
-        if (ans && Array.isArray(ans.settings)) {
-          self.postMessage({ type: "settings", settings: ans.settings });
+        const liveCore = Array.isArray(ans) ? ans : Array.isArray(ans?.settings) ? ans.settings : [];
+        const coreById = new Map(liveCore.map((s) => [s.id, s]));
+        const helloSettings = coreMeta?.settings || [];
+        const merged = helloSettings.length
+          ? helloSettings.map((s) => coreById.get(s.id) || s)
+          : liveCore;
+        self.postMessage({ type: "settings", settings: merged });
+        if (res && res.waits) {
+          self.postMessage({ type: "toast", text: "Setting saved (takes effect after reset)" });
         }
       } catch (e) {
         self.postMessage({ type: "toast", text: `Setting failed: ${e.message || e}` });
