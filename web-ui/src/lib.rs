@@ -346,6 +346,9 @@ pub extern "C" fn ef_set_settings(ptr: *const u8, len: usize) {
         st.front.home.set_layout(parsed.view);
         st.front.home.set_theme_spec(parsed.theme.clone());
         st.front.home.set_provider(parsed.provider);
+        if let Some(meta) = st.front.home.meta_mut() {
+            meta.set_sgdb_options(parsed.sgdb_options());
+        }
         st.front.home.set_arcade(parsed.arcade_provider, parsed.arcade_art);
         st.front.home.set_regions(parsed.regions.clone());
         st.front.home.set_favorites(parsed.favorites.clone());
@@ -555,11 +558,7 @@ pub extern "C" fn ef_set_games(ptr: *const u8, len: usize) {
 pub extern "C" fn ef_meta_connected() {
     with_state(|st| {
         st.asks.clear();
-        st.remote.teller().connected();
-        // The server keeps these for as long as it runs, and may be another one by now.
-        let settings = &st.front.settings;
-        st.asks.push(Ask::Sgdb { options: settings.sgdb_options() });
-        st.asks.push(Ask::Arcade { provider: settings.arcade_provider, art: settings.arcade_art });
+        st.remote.teller.connected();
     });
 }
 
@@ -567,7 +566,7 @@ pub extern "C" fn ef_meta_connected() {
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_meta_tell(ptr: *const u8, len: usize) -> u32 {
     let Ok(tell) = serde_json::from_str::<Tell>(read_str(ptr, len)) else { return 0 };
-    with_state(|st| st.remote.teller().tell(tell));
+    with_state(|st| st.remote.teller.tell(tell));
     1
 }
 
@@ -575,7 +574,7 @@ pub extern "C" fn ef_meta_tell(ptr: *const u8, len: usize) -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_meta_take_asks() -> usize {
     with_state(|st| {
-        st.asks.extend(st.remote.asked());
+        st.asks.extend(st.remote.asks.take());
         if st.asks.is_empty() {
             return 0;
         }
@@ -972,7 +971,7 @@ pub extern "C" fn ef_back_from_game(err_ptr: *const u8, err_len: usize) {
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_take_wanted_images() -> usize {
     with_state(|st| {
-        let files = st.remote.wanted_pictures();
+        let files = st.remote.pictures.take();
         if files.is_empty() {
             return 0;
         }
@@ -986,5 +985,5 @@ pub extern "C" fn ef_take_wanted_images() -> usize {
 pub extern "C" fn ef_set_image(key_ptr: *const u8, key_len: usize, data_ptr: *const u8, data_len: usize) {
     let file = read_str(key_ptr, key_len).to_owned();
     let bytes = read_bytes(data_ptr, data_len);
-    with_state(|st| st.remote.teller().picture(file, (!bytes.is_empty()).then_some(bytes)));
+    with_state(|st| st.remote.teller.picture(file, (!bytes.is_empty()).then_some(bytes)));
 }

@@ -24,9 +24,6 @@ EMUSERVER_BIND="0.0.0.0:8080" \
 
 Optional environment variables:
 - `EMUSERVER_PUBLIC_URL` - explicit origin embedded in QR pairing codes (e.g. `https://emu.home.lan`). Defaults to `X-Forwarded-Proto` + `Host`.
-- `EMUSERVER_ART_DIR` - optional extra artwork directory (sibling `art/` directories next to configured ROM folders are detected automatically).
-- `EMUSERVER_NATIVE_CORES_DIR` - optional folder of native emulator cores advertised via `/api/stream/capabilities` for Phase 4 `selkies` remote streaming.
-- `EMUSERVER_ICE_SERVERS` - optional STUN/TURN configuration flag advertised to remote streaming clients.
 
 On first start, a random root key (`efr_...`) is printed and saved to `./data/root_key` (`0600`).
 Open `http://localhost:8080`, enter the root key (or a scoped `efk_...` / `efk_...@host` pairing key),
@@ -41,3 +38,15 @@ cp target/wasm32-unknown-unknown/release/emuserver_web.wasm web/emuserver_web.wa
 ```
 
 See [docs/architecture.md](docs/architecture.md) for the full storage layout, API surface, client caching, and roadmap.
+
+## Test
+
+```sh
+cargo test -p emuserver                       # the server over HTTP, and the app's screen against it
+python3 tools/browser-check.py --roms FOLDER  # the page in Chromium (needs Playwright for Python)
+```
+
+`browser-check.py` starts a server of its own with a temporary data folder. It only reads the
+folder of games, and looks nothing up online. The frontend's own tests need the forge next to it:
+`cargo test --lib --config 'patch."https://github.com/emuforge/forge".forge-app.path="../forge/crates/forge-app"'`,
+with a `patch` for each forge crate of its `Cargo.toml`.

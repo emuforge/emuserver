@@ -6,7 +6,16 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
+use forge_app::shell::View;
+use forge_app::standalone::Waker;
+use frontend::front::Front;
+use frontend::home::Home;
+use frontend::library::Library;
+use frontend::meta::Meta;
 use frontend::meta::link::{Ask, GameRef, Tell};
+use frontend::server_client::ServerClient;
+use frontend::server_sync;
+use frontend::settings::Settings;
 use serde_json::{Value, json};
 
 struct Server {
@@ -336,6 +345,117 @@ fn metadata_is_the_admins_to_change_and_everybodys_to_see() {
     };
     assert_eq!(ask(&server.root, &admin_number, &search), 202);
     next(&admin, |t| matches!(t, Tell::Search { result: Err(_), .. }));
+}
+
+/// Runs the app's screen, as its window does, until `done`.
+fn run(front: &mut Front, mut done: impl FnMut(&mut Front) -> bool) {
+    let end = Instant::now() + Duration::from_secs(10);
+    let mut pixels = vec![0; 1280 * 720 * 4];
+    loop {
+        front.woken();
+        front.draw(&mut pixels, (1280, 720));
+        if done(front) {
+            return;
+        }
+        assert!(Instant::now() < end, "the app did not get there: {:?}", front.home.said);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn the_app_shows_a_servers_library_and_its_own_again() {
+    let server = Server::start();
+    let data = tempfile::tempdir().expect("a folder");
+    game(&data.path().join("games/nes/My own.nes"), 9, 4096);
+    let settings = Settings::parse("online = off");
+    let file = data.path().join("library.sqlite");
+    let folders = frontend::places::folders(&settings, data.path());
+    let library = Library::open(&file, &folders).expect("a library");
+    let meta = Meta::open(data.path(), &file, false).expect("the metadata");
+    let home = Home::new(library, Vec::new(), false, None).with_meta(meta);
+    // As on a phone: the desktop would look online for cores.
+    let mut front = Front::new(home, settings, data.path().into(), true);
+    front.shown(Waker::none());
+    let names = |front: &Front| {
+        front.home.library.games.iter().map(|g| g.name()).collect::<Vec<_>>()
+    };
+    assert_eq!(names(&front), ["My own"]);
+
+    // A key that is none, and one that the server does not know.
+    front.pair("hello");
+    assert!(!front.server_mode);
+    front.pair(&format!("efk_0123456789ab_{}@{}", "0".repeat(48), server.url));
+    run(&mut front, |f| {
+        f.home.said.as_ref().is_some_and(|(said, _)| said.starts_with("Not paired"))
+    });
+
+    let body = json!({ "name": "desktop" });
+    let (_, made) = server.post(&server.root, "/api/server/keys", &body);
+    front.pair(made["pairing_string"].as_str().expect("a pairing key"));
+    run(&mut front, |f| f.server_mode);
+    assert_eq!(names(&front), ["Copy of one", "One", "Two"]);
+    let kept = Settings::read(data.path());
+    assert_eq!((kept.servers.len(), kept.active_server), (1, Some("srv-1".into())));
+
+    // What an admin writes in a browser is in the app, without asking.
+    let (number, _told) = server.listen(&server.root);
+    let id = server.file("Two.nes")["game"]["id"].as_str().expect("what it is").to_owned();
+    let nes = frontend::system("nes").expect("the NES");
+    let edit = Ask::Edit {
+        game: GameRef { system: "nes".into(), ids: vec![id.clone()] },
+        edit: frontend::meta::PlayerEdit { year: "1991".into(), ..Default::default() },
+    };
+    let path = format!("/api/meta/ask?client={number}");
+    let year = |front: &Front, id: &str| {
+        let meta = front.home.meta()?;
+        meta.facts(nes, id)?.year.as_ref().map(|year| year.value)
+    };
+    // The app's connection may be on its way still.
+    run(&mut front, |f| {
+        server.post(&server.root, &path, &json!([edit]));
+        year(f, &id) == Some(1991)
+    });
+
+    // A new game on the server is in the app.
+    game(&server.home.path().join("library/nes/Three.nes"), 3, 4096);
+    server.post(&server.root, "/api/library/rescan", &json!({}));
+    run(&mut front, |f| f.home.library.games.len() == 4);
+
+    // The app's own library is as it was, and what it knows is its own.
+    front.use_library(None);
+    run(&mut front, |f| f.home.library.games.len() == 1);
+    assert_eq!(names(&front), ["My own"]);
+    assert!(!front.server_mode && year(&front, &id).is_none());
+
+    // It connects by itself the next time.
+    front.use_library(Some("srv-1".into()));
+    run(&mut front, |f| f.home.library.games.len() == 4 && year(f, &id) == Some(1991));
+}
+
+#[test]
+fn a_game_comes_into_the_apps_cache_once_and_whole() {
+    let server = Server::start();
+    let data = tempfile::tempdir().expect("a folder");
+    let client = ServerClient::new(&server.url, &server.root);
+    let games = client.list_games().expect("games");
+    let one = games.iter().find(|g| g.file == "One (USA).nes").expect("a game");
+    let mut calls = 0;
+    let mut get = |told: &mut dyn FnMut(u64) -> bool| {
+        server_sync::ensure_cached_rom(&client, data.path(), "srv-1", one, told)
+    };
+    // One that is stopped leaves nothing that is taken for the game.
+    assert!(get(&mut |_| false).is_err());
+    let here = get(&mut |_| {
+        calls += 1;
+        true
+    })
+    .expect("the game");
+    assert!(calls > 1);
+    assert_eq!(here.file_name().expect("a name"), "One (USA).nes");
+    let there = server.home.path().join("library/nes/One (USA).nes");
+    assert_eq!(std::fs::read(&here).expect("a file"), std::fs::read(there).expect("a file"));
+    let again = get(&mut |_| panic!("it is here already")).expect("the game");
+    assert_eq!(again, here);
 }
 
 #[test]

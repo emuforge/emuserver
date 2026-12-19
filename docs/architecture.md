@@ -21,10 +21,10 @@ Every browser input is forwarded directly to `Front` and running cores:
 | Path | Contents |
 |---|---|
 | `root_key` | Generated admin root key (`efr_...`, mode `0600`). |
-| `emuserver.sqlite` | `sessions`, `profiles`, `api_keys` (SHA-256 hashed secrets, profile scope, expiry, `last_used`, revocation), `rom_folders` (read-only), `games` (includes real `frontend::identify` `meta_id` and `identity_json`), `saves` (immutable versions scoped by `profile_id`), `play_history` (per-profile play counts and timestamps), and `kv` (per-profile `settings.txt`). |
-| `library.sqlite` | Real `frontend::meta::Meta` cache (`meta_records`, `meta_matches`, `meta_pictures`, `meta_player`, `meta_requests`, `meta_lists`). |
+| `emuserver.sqlite` | `sessions`, `profiles`, `api_keys` (hashed secrets, profile, expiry, last use, revocation), `rom_folders`, `saves` (versions, each with the core and build that wrote it), `play_history`, and `kv` (settings per profile). |
+| `library.sqlite` | The frontend's own library and metadata, as in the app: what each file is, and what is known of each game. |
 | `pictures/` | Downloaded and resized artwork served via `/api/art/{key}`. |
-| `saves/<profile_id>/<game_id>/` | Immutable battery RAM and save-state binary blobs. |
+| `saves/<profile>/<system>-<game>/` | Battery saves and states. A game is known by what is in it, so its saves stay with it when its file is renamed or moved. |
 
 Game files under configured ROM folders are strictly read-only and never modified, moved, or deleted.
 
@@ -60,14 +60,15 @@ Inspect or clear caches from the console via `window.__emuserverCache.getCacheSt
 | `GET` | `/api/cache/manifest` | auth | Storage totals for cores, art, saves, metadata DB, and games. |
 | `GET` | `/api/cores` | auth | Available `.wasm` cores and sizes. |
 | `GET` | `/api/cores/{id}` | auth | `.wasm` binary with `ETag`, `304`, COOP/COEP headers. |
-| `GET` | `/api/games` | auth | Games enriched from `library.sqlite`, sibling `catalog.json`, and per-profile `play_history`. |
-| `GET` | `/api/games/{id}/meta` | auth | Full cached `meta_records` JSON rows matching `meta_id`. |
+| `GET` | `/api/games` | auth | Each game's file (`frontend::remote::RemoteGame`): its system, name, size, what it is, and how often this person played it. |
+| `GET` | `/api/events` | auth | Server-sent events: `hello` (the number to ask with), `meta` (what the metadata worker says) and `library` (the list of games is a new one). |
+| `POST` | `/api/meta/ask?client=N` | auth | Asks the metadata worker, as that number. Only an admin may change or look up anything; the others see what is known. |
 | `GET` | `/api/games/{id}/rom` | auth | Read-only ROM bytes with `Range` (`206`), `ETag`, `304`, COOP/COEP headers. |
 | `POST` | `/api/plays/{id}` | auth | Increments per-profile play count and timestamp. |
 | `GET/POST` | `/api/games/{id}/saves` | auth | Lists or creates immutable save versions (`kind=battery|state|memcard`) scoped to profile. |
 | `GET` | `/api/games/{id}/saves/latest` | auth | Latest bytes for `kind` (`204 No Content` if none exists yet). |
 | `GET/DELETE` | `/api/games/{id}/saves/{vid}` | auth | Fetches or deletes a specific save version belonging to the profile. |
-| `POST` | `/api/library/rescan` | auth | Re-scans read-only folders and computes `frontend::identify` hashes. |
+| `POST` | `/api/library/rescan` | admin | Re-scans read-only folders and computes `frontend::identify` hashes. |
 | `GET` | `/api/server/info` | auth | Live server overview, public URL, active profile, folders, profiles, keys, scraper status. |
 | `GET/POST` | `/api/server/profiles` | auth/admin | Lists or creates household profiles. |
 | `POST` | `/api/server/profiles/switch` | admin | Switches active browser session profile. |
@@ -75,22 +76,38 @@ Inspect or clear caches from the console via `window.__emuserverCache.getCacheSt
 | `POST/DELETE` | `/api/server/folders` | admin | Adds/removes read-only ROM folders and rescans. |
 | `POST` | `/api/server/keys` | admin | Mints scoped/expiring `efk_...` key and returns `pairing_string` + `browser_url`. |
 | `DELETE` | `/api/server/keys/{id}` | admin | Revokes an application key. |
-| `POST` | `/api/meta/creds` | admin | Stores IGDB and SteamGridDB credentials. |
-| `POST` | `/api/meta/test-igdb` | admin | Tests IGDB credentials via `frontend::meta::Meta`. |
-| `POST` | `/api/meta/test-sgdb` | admin | Tests SteamGridDB key via `frontend::meta::Meta`. |
-| `POST` | `/api/meta/scrape` | admin | Queues scrape using real `frontend::identify` hashes and configured provider. |
-| `GET` | `/api/meta/status` | auth | Live scraper progress and REG-Vault daily call usage. |
 | `GET/PUT` | `/api/settings` | auth | Per-profile persisted `settings.txt`. |
 | `GET/PUT` | `/api/core-settings/{emulator_id}` | auth | Per-profile persisted core settings JSON object, auto-applied on launch. |
 | `GET/PUT` | `/api/hotkeys` | auth | Per-profile persisted `hotkeys.txt` (shared with `Settings -> Controllers -> Hotkeys & Combos` and live in-game tracker). |
-| `GET` | `/api/stream/capabilities` | auth | Native-only core availability and `selkies-rtc` codec matrix (`h264`, `vp9`, `av1`, `opus`). |
-| `GET/POST` | `/api/stream/sessions` | auth | Lists or creates per-profile remote streaming session leases. |
-| `DELETE` | `/api/stream/sessions/{id}` | auth | Closes a streaming session owned by the caller (or any session as admin). |
-| `GET` | `/api/art/{*key}` | auth | Serves cached or sibling artwork with `ETag`, `304`, and `Cache-Control`. |
+| `GET` | `/api/art/{*key}` | auth | Serves cached artwork with `ETag`, `304`, and `Cache-Control`. |
 
-## Progress Across Phases
+## Metadata
 
-1. **Native `emuserver` REST client (`frontend::server_client` + `frontend::server_sync`)**: complete and verified end-to-end against live `emuserver` (`server_client_e2e.rs`), with `pair_server_native` (collision-free IDs), background sync populating `Home`, versioned disk cache helpers (`ensure_cached_art`, `ensure_cached_rom` with traversal guards), disk cache stats, and source switching wired into `Front`.
-2. **In-canvas modals, Core Settings persistence & Local Cache UI**: complete (`#prompt-overlay` themed modal replaces `window.prompt`; `GET/PUT /api/core-settings/{emulator_id}` auto-applies per-profile core options on launch; `Settings -> Server` auto-refreshes per-bucket cache MB on tab entry and provides `Clear Cache`; `Hotkeys & Combos` reserves banner height so rebinding never shifts rows).
-3. **Disc streaming foundation (`frontend::range_reader` + `web/cache.js`)**: complete (`RangeReader<S>` LRU block cache with sequential read-ahead coalescing implementing `Read + Seek`, `HttpRangeSource` verified live against `emuserver` HTTP `206` responses, server-side `MAX_RANGE_CHUNK = 16 MiB` and `bytes=-0` -> `416` hardening, and browser-side `fetchRomBlockCached` backed by Cache API).
-4. **Remote streaming session coordinator (`emuserver::stream` + `ServerClient`)**: protocol, typed native REST client methods, and per-profile RBAC lease manager live (both `emuserver` and `selkies` are `MPL-2.0`); next step is attaching the optional `selkies-rtc` + `pixelflux` + `pcmflux` media worker behind a Cargo feature flag.
+There is one metadata worker, the frontend's (`frontend::meta`), and one format for what it is asked
+and what it says (`frontend::meta::link`):
+
+- In the app with its own library, the worker is a thread of the app.
+- With a server's library, the same questions go to the server as JSON, and the answers come back as
+  events. The browser and the app use the same code for it, so every screen works in both.
+- A game is named by its system and its id. The server looks it up in its own library, with its own
+  hashes. It reads no file that a front end names.
+- What changes for everybody (a scan, an edit, a picture) is told to everybody who is connected. What
+  one asked for is told to that one.
+- A connection that ends is made again, and what is on the screen is asked about again.
+
+## What is there, and what is not yet
+
+| | Browser | App |
+|---|---|---|
+| Library, search, versions | yes | yes |
+| Metadata: cached, scans, search, edits, artwork | yes | yes |
+| Pairing | key or link | a pairing key from the clipboard |
+| Playing | cores as WebAssembly | downloads the game once, then plays it |
+| Games of several files (CUE, M3U) | no | no |
+| Saves on the server | battery saves and states | no: they stay on the device |
+| Settings -> Saves, with the server's versions | no | no |
+| Discs while they are streamed | no | no (`frontend::range_reader` has no user) |
+| Streamed sessions | no | no |
+
+A disc without its core installed on the server is known by its first bytes and its size, and by its
+own id once there is a core. The server has no native cores yet.
