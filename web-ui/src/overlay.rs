@@ -195,6 +195,7 @@ pub struct PauseMenu {
     pub disc: String,
     pub scroll: f32,
     pub max_scroll: f32,
+    follows: bool,
     pub selected: usize,
     pub hover_rect: Option<Rect>,
     pub hits: Vec<(Rect, PauseHit)>,
@@ -218,6 +219,7 @@ impl Default for PauseMenu {
             disc: String::new(),
             scroll: 0.0,
             max_scroll: 0.0,
+            follows: false,
             selected: 0,
             hover_rect: None,
             hits: Vec::new(),
@@ -278,6 +280,14 @@ impl PauseMenu {
         }
         self.hover_rect = matched_rect;
         matched_rect.is_some()
+    }
+
+    /// After a press, the row that is chosen is in sight.
+    fn follow_selected(&mut self, step: f32, height: f32) {
+        if std::mem::take(&mut self.follows) {
+            let top = self.selected as f32 * step;
+            self.scroll = self.scroll.clamp((top + step - height).max(0.0), top.max(0.0));
+        }
     }
 
     pub fn scroll_by(&mut self, dy: f32) {
@@ -413,6 +423,7 @@ impl PauseMenu {
                 let len = self.item_count();
                 if len > 0 {
                     self.selected = (self.selected + len - 1) % len;
+                    self.follows = true;
                     self.dirty = true;
                 }
             }
@@ -420,6 +431,7 @@ impl PauseMenu {
                 let len = self.item_count();
                 if len > 0 {
                     self.selected = (self.selected + 1) % len;
+                    self.follows = true;
                     self.dirty = true;
                 }
             }
@@ -558,7 +570,8 @@ impl PauseMenu {
                 let row_h = 52.0 * u;
                 let gap = 8.0 * u;
                 self.max_scroll = (actions.len() as f32 * (row_h + gap) - pane.h).max(0.0);
-                let mut y = pane.y - self.scroll.clamp(0.0, self.max_scroll);
+                self.follow_selected(row_h + gap, pane.h);
+                    let mut y = pane.y - self.scroll.clamp(0.0, self.max_scroll);
                 for (i, (hit, title, sub, danger)) in actions.into_iter().enumerate() {
                     let r = Rect::new(pane.x, y, pane.w, row_h);
                     let sel = self.selected == i;
@@ -576,7 +589,8 @@ impl PauseMenu {
             PauseTab::Discs => {
                 let (row_h, gap) = (52.0 * u, 8.0 * u);
                 self.max_scroll = (self.discs.len() as f32 * (row_h + gap) - pane.h).max(0.0);
-                let mut y = pane.y - self.scroll.clamp(0.0, self.max_scroll);
+                self.follow_selected(row_h + gap, pane.h);
+                    let mut y = pane.y - self.scroll.clamp(0.0, self.max_scroll);
                 for (i, disc) in self.discs.iter().enumerate() {
                     let r = Rect::new(pane.x, y, pane.w, row_h);
                     let sel = self.selected == i;
@@ -602,7 +616,8 @@ impl PauseMenu {
                 let gap = 8.0 * u;
                 let total = 1 + self.states.len();
                 self.max_scroll = (total as f32 * (row_h + gap) - pane.h).max(0.0);
-                let mut y = pane.y - self.scroll.clamp(0.0, self.max_scroll);
+                self.follow_selected(row_h + gap, pane.h);
+                    let mut y = pane.y - self.scroll.clamp(0.0, self.max_scroll);
                 let create = Rect::new(pane.x, y, pane.w, row_h);
                 canvas.rounded(create, 10.0 * u, c.accent);
                 text.draw_centred(
@@ -677,6 +692,7 @@ impl PauseMenu {
                     let row_h = 54.0 * u;
                     let gap = 8.0 * u;
                     self.max_scroll = (self.settings.len() as f32 * (row_h + gap) - pane.h).max(0.0);
+                    self.follow_selected(row_h + gap, pane.h);
                     let mut y = pane.y - self.scroll.clamp(0.0, self.max_scroll);
                     for (i, s) in self.settings.iter().enumerate() {
                         let r = Rect::new(pane.x, y, pane.w, row_h);
