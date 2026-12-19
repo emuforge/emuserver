@@ -303,8 +303,58 @@ async fn api_cores(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
     if let Err(resp) = check_auth(&state, &headers) {
         return resp;
     }
-    Json(state.web_cores.list()).into_response()
+    let channels = state.web_cores.channels();
+    let all = state.web_cores.list().into_iter().map(|core| {
+        let wanted = channels.get(&core.id).copied().unwrap_or_default();
+        let mut told = serde_json::to_value(&core).unwrap_or_default();
+        told["wanted"] = wanted.as_str().into();
+        told
+    });
+    Json(all.collect::<Vec<_>>()).into_response()
 }
+
+/// `PUT /api/cores/{id}/channel`: takes an emulator's core for browsers from another channel.
+async fn api_core_channel(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(asked): Json<serde_json::Value>,
+) -> Response {
+    if let Err(resp) = check_admin(&state, &headers) {
+        return resp;
+    }
+    let channel = asked["channel"]
+        .as_str()
+        .and_then(frontend::cores::Channel::parse);
+    let (Some(channel), true) = (channel, state.web_cores.get(&id).is_some()) else {
+        return (StatusCode::BAD_REQUEST, "no such core or channel").into_response();
+    };
+    if !state.web_cores.online() {
+        return (StatusCode::CONFLICT, "this server does not download cores").into_response();
+    }
+    state.web_cores.take_from(&id, channel);
+    let channels = serde_json::to_string(&state.web_cores.channels()).unwrap_or_default();
+    let kept = state.db().execute(
+        "INSERT INTO kv (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2",
+        rusqlite::params![CORE_CHANNELS, channels],
+    );
+    match kept {
+        Ok(_) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(e) => failed(e.to_string()),
+    }
+}
+
+/// `POST /api/cores/check`: looks for newer cores now.
+async fn api_cores_check(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(resp) = check_admin(&state, &headers) {
+        return resp;
+    }
+    state.web_cores.check();
+    StatusCode::ACCEPTED.into_response()
+}
+
+/// Where the channels of the cores are kept.
+const CORE_CHANNELS: &str = "core_channels";
 
 /// The emulators whose core the server is still getting.
 async fn api_cores_coming(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -1521,9 +1571,24 @@ async fn main() {
     let online = std::env::var("EMUSERVER_CORE_DOWNLOADS").map_or(true, |v| v.trim() != "off");
     let cores = online.then(|| frontend::cores::CoreUpdater::new(data_dir.clone()));
     let came = live.clone();
-    let web_cores = Arc::new(webcores::WebCores::open(&data_dir, &cores_dir, online, move || {
-        came.library_changed();
-    }));
+    let channels: webcores::Channels = conn
+        .query_row(
+            "SELECT value FROM kv WHERE key = ?1",
+            [CORE_CHANNELS],
+            |row| row.get::<_, String>(0),
+        )
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    let web_cores = Arc::new(webcores::WebCores::open(
+        &data_dir,
+        &cores_dir,
+        online,
+        channels,
+        move || {
+            came.library_changed();
+        },
+    ));
     let wants = web_cores.clone();
     let shelf = shelf::Shelf::open(&library, active_roms_dirs.clone(), cores, move |list| {
         wants.want(list.emulators());
@@ -1572,6 +1637,11 @@ async fn main() {
         .route("/api/cache/manifest", get(api_cache_manifest))
         .route("/api/cores", get(api_cores))
         .route("/api/cores/coming", get(api_cores_coming))
+        .route("/api/cores/check", post(api_cores_check))
+        .route(
+            "/api/cores/{id}/channel",
+            axum::routing::put(api_core_channel),
+        )
         .route("/api/cores/{id}", get(api_core_wasm))
         .route("/api/games", get(api_games))
         .route("/api/games/{id}/rom", get(api_game_rom))

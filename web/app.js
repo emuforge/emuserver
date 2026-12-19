@@ -269,8 +269,8 @@ async function refreshLibrary() {
   const cores = [...coming.map((id) => ({ id, coming: true })), ...ready];
   coresById = new Map(cores.map((c) => [c.id, c]));
   gamesById = new Map(games.map((g) => [g.id, g]));
-  const cBuf = writeUtf8(JSON.stringify([...coresById.keys()]));
-  ui.ef_set_available_cores(cBuf.ptr, cBuf.len);
+  const cBuf = writeUtf8(JSON.stringify([...coresById.values()]));
+  ui.ef_set_cores(cBuf.ptr, cBuf.len);
   cBuf.free();
   const gBuf = writeUtf8(JSON.stringify(games));
   ui.ef_set_games(gBuf.ptr, gBuf.len);
@@ -445,6 +445,18 @@ async function dispatchFrontAction(raw) {
     link.click();
     setTimeout(() => URL.revokeObjectURL(link.href), 60000);
     toast("Whoever has this picture can sign in with it");
+  } else if (msg.action === "server_core_channel") {
+    await apiJson(`/api/cores/${encodeURIComponent(msg.id)}/channel`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ channel: msg.channel }),
+    });
+    await refreshLibrary();
+  } else if (msg.action === "server_check_cores") {
+    const res = await fetch("/api/cores/check", { method: "POST", credentials: "same-origin" });
+    if (!res.ok) throw new Error("The server does not look for cores");
+  } else if (msg.action === "open") {
+    window.open(msg.url, "_blank", "noopener");
   } else if (msg.action === "server_copy") {
     if (msg.text && navigator.clipboard) {
       navigator.clipboard.writeText(msg.text).then(() => toast("Copied pairing string")).catch(() => {});
@@ -1079,8 +1091,39 @@ function pollGamepad() {
   }
 }
 
+// --- The browser's Back, also on a mouse, a phone or a touchpad: it goes back in here, as the
+// gamepad's button does, and ends a game. Only where there is nothing to go back from does it leave
+// the page. For that, there is an entry of the page's own in the history while there is something. ---
+
+let backIsOurs = false;
+
+function goesBack() {
+  return Boolean(activeGame) || !promptOverlay.classList.contains("hidden") || Boolean(ui.ef_goes_back());
+}
+
+function keepBack() {
+  if (backIsOurs || !goesBack()) return;
+  history.pushState({ emuserver: true }, "");
+  backIsOurs = true;
+}
+
+window.addEventListener("popstate", () => {
+  if (!backIsOurs) return;
+  backIsOurs = false;
+  if (!ui || !goesBack()) {
+    // What was open was closed another way: this is meant for the page.
+    history.back();
+    return;
+  }
+  if (!promptOverlay.classList.contains("hidden")) promptCancel.click();
+  else if (activeGame && !isPaused && !isLoading) exitGame();
+  else ui.ef_back();
+  requestDraw();
+});
+
 function loop() {
   if (ui) {
+    keepBack();
     syncClock();
     pollGamepad();
     if (!activeGame || isPaused) showPictures();

@@ -587,13 +587,36 @@ pub extern "C" fn ef_hover_leave() {
     });
 }
 
-/// Replaces available `.wasm` core IDs.
+/// Takes what the server says of its cores (`GET /api/cores`), with those that are coming as ids.
 #[unsafe(no_mangle)]
-pub extern "C" fn ef_set_available_cores(ptr: *const u8, len: usize) {
-    if let Ok(ids) = serde_json::from_str::<Vec<String>>(read_str(ptr, len)) {
-        frontend::cores::set_wasm_available(ids);
-        with_state(|st| st.front.mark_changed());
+pub extern "C" fn ef_set_cores(ptr: *const u8, len: usize) {
+    if let Ok(cores) = serde_json::from_str::<Vec<serde_json::Value>>(read_str(ptr, len)) {
+        frontend::cores::set_server_cores(&cores);
+        with_state(|st| st.front.cores_changed());
     }
+}
+
+/// Whether the browser's Back has something to go back from here, but a game.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_goes_back() -> u32 {
+    with_state(|st| u32::from(st.menu_open || st.loading.is_some() || st.front.goes_back()))
+}
+
+/// Goes back one step, as the gamepad's button for it does.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_back() {
+    with_state(|st| {
+        st.front.input_source(InputSource::MouseKeyboard);
+        st.menu(|menu, _| menu.input_source(InputSource::MouseKeyboard));
+        if st.menu_hears(|menu, game| menu.go_back(game)) {
+            return;
+        }
+        if st.loading.is_some() {
+            st.cancel_loading();
+        } else {
+            let _ = st.front.back();
+        }
+    });
 }
 
 /// Notes that a game of the library was played now, by its id.

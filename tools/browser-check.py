@@ -57,6 +57,8 @@ def main():
 class Page:
     def __init__(self, browser, url, key):
         self.page = browser.new_context(viewport={"width": 1280, "height": 800}).new_page()
+        # A gamepad that somebody holds on this machine is not for the check.
+        self.page.add_init_script("navigator.getGamepads = () => []")
         self.errors = []
         self.page.on("pageerror", lambda e: self.errors.append(str(e)))
         self.page.goto(f"{url}/#key={key}")
@@ -133,6 +135,7 @@ def check(browser, url, root, game):
         admin.page.keyboard.press("Enter")
     admin.wait("a game plays", lambda: admin.page.evaluate(f"{playing}?.core"), 15)
     file = admin.page.evaluate(playing)["game_id"]
+    admin.core = admin.page.evaluate(playing)["core"]["name"]
     admin.page.wait_for_timeout(1500)
     admin.page.keyboard.press("F2")
     states = lambda: [s for s in admin.api("GET", f"/api/games/{file}/saves") if s["kind"] == "state"]
@@ -149,6 +152,20 @@ def check(browser, url, root, game):
     kept = lambda: [text for name, text in admin.api("GET", "/api/files").items()
                     if "core_settings" in name and "aspect" in text]
     admin.wait("a setting is kept on the server", kept)
+    # The browser's Back closes the menu, ends the game, and goes out of the settings.
+    menu = lambda: "PAUSED" in admin.texts()
+    admin.page.go_back()
+    admin.wait("Back goes from a page of the menu to the menu", lambda: "Return to the game" in admin.texts())
+    admin.page.go_back()
+    admin.wait("Back goes from the menu to the game", lambda: not menu() and admin.page.evaluate(playing))
+    admin.page.go_back()
+    admin.wait("and from the game to the library", lambda: not admin.page.evaluate(playing))
+    admin.click("Settings")
+    admin.click("Core Settings")
+    admin.wait("the cores have their settings", lambda: "CORE PROFILES" in " ".join(admin.texts()))
+    assert any(admin.core in text for text in admin.texts()), f"{admin.core} has settings"
+    admin.page.go_back()
+    admin.wait("and Back goes out of them", lambda: "Back to Library" not in admin.texts())
     plays = [g["plays"] for g in admin.api("GET", "/api/games") if g["id"] == file]
     assert plays == [1], f"it was played once, and not {plays}"
     assert not admin.errors and not guest.errors, admin.errors + guest.errors

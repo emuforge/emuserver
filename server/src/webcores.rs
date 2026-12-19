@@ -14,8 +14,8 @@ use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use frontend::cores::{
-    Channel, DEFAULT_MANIFEST_URL, ManifestAsset, ManifestChannels, download_asset, fetch_manifest,
-    sha256_hex,
+    Channel, DEFAULT_MANIFEST_URL, ManifestAsset, ManifestChannels, ManifestRelease,
+    download_asset, fetch_manifest, sha256_hex,
 };
 use serde::{Deserialize, Serialize};
 
@@ -42,7 +42,21 @@ pub struct WebCore {
     pub tag: String,
     /// What it was made from.
     from: String,
+    /// The channel that it is of (`stable`, `nightly`), or `own`.
+    #[serde(default)]
+    pub channel: String,
+    /// The releases that the hub had when it was asked the last time.
+    #[serde(default)]
+    pub stable: Option<String>,
+    #[serde(default)]
+    pub nightly: Option<String>,
+    /// What it says of itself (`emuforge_hello`): its buttons and settings.
+    #[serde(default)]
+    pub hello: serde_json::Value,
 }
+
+/// Which channel each emulator's core is taken from, where it is not the stable one.
+pub type Channels = BTreeMap<String, Channel>;
 
 type Known = Arc<RwLock<BTreeMap<String, WebCore>>>;
 
@@ -56,22 +70,68 @@ pub struct WebCores {
     known: Known,
     coming: Coming,
     online: bool,
-    jobs: Sender<BTreeSet<String>>,
+    /// Which channel is wanted of each, which comes a little later.
+    channels: Arc<RwLock<Channels>>,
+    jobs: Sender<Job>,
+}
+
+enum Job {
+    /// The library has games that these emulators play.
+    Want(BTreeSet<String>),
+    /// Another channel is wanted of one.
+    Channel,
+    /// Asks the hub now.
+    Check,
 }
 
 impl WebCores {
     /// The cores that are kept in the data folder, and those in `own`. `changed` is called when
     /// there is another one. Without `online`, nothing is downloaded.
-    pub fn open(data: &Path, own: &Path, online: bool, changed: impl Fn() + Send + 'static) -> Self {
+    pub fn open(
+        data: &Path,
+        own: &Path,
+        online: bool,
+        channels: Channels,
+        changed: impl Fn() + Send + 'static,
+    ) -> Self {
+        let url = std::env::var("EMUFORGE_MANIFEST_URL")
+            .ok()
+            .filter(|url| !url.is_empty());
+        let url = url.unwrap_or_else(|| DEFAULT_MANIFEST_URL.into());
+        Self::open_at(url, data, own, online, channels, changed)
+    }
+
+    fn open_at(
+        url: String,
+        data: &Path,
+        own: &Path,
+        online: bool,
+        channels: Channels,
+        changed: impl Fn() + Send + 'static,
+    ) -> Self {
         let kept = data.join("web-cores");
         let mut all = BTreeMap::new();
         for entry in std::fs::read_dir(&kept).into_iter().flatten().flatten() {
             let path = entry.path();
             if path.extension().is_some_and(|end| end == "json")
                 && let Ok(text) = std::fs::read(&path)
-                && let Ok(core) = serde_json::from_slice::<WebCore>(&text)
+                && let Ok(mut core) = serde_json::from_slice::<WebCore>(&text)
                 && file_of(&kept, &core).is_file()
             {
+                // One from before cores were asked.
+                if core.hello.is_null()
+                    && let Ok(packed) = std::fs::read(file_of(&kept, &core))
+                    && let Ok(hello) = unpack(&packed)
+                        .map_err(|e| e.to_string())
+                        .and_then(|w| hello_of(&w))
+                {
+                    core.hello = hello;
+                    note(&kept, &core);
+                }
+                if core.channel.is_empty() {
+                    let own = core.from.starts_with("own:");
+                    core.channel = if own { "own" } else { "stable" }.into();
+                }
                 all.insert(core.id.clone(), core);
             }
         }
@@ -79,15 +139,14 @@ impl WebCores {
         let coming: Coming =
             Arc::new(RwLock::new(own_cores(own).into_iter().map(|(id, ..)| id).collect()));
         let (jobs, todo) = channel();
+        let channels = Arc::new(RwLock::new(channels));
         let keeper = Keeper {
             own: own.to_owned(),
             kept: kept.clone(),
             known: known.clone(),
             coming: coming.clone(),
-            url: std::env::var("EMUFORGE_MANIFEST_URL")
-                .ok()
-                .filter(|url| !url.is_empty())
-                .unwrap_or_else(|| DEFAULT_MANIFEST_URL.into()),
+            channels: channels.clone(),
+            url,
             online,
         };
         let spawned = std::thread::Builder::new()
@@ -96,8 +155,16 @@ impl WebCores {
         if let Err(e) = spawned {
             log::error!(target: "core", "no cores for browsers: {e}");
         }
-        let _ = jobs.send(BTreeSet::new());
-        Self { own: own.to_owned(), kept, known, coming, online, jobs }
+        let _ = jobs.send(Job::Want(BTreeSet::new()));
+        Self {
+            own: own.to_owned(),
+            kept,
+            known,
+            coming,
+            online,
+            channels,
+            jobs,
+        }
     }
 
     /// Those that are ready. When the admin's own folder changed, it is looked at again.
@@ -108,7 +175,7 @@ impl WebCores {
             !all.iter().any(|core| core.id == *id && core.from == *from)
         };
         if own.iter().any(is_new) {
-            let _ = self.jobs.send(BTreeSet::new());
+            let _ = self.jobs.send(Job::Want(BTreeSet::new()));
         }
         all
     }
@@ -125,7 +192,34 @@ impl WebCores {
             let mut coming = self.coming.write().unwrap_or_else(PoisonError::into_inner);
             coming.extend(ids.iter().cloned());
         }
-        let _ = self.jobs.send(ids);
+        let _ = self.jobs.send(Job::Want(ids));
+    }
+
+    /// Takes an emulator's core from this channel from now on.
+    pub fn take_from(&self, id: &str, channel: Channel) {
+        self.channels
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id.into(), channel);
+        let _ = self.jobs.send(Job::Channel);
+    }
+
+    /// The channels that are wanted, where it is not the stable one.
+    pub fn channels(&self) -> Channels {
+        self.channels
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Asks the hub for newer ones now.
+    pub fn check(&self) {
+        let _ = self.jobs.send(Job::Check);
+    }
+
+    /// Whether cores are downloaded.
+    pub fn online(&self) -> bool {
+        self.online
     }
 
     /// A core, and its packed file.
@@ -167,19 +261,25 @@ struct Keeper {
     coming: Coming,
     url: String,
     online: bool,
+    channels: Arc<RwLock<Channels>>,
 }
 
 impl Keeper {
-    fn run(&self, todo: &Receiver<BTreeSet<String>>, changed: &dyn Fn()) {
+    fn run(&self, todo: &Receiver<Job>, changed: &dyn Fn()) {
         let mut wanted = BTreeSet::new();
         let mut asked = BTreeSet::new();
         let mut wait = AGAIN;
         loop {
             let due = match todo.recv_timeout(wait) {
-                Ok(ids) => {
-                    wanted.extend(ids);
-                    wanted.extend(todo.try_iter().flatten());
-                    false
+                Ok(job) => {
+                    let mut other = false;
+                    for job in std::iter::once(job).chain(todo.try_iter()) {
+                        match job {
+                            Job::Want(ids) => wanted.extend(ids),
+                            Job::Channel | Job::Check => other = true,
+                        }
+                    }
+                    other
                 }
                 Err(RecvTimeoutError::Timeout) => true,
                 Err(RecvTimeoutError::Disconnected) => return,
@@ -224,7 +324,7 @@ impl Keeper {
             }
             let kept = std::fs::read(&path)
                 .map_err(|e| e.to_string())
-                .and_then(|wasm| self.keep(&id, "", &from, &wasm));
+                .and_then(|wasm| self.keep(&id, ("own", ""), (None, None), &from, &wasm));
             match kept {
                 Ok(()) => changed(),
                 Err(why) => log::warn!(target: "core", "{}: {why}", path.display()),
@@ -242,14 +342,26 @@ impl Keeper {
         let mut done = Ok(());
         for emulator in manifest.emulators.iter().filter(|e| wanted.contains(&e.id)) {
             // Some cores are not for a browser.
-            let Some((channel, tag, asset)) = wasm_of(&emulator.channels) else { continue };
+            let wanted = (self.channels.read().unwrap_or_else(PoisonError::into_inner))
+                .get(&emulator.id)
+                .copied()
+                .unwrap_or_default();
+            let Some((channel, tag, asset)) = wasm_of(&emulator.channels, wanted) else {
+                continue;
+            };
+            let tags = tags_of(&emulator.channels);
             let from = format!("hub:{tag}:{}", asset.sha256.as_deref().unwrap_or(""));
             if self.knows(&emulator.id, &from) {
+                if self.releases_are(&emulator.id, channel, tags) {
+                    changed();
+                }
                 continue;
             }
             let kept = download_asset(asset)
                 .and_then(|zip| unzip(&zip))
-                .and_then(|wasm| self.keep(&emulator.id, tag, &from, &wasm));
+                .and_then(|wasm| {
+                    self.keep(&emulator.id, (channel.as_str(), tag), tags, &from, &wasm)
+                });
             match kept {
                 Ok(()) => {
                     let channel = channel.as_str();
@@ -267,12 +379,48 @@ impl Keeper {
         done
     }
 
-    fn keep(&self, id: &str, tag: &str, from: &str, wasm: &[u8]) -> Result<(), String> {
+    /// Notes which releases there are now. `true` when that is something new.
+    fn releases_are(&self, id: &str, channel: Channel, (stable, nightly): Tags<'_>) -> bool {
+        let mut known = self.known.write().unwrap_or_else(PoisonError::into_inner);
+        let Some(core) = known.get_mut(id) else {
+            return false;
+        };
+        let before = (
+            core.channel.clone(),
+            core.stable.clone(),
+            core.nightly.clone(),
+        );
+        core.channel = channel.as_str().into();
+        (core.stable, core.nightly) = (stable.map(Into::into), nightly.map(Into::into));
+        let new = before
+            != (
+                core.channel.clone(),
+                core.stable.clone(),
+                core.nightly.clone(),
+            );
+        if new {
+            note(&self.kept, core);
+        }
+        new
+    }
+
+    fn keep(
+        &self,
+        id: &str,
+        (channel, tag): (&str, &str),
+        (stable, nightly): Tags<'_>,
+        from: &str,
+        wasm: &[u8],
+    ) -> Result<(), String> {
         if !wasm.starts_with(b"\0asm") {
             return Err("it is no WebAssembly".into());
         }
         let says = |e: std::io::Error| e.to_string();
         let wasm = without_names(wasm);
+        let hello = hello_of(&wasm).unwrap_or_else(|why| {
+            log::info!(target: "core", "{id} does not say what it is: {why}");
+            serde_json::Value::Null
+        });
         // The largest ones are worth less of it: they are somebody's own build.
         let level = if wasm.len() > 64 << 20 { 6 } else { 9 };
         let mut packer = GzEncoder::new(Vec::new(), Compression::new(level));
@@ -285,6 +433,10 @@ impl Keeper {
             packed: packed.len() as u64,
             tag: tag.into(),
             from: from.into(),
+            channel: channel.into(),
+            stable: stable.map(Into::into),
+            nightly: nightly.map(Into::into),
+            hello,
         };
         std::fs::create_dir_all(&self.kept).map_err(says)?;
         put(&file_of(&self.kept, &core), &packed).map_err(says)?;
@@ -299,6 +451,50 @@ impl Keeper {
     }
 }
 
+/// The tags of the stable release and of the last build, as far as there are such.
+type Tags<'a> = (Option<&'a str>, Option<&'a str>);
+
+/// Notes what is known of a core beside it.
+fn note(kept: &Path, core: &WebCore) {
+    if let Ok(about) = serde_json::to_vec_pretty(core) {
+        let _ = put(&kept.join(format!("{}.json", core.id)), &about);
+    }
+}
+
+/// How much a core may do to say what it is. They need a few million steps.
+const HELLO_FUEL: u64 = 100_000_000;
+
+/// **What a core says of itself**, asked as a page asks it. It can reach nothing here: a core has no
+/// imports, and what it does is counted.
+fn hello_of(wasm: &[u8]) -> Result<serde_json::Value, String> {
+    let ask = || {
+        let mut config = wasmi::Config::default();
+        config
+            .compilation_mode(wasmi::CompilationMode::Lazy)
+            .consume_fuel(true);
+        let engine = wasmi::Engine::new(&config);
+        let module = wasmi::Module::new(&engine, wasm)?;
+        let mut store = wasmi::Store::new(&engine, ());
+        store.set_fuel(HELLO_FUEL)?;
+        let core = wasmi::Linker::new(&engine).instantiate_and_start(&mut store, &module)?;
+        let mut number = |name: &str| {
+            core.get_typed_func::<(), i32>(&store, name)?
+                .call(&mut store, ())
+                .map(|n| n as u32 as usize)
+        };
+        let (at, length) = (number("emuforge_hello_ptr")?, number("emuforge_hello_len")?);
+        let memory = core.get_memory(&store, "memory");
+        let all = memory.map(|memory| memory.data(&store)).unwrap_or_default();
+        Ok::<_, wasmi::Error>(
+            all.get(at..at.saturating_add(length))
+                .unwrap_or_default()
+                .to_vec(),
+        )
+    };
+    let hello = ask().map_err(|e| e.to_string())?;
+    serde_json::from_slice(&hello).map_err(|e| e.to_string())
+}
+
 /// Writes a file whole, or not at all.
 fn put(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let new = path.with_extension("new");
@@ -306,14 +502,39 @@ fn put(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::rename(new, path)
 }
 
-/// An emulator's newest core for browsers: the stable one, or else the last build.
-fn wasm_of(channels: &ManifestChannels) -> Option<(Channel, &str, &ManifestAsset)> {
-    let stable = channels.stable.iter().map(|release| (Channel::Stable, release));
-    let nightly = channels.nightly.iter().map(|release| (Channel::Nightly, release));
-    stable.chain(nightly).find_map(|(channel, release)| {
+/// An emulator's newest core for browsers: of this channel, or else of the other one.
+fn wasm_of(
+    channels: &ManifestChannels,
+    wanted: Channel,
+) -> Option<(Channel, &str, &ManifestAsset)> {
+    let stable = channels
+        .stable
+        .iter()
+        .map(|release| (Channel::Stable, release));
+    let nightly = channels
+        .nightly
+        .iter()
+        .map(|release| (Channel::Nightly, release));
+    let mut both: Vec<_> = stable.chain(nightly).collect();
+    both.sort_by_key(|(channel, _)| *channel != wanted);
+    both.into_iter().find_map(|(channel, release)| {
         let asset = release.assets.iter().find(|asset| asset.kind == "wasm")?;
         Some((channel, release.tag.as_str(), asset))
     })
+}
+
+fn tags_of(channels: &ManifestChannels) -> Tags<'_> {
+    (
+        tag_of(channels.stable.as_ref()),
+        tag_of(channels.nightly.as_ref()),
+    )
+}
+
+/// A release's tag, if it has a core for browsers.
+fn tag_of(release: Option<&ManifestRelease>) -> Option<&str> {
+    release
+        .filter(|r| r.assets.iter().any(|a| a.kind == "wasm"))
+        .map(|r| r.tag.as_str())
 }
 
 fn unzip(zip: &[u8]) -> Result<Vec<u8>, String> {
@@ -399,7 +620,7 @@ mod tests {
         std::fs::write(own.join("a.wasm"), module(&[(1, b"one")])).expect("a core");
         std::fs::write(own.join("b.wasm"), b"nothing").expect("no core");
         let (tell, told) = channel();
-        let cores = WebCores::open(home.path(), &own, false, move || {
+        let cores = WebCores::open(home.path(), &own, false, Channels::new(), move || {
             let _ = tell.send(());
         });
         let wait = |done: &dyn Fn() -> bool| {
@@ -422,7 +643,120 @@ mod tests {
         assert_ne!(first.version, second.version);
         assert!(!file.exists(), "the one before is gone");
         // It is there at once the next time.
-        let again = WebCores::open(home.path(), &own, false, || {});
-        assert_eq!(again.get("a").map(|(core, _)| core.version), Some(second.version));
+        let again = WebCores::open(home.path(), &own, false, Channels::new(), || {});
+        assert_eq!(
+            again.get("a").map(|(core, _)| core.version),
+            Some(second.version)
+        );
+    }
+
+    /// A core that says only its name and version.
+    fn core(version: &str) -> Vec<u8> {
+        let hello = format!(r#"{{"emulator":{{"name":"nesemu","version":"{version}"}}}}"#);
+        let text = format!(
+            r#"(module (memory (export "memory") 1) (data (i32.const 64) "{}")
+                (func (export "emuforge_hello_ptr") (result i32) (i32.const 64))
+                (func (export "emuforge_hello_len") (result i32) (i32.const {})))"#,
+            hello.replace('"', "\\22"),
+            hello.len(),
+        );
+        wat::parse_str(text).expect("a module")
+    }
+
+    #[test]
+    fn a_core_says_what_it_is_and_one_that_does_not_end_is_stopped() {
+        assert_eq!(
+            hello_of(&core("1.2.3")).expect("a hello")["emulator"]["version"],
+            "1.2.3"
+        );
+        let endless = wat::parse_str(
+            r#"(module (memory (export "memory") 1)
+                (func (export "emuforge_hello_ptr") (result i32) (loop $l (br $l)) (i32.const 0))
+                (func (export "emuforge_hello_len") (result i32) (i32.const 0)))"#,
+        );
+        assert!(hello_of(&endless.expect("a module")).is_err());
+        assert!(hello_of(b"nothing").is_err());
+    }
+
+    /// A hub with a stable core and a nightly one.
+    fn hub() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+        let url = format!("http://{}", listener.local_addr().expect("a port"));
+        let packed = |version: &str| {
+            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            let how = zip::write::SimpleFileOptions::default();
+            zip.start_file("nesemu.wasm", how).expect("a file");
+            zip.write_all(&core(version)).expect("a core");
+            zip.finish().expect("a zip").into_inner()
+        };
+        let files = [packed("0.1.0"), packed("0.2.0")];
+        let release = |tag: &str, at: usize| {
+            serde_json::json!({ "tag": tag, "assets": [{ "kind": "wasm", "platform": "wasm",
+                "file": "x.zip", "url": format!("{url}/{at}"), "sha256": sha256_hex(&files[at]) }] })
+        };
+        let channels =
+            serde_json::json!({ "stable": release("0.1.0", 0), "nightly": release("abc1234", 1) });
+        let manifest = serde_json::json!({ "emulators": [{ "id": "nesemu", "name": "nesemu", "channels": channels }] });
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let (mut stream, mut asked) = (stream, [0; 2048]);
+                let length = stream.read(&mut asked).unwrap_or(0);
+                let body = match asked[..length].get(5) {
+                    Some(b'0') => files[0].clone(),
+                    Some(b'1') => files[1].clone(),
+                    _ => manifest.to_string().into_bytes(),
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(&[head.as_bytes(), &body].concat());
+            }
+        });
+        url
+    }
+
+    #[test]
+    fn a_core_is_taken_from_the_channel_that_is_chosen() {
+        let home = tempfile::tempdir().expect("a folder");
+        let (tell, told) = channel();
+        let tell = move || {
+            let _ = tell.send(());
+        };
+        let open = |channels| {
+            let tell = tell.clone();
+            WebCores::open_at(
+                hub(),
+                home.path(),
+                &home.path().join("own"),
+                true,
+                channels,
+                tell,
+            )
+        };
+        let cores = open(Channels::new());
+        let is = |cores: &WebCores, channel: &str, tag: &str, version: &str| {
+            cores.get("nesemu").is_some_and(|(core, _)| {
+                (core.channel.as_str(), core.tag.as_str()) == (channel, tag)
+                    && core.hello["emulator"]["version"] == version
+            })
+        };
+        let wait = |done: &dyn Fn() -> bool| {
+            while !done() {
+                told.recv_timeout(Duration::from_secs(10))
+                    .expect("a change");
+            }
+        };
+        cores.want(BTreeSet::from(["nesemu".into()]));
+        wait(&|| is(&cores, "stable", "0.1.0", "0.1.0"));
+        cores.take_from("nesemu", Channel::Nightly);
+        wait(&|| is(&cores, "nightly", "abc1234", "0.2.0"));
+        let (core, _) = cores.get("nesemu").expect("a core");
+        assert_eq!(
+            (core.stable.as_deref(), core.nightly.as_deref()),
+            (Some("0.1.0"), Some("abc1234"))
+        );
+        cores.take_from("nesemu", Channel::Stable);
+        wait(&|| is(&cores, "stable", "0.1.0", "0.1.0"));
     }
 }

@@ -16,3 +16,7 @@ forge-libretro = { path = "../forge/crates/forge-libretro" }
 forge-menu = { path = "../forge/crates/forge-menu" }
 forge-theme = { path = "../forge/crates/forge-theme" }
 forge-zip = { path = "../forge/crates/forge-zip" }
+
+# Asks the cores what they are, which an unoptimized build takes long for.
+[profile.dev.package.wasmi]
+opt-level = 3

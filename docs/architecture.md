@@ -35,6 +35,13 @@ The server gets the cores' WebAssembly from the emuforge hub, the first time tha
 there, and looks for newer ones once a day. What only a debugger reads is taken out, and they are kept
 and sent packed. A core in the folder of own cores is used in place of the hub's.
 
+An admin chooses between the stable release and the nightly build of each on Settings → Cores, for
+everybody on the server. Where a channel has no core for browsers, the other one's is used.
+
+The server asks each core once what it is (its `hello`: buttons and settings), in an interpreter
+(`wasmi`) with a limit on what it may do. The pages get it with the list of cores, and make Settings →
+Core Settings from it before a game runs.
+
 ## What a browser keeps
 
 The address of a core, a picture and a game has its version in it, so a browser keeps it for good and
@@ -72,7 +79,9 @@ with more delay.
 | `POST` | `/api/auth/logout` | any | Clears active session. |
 | `GET` | `/api/status` | auth | Server version, counts, and ROM roots. |
 | `GET` | `/api/cache/manifest` | auth | Storage totals for cores, art, saves, metadata DB, and games. |
-| `GET` | `/api/cores` | auth | Available `.wasm` cores and sizes. |
+| `GET` | `/api/cores` | auth | The cores that play in a browser: sizes, release (`tag`, `channel`), the releases that there are (`stable`, `nightly`), the channel that is `wanted`, and what each says of itself (`hello`). |
+| `PUT` | `/api/cores/{id}/channel` | admin | Takes a core from another channel: `{"channel": "stable"}` or `"nightly"`. |
+| `POST` | `/api/cores/check` | admin | Looks for newer cores now. |
 | `GET` | `/api/cores/coming` | auth | The emulators whose first core the server is still getting: a game of theirs that is started waits for it. |
 | `GET` | `/api/cores/{id}` | auth | The core, packed; `?v=` is its version, and that address never changes what it has. |
 | `GET` | `/api/games` | auth | Each game's file (`frontend::remote::RemoteGame`): its system, name, size, what it is, and how often this person played it. |
@@ -141,6 +150,12 @@ each player holds.
 
 The app keeps profiles, controls and layouts in small files (`forge_app::texts`). In a browser they
 are in memory, come from `/api/files` when a person signs in, and go there when they change.
+
+What a browser decides itself, or does not have, is in neither menu: VSync, Show FPS and Rumble.
+
+The browser's Back goes back in here: out of a page of the settings or a menu, from a menu to its
+game, and from a game to the library. Only from the library does it leave the page. For that the page
+keeps one entry of its own in the history while there is something to go back from.
 
 ## The game's picture
 
