@@ -57,6 +57,7 @@ let uiMemory = null;
 let started = false;
 let dragging = false;
 let activeGame = null;
+let discComing = null;
 let isLoading = false;
 let isPaused = false;
 let fastForward = false;
@@ -488,6 +489,9 @@ async function dispatchFrontAction(raw) {
     await refreshServerInfo();
   } else if (msg.action === "server_signout") {
     await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" });
+    const none = writeUtf8("[]");
+    ui.ef_set_games(none.ptr, none.len);
+    none.free();
     lastCreatedKey = null;
     lastCreatedQr = null;
     lastCreatedBrowserUrl = null;
@@ -580,6 +584,9 @@ async function dispatchPauseAction(raw) {
       }
       break;
     }
+    case "disc":
+      await insertDisc(msg.game_id, msg.name);
+      break;
     case "delete_state":
       await fetch(`/api/saves/${msg.id}`, {
         method: "DELETE",
@@ -627,6 +634,56 @@ async function dispatchPauseAction(raw) {
       exitGame();
       break;
   }
+}
+
+function pauseToast(text) {
+  if (!ui) return;
+  const tb = writeUtf8(text);
+  ui.ef_pause_toast(tb.ptr, tb.len);
+  tb.free();
+  requestDraw();
+}
+
+// Gets another disc of the game and puts it in. The game is that disc's from then on, as its states are.
+async function insertDisc(gameId, name) {
+  const game = activeGame;
+  const meta = gamesById.get(gameId);
+  try {
+    let told = 0;
+    const { buf } = await fetchRomCached(gameId, meta ? `${meta.size}-${meta.modified}` : "0", (loaded, total) => {
+      if (performance.now() - told < 250) return;
+      told = performance.now();
+      if (game === activeGame && isPaused) {
+        pauseToast(`Getting ${name}... ${total ? `${Math.floor((100 * loaded) / total)}%` : fmtBytes(loaded)}`);
+      }
+    });
+    // The player went on, or left, while it came.
+    if (game !== activeGame || !isPaused || !worker) return;
+    discComing = { game, gameId, name };
+    worker.postMessage({ type: "insert_disc", bytes: buf }, [buf]);
+  } catch (e) {
+    pauseToast(`${name}: ${e.message}`);
+  }
+}
+
+function discAnswered(error) {
+  const coming = discComing;
+  discComing = null;
+  if (!coming || coming.game !== activeGame) return;
+  if (error) {
+    pauseToast(`${coming.name}: ${error}`);
+    return;
+  }
+  activeGame.game_id = coming.gameId;
+  const id = writeUtf8(coming.gameId);
+  ui.ef_played(id.ptr, id.len);
+  id.free();
+  fetch(`/api/plays/${encodeURIComponent(coming.gameId)}`, {
+    method: "POST",
+    credentials: "same-origin",
+  }).catch(() => {});
+  if (isPaused) setPaused(false);
+  toast(`${coming.name} is in the drive`);
 }
 
 async function syncDirtyState() {
@@ -726,6 +783,8 @@ function setPaused(next) {
       title: activeGame?.title || "Paused",
       subtitle: coreHello ? `${coreHello.emulator.name} ${coreHello.emulator.version}` : "",
       fast_forward: fastForward,
+      discs: activeGame?.discs || [],
+      disc: activeGame?.game_id || "",
     });
     const ob = writeUtf8(openJson);
     ui.ef_pause_open(ob.ptr, ob.len);
@@ -1429,6 +1488,8 @@ async function startGame(req) {
         if (isPaused) requestDraw();
       } else if (msg.type === "save") {
         await uploadSave(req.game_id, msg.kind || "battery", msg.bytes, msg.note || "auto");
+      } else if (msg.type === "disc") {
+        discAnswered(msg.error);
       } else if (msg.type === "toast") {
         toast(msg.text);
         if (isPaused && ui) {

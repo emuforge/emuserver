@@ -107,6 +107,7 @@ and what it says (`frontend::meta::link`):
 | Pairing | key or link | a pairing key from the clipboard |
 | Playing | cores as WebAssembly | downloads a cartridge once; reads a disc as it is needed |
 | Discs | a CHD, whole in memory | CHD, CUE with its files, CCI and XISO are streamed; a ZIP is downloaded |
+| Changing the disc of a running game | yes | yes |
 | Saves: battery, PlayStation card, Xbox saved games | the first two | yes |
 | Savestates on the server | yes | no: they stay on the device |
 | The list of saves, to take another into use | yes | yes |
@@ -130,6 +131,10 @@ The app reads a disc's files from the server in blocks of 256 KiB, and some ahea
 were not played for longest make room. A read waits for its block, and so does the game. A core
 gets them through `emuforge_files` (`emuforge.h`, interface 0.3). With an older core, the app
 downloads the file first.
+
+The discs of a game are the files whose names differ only by "Disc 1". The menu over the game puts
+another one in: a streamed one at once, a ZIP once it is downloaded. The session is of that disc from
+then on, as its savestates are, and the game starts with it the next time.
 
 The server gets the native cores of its discs' systems from the hub, as only they know what a disc
 is. `EMUSERVER_CORE_DOWNLOADS=off` turns that off. A disc without its core is known by its first

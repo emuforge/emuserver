@@ -541,6 +541,12 @@ pub extern "C" fn ef_set_available_cores(ptr: *const u8, len: usize) {
     }
 }
 
+/// Notes that a game of the library was played now, by its id.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_played(ptr: *const u8, len: usize) {
+    with_state(|st| st.front.home.played_remote(read_str(ptr, len)));
+}
+
 /// Replaces the library with the list of `/api/games`.
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_set_games(ptr: *const u8, len: usize) {
@@ -699,7 +705,7 @@ pub extern "C" fn ef_clear_loading() {
     });
 }
 
-/// Opens the real in-canvas Pause Menu (`JSON { title, subtitle, fast_forward }`).
+/// Opens the real in-canvas Pause Menu (`JSON { title, subtitle, fast_forward, discs, disc }`).
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_pause_open(ptr: *const u8, len: usize) {
     #[derive(Deserialize)]
@@ -709,9 +715,17 @@ pub extern "C" fn ef_pause_open(ptr: *const u8, len: usize) {
         subtitle: String,
         #[serde(default)]
         fast_forward: bool,
+        #[serde(default)]
+        discs: Vec<overlay::DiscItem>,
+        #[serde(default)]
+        disc: String,
     }
     if let Ok(req) = serde_json::from_str::<OpenReq>(read_str(ptr, len)) {
-        with_state(|st| st.pause.open_for(req.title, req.subtitle, req.fast_forward));
+        with_state(|st| {
+            st.pause.discs = req.discs;
+            st.pause.disc = req.disc;
+            st.pause.open_for(req.title, req.subtitle, req.fast_forward);
+        });
     }
 }
 
@@ -957,6 +971,14 @@ struct LaunchPayload {
     system: String,
     emulator_id: String,
     title: String,
+    /// Its discs, if it has more than one.
+    discs: Vec<LaunchDisc>,
+}
+
+#[derive(Serialize)]
+struct LaunchDisc {
+    game_id: String,
+    name: String,
 }
 
 /// Checks if the user pressed Play on a game.
@@ -971,7 +993,12 @@ pub extern "C" fn ef_take_launch() -> usize {
             .get(sys_idx)
             .map_or("", |s| s.folder)
             .to_owned();
-        let payload = LaunchPayload { game_id, system, emulator_id, title };
+        let discs = (st.front.home.discs_of(Path::new(&path)).into_iter())
+            .filter_map(|(name, at)| {
+                Some(LaunchDisc { game_id: remote::id_of(&at)?.to_owned(), name })
+            })
+            .collect();
+        let payload = LaunchPayload { game_id, system, emulator_id, title, discs };
         st.out_buf = serde_json::to_vec(&payload).unwrap_or_default();
         st.out_buf.len()
     })

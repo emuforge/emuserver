@@ -204,6 +204,15 @@ self.onmessage = async (ev) => {
         self.postMessage({ type: "toast", text: `Load state failed: ${e.message || e}` });
       }
     }
+  } else if (msg.type === "insert_disc") {
+    if (session) {
+      try {
+        session.insertDisc(msg.bytes);
+        self.postMessage({ type: "disc" });
+      } catch (e) {
+        self.postMessage({ type: "disc", error: String(e.message || e) });
+      }
+    }
   } else if (msg.type === "set_setting") {
     if (session) {
       try {

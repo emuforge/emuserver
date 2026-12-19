@@ -127,10 +127,18 @@ pub struct StateItem {
     pub size: u64,
 }
 
+/// One of the discs of the game that is played.
+#[derive(Clone, Debug, Deserialize)]
+pub struct DiscItem {
+    pub game_id: String,
+    pub name: String,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PauseTab {
     Main,
     States,
+    Discs,
     Settings,
 }
 
@@ -144,6 +152,7 @@ pub enum PauseHit {
     Screenshot,
     Reset,
     Quit,
+    Disc(usize),
     LoadState(i64),
     DeleteState(i64),
     StepSetting(usize, i32),
@@ -158,6 +167,9 @@ pub struct PauseMenu {
     pub fast_forward: bool,
     pub settings: Vec<CoreSetting>,
     pub states: Vec<StateItem>,
+    /// The game's discs, if it has more than one, and the one in the drive.
+    pub discs: Vec<DiscItem>,
+    pub disc: String,
     pub scroll: f32,
     pub max_scroll: f32,
     pub selected: usize,
@@ -179,6 +191,8 @@ impl Default for PauseMenu {
             fast_forward: false,
             settings: Vec::new(),
             states: Vec::new(),
+            discs: Vec::new(),
+            disc: String::new(),
             scroll: 0.0,
             max_scroll: 0.0,
             selected: 0,
@@ -231,6 +245,7 @@ impl PauseMenu {
                 (PauseTab::Main, PauseHit::Screenshot) => self.selected = 4,
                 (PauseTab::Main, PauseHit::Reset) => self.selected = 5,
                 (PauseTab::Main, PauseHit::Quit) => self.selected = 6,
+                (PauseTab::Discs, PauseHit::Disc(i)) => self.selected = i,
                 (PauseTab::Settings, PauseHit::StepSetting(i, _)) => self.selected = i,
                 _ => {}
             }
@@ -248,6 +263,16 @@ impl PauseMenu {
             self.scroll = next;
             self.dirty = true;
         }
+    }
+
+    /// The tabs that this game has, with their names.
+    fn tabs(&self) -> Vec<(PauseTab, &'static str)> {
+        let mut tabs = vec![(PauseTab::Main, "Game"), (PauseTab::States, "Save States")];
+        if self.discs.len() > 1 {
+            tabs.push((PauseTab::Discs, "Change Disc"));
+        }
+        tabs.push((PauseTab::Settings, "Core Settings"));
+        tabs
     }
 
     fn emit(&mut self, val: serde_json::Value) {
@@ -288,6 +313,18 @@ impl PauseMenu {
             }
             PauseHit::Quit => {
                 self.emit(serde_json::json!({"action": "quit"}));
+            }
+            PauseHit::Disc(at) => {
+                if let Some(disc) = self.discs.get(at).cloned() {
+                    if disc.game_id == self.disc {
+                        self.emit(serde_json::json!({"action": "resume"}));
+                    } else {
+                        self.toast = Some(format!("Getting {}...", disc.name));
+                        self.emit(serde_json::json!({
+                            "action": "disc", "game_id": disc.game_id, "name": disc.name,
+                        }));
+                    }
+                }
             }
             PauseHit::LoadState(id) => {
                 self.emit(serde_json::json!({"action": "load_state", "id": id}));
@@ -338,7 +375,7 @@ impl PauseMenu {
     }
 
     pub fn press(&mut self, button: Button) {
-        let tabs = [PauseTab::Main, PauseTab::States, PauseTab::Settings];
+        let tabs: Vec<PauseTab> = self.tabs().into_iter().map(|(tab, _)| tab).collect();
         match button {
             Button::East | Button::Start => self.emit(serde_json::json!({"action": "resume"})),
             Button::L1 => {
@@ -389,6 +426,7 @@ impl PauseMenu {
                         self.trigger(PauseHit::LoadState(st.id));
                     }
                 }
+                PauseTab::Discs => self.trigger(PauseHit::Disc(self.selected)),
                 PauseTab::Settings => {
                     if self.selected < self.settings.len() {
                         self.trigger(PauseHit::StepSetting(self.selected, 1));
@@ -403,6 +441,7 @@ impl PauseMenu {
         match self.tab {
             PauseTab::Main => 7,
             PauseTab::States => 1 + self.states.len(),
+            PauseTab::Discs => self.discs.len(),
             PauseTab::Settings => self.settings.len(),
         }
     }
@@ -456,12 +495,7 @@ impl PauseMenu {
         let body_h = panel.h - 114.0 * u;
         canvas.fill(Rect::new(panel.x, body_y - 1.0, panel.w, 1.0), c.high);
 
-        let rail_items = [
-            (PauseTab::Main, "Game"),
-            (PauseTab::States, "Save States"),
-            (PauseTab::Settings, "Core Settings"),
-        ];
-        for (i, (tab, label)) in rail_items.into_iter().enumerate() {
+        for (i, (tab, label)) in self.tabs().into_iter().enumerate() {
             let r = Rect::new(panel.x + 14.0 * u, body_y + 14.0 * u + i as f32 * 48.0 * u, rail_w - 28.0 * u, 40.0 * u);
             let active = self.tab == tab;
             canvas.rounded(r, 9.0 * u, if active { c.accent } else { c.raised });
@@ -513,6 +547,30 @@ impl PauseMenu {
                     text.draw(&mut canvas, (r.x + 16.0 * u, r.y + 23.0 * u), title, 14.5 * u, Face::Bold, tc);
                     text.draw(&mut canvas, (r.x + 16.0 * u, r.y + 41.0 * u), sub, 11.5 * u, Face::Regular, c.dim);
                     self.hits.push((r, hit));
+                    y += row_h + gap;
+                }
+            }
+            PauseTab::Discs => {
+                let (row_h, gap) = (52.0 * u, 8.0 * u);
+                self.max_scroll = (self.discs.len() as f32 * (row_h + gap) - pane.h).max(0.0);
+                let mut y = pane.y - self.scroll.clamp(0.0, self.max_scroll);
+                for (i, disc) in self.discs.iter().enumerate() {
+                    let r = Rect::new(pane.x, y, pane.w, row_h);
+                    let sel = self.selected == i;
+                    canvas.rounded(r, 10.0 * u, if sel { c.high } else { c.raised });
+                    if sel {
+                        canvas.outline(r, 10.0 * u, (1.5 * u).max(1.0), c.accent);
+                    }
+                    let says = if disc.game_id == self.disc {
+                        "In the drive"
+                    } else {
+                        "Put it in the drive"
+                    };
+                    let name = (r.x + 16.0 * u, r.y + 23.0 * u);
+                    text.draw(&mut canvas, name, &disc.name, 14.5 * u, Face::Bold, c.text);
+                    let under = (r.x + 16.0 * u, r.y + 41.0 * u);
+                    text.draw(&mut canvas, under, says, 11.5 * u, Face::Regular, c.dim);
+                    self.hits.push((r, PauseHit::Disc(i)));
                     y += row_h + gap;
                 }
             }
