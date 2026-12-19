@@ -86,23 +86,42 @@ export async function fetchArtCached(artKey) {
 }
 
 export async function getCacheStats() {
-  if (!canCache()) return { cores: 0, roms: 0, art: 0, bytes: 0 };
+  if (!canCache()) {
+    return { cores: 0, roms: 0, art: 0, entries: 0, bytes: 0, cores_bytes: 0, roms_bytes: 0, art_bytes: 0 };
+  }
   let bytes = 0;
+  let entries = 0;
   const counts = {};
+  const bucketBytes = { cores: 0, roms: 0, art: 0 };
   for (const [label, name] of [["cores", CORE_CACHE], ["roms", ROM_CACHE], ["art", ART_CACHE]]) {
     try {
       const cache = await caches.open(name);
       const keys = await cache.keys();
       counts[label] = keys.length;
+      entries += keys.length;
       for (const req of keys) {
         const resp = await cache.match(req);
-        if (resp) bytes += Number(resp.headers.get("content-length")) || 0;
+        if (resp) {
+          let sz = Number(resp.headers.get("content-length")) || 0;
+          if (!sz) {
+            try { sz = (await resp.clone().blob()).size; } catch { sz = 0; }
+          }
+          bucketBytes[label] += sz;
+          bytes += sz;
+        }
       }
     } catch {
       counts[label] = 0;
     }
   }
-  return { ...counts, bytes };
+  return {
+    ...counts,
+    entries,
+    bytes,
+    cores_bytes: bucketBytes.cores,
+    roms_bytes: bucketBytes.roms,
+    art_bytes: bucketBytes.art,
+  };
 }
 
 export async function clearAllCaches() {

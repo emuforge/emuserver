@@ -225,7 +225,12 @@ function fmtBytes(n) {
 
 async function refreshServerInfo() {
   try {
-    const info = await apiJson("/api/server/info");
+    const [info, cs] = await Promise.all([apiJson("/api/server/info"), getCacheStats()]);
+    info.cache_entries = cs.entries || 0;
+    info.cache_bytes = cs.bytes || 0;
+    info.cache_cores_bytes = cs.cores_bytes || 0;
+    info.cache_roms_bytes = cs.roms_bytes || 0;
+    info.cache_art_bytes = cs.art_bytes || 0;
     if (lastCreatedKey) {
       info.last_created_key = lastCreatedKey;
       info.last_created_qr = lastCreatedQr;
@@ -341,6 +346,12 @@ async function dispatchFrontAction(raw) {
     lastCreatedKeyName = null;
     lastCreatedKeyProfile = null;
     await refreshServerInfo();
+  } else if (msg.action === "server_refresh_cache") {
+    await refreshServerInfo();
+  } else if (msg.action === "server_clear_cache") {
+    await clearAllCaches();
+    await refreshServerInfo();
+    toast("Cleared local browser cache");
   } else if (msg.action === "server_copy") {
     if (msg.text && navigator.clipboard) {
       navigator.clipboard.writeText(msg.text).then(() => toast("Copied pairing string")).catch(() => {});

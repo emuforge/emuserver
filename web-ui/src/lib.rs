@@ -299,6 +299,16 @@ struct ApiServerInfo {
     has_igdb: bool,
     #[serde(default)]
     has_sgdb: bool,
+    #[serde(default)]
+    cache_entries: usize,
+    #[serde(default)]
+    cache_bytes: u64,
+    #[serde(default)]
+    cache_cores_bytes: u64,
+    #[serde(default)]
+    cache_roms_bytes: u64,
+    #[serde(default)]
+    cache_art_bytes: u64,
 }
 
 fn default_true() -> bool {
@@ -353,6 +363,11 @@ pub extern "C" fn ef_set_server_info(ptr: *const u8, len: usize) {
             scrape_status: raw.scrape_status,
             has_igdb: raw.has_igdb,
             has_sgdb: raw.has_sgdb,
+            cache_entries: raw.cache_entries,
+            cache_bytes: raw.cache_bytes,
+            cache_cores_bytes: raw.cache_cores_bytes,
+            cache_roms_bytes: raw.cache_roms_bytes,
+            cache_art_bytes: raw.cache_art_bytes,
         });
     });
 }
