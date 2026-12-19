@@ -594,6 +594,34 @@ async fn api_game_rom(
     send_file(&path, &headers).await
 }
 
+/// `GET /api/games/{id}/files`: the files that a game is in, its own first: a disc's tracks, and a
+/// playlist's discs. Each has its path from the game's folder, and its size.
+async fn api_game_files(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers) {
+        return resp;
+    }
+    let Some(path) = state.shelf.list().file(&id).map(|entry| entry.path.clone()) else {
+        return not_found("game not found");
+    };
+    let found = tokio::task::spawn_blocking(move || {
+        let folder = path.parent().unwrap_or(Path::new(""));
+        (frontend::games::files_of(&path).iter())
+            .filter_map(|file| {
+                let name = file.strip_prefix(folder).ok()?.to_string_lossy().replace('\\', "/");
+                Some(serde_json::json!({ "name": name, "size": file.metadata().ok()?.len() }))
+            })
+            .collect::<Vec<_>>()
+    });
+    match found.await {
+        Ok(files) => Json(files).into_response(),
+        Err(e) => failed(e.to_string()),
+    }
+}
+
 /// `GET /api/games/{id}/files/{name}`: a file beside a game, such as a track that its cue sheet
 /// names, or the game's own.
 async fn api_game_file(
@@ -651,6 +679,11 @@ async fn send_file(path: &Path, headers: &HeaderMap) -> Response {
         let h = resp.headers_mut();
         h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
         h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        // The browser keeps the parts of a disc that were read, for the next time.
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=604800"));
+        if let Ok(v) = HeaderValue::from_str(&etag) {
+            h.insert(header::ETAG, v);
+        }
         if let Ok(v) = HeaderValue::from_str(&format!("bytes {start}-{end}/{size}")) {
             h.insert(header::CONTENT_RANGE, v);
         }
@@ -1513,6 +1546,7 @@ async fn main() {
         .route("/api/cores/{id}", get(api_core_wasm))
         .route("/api/games", get(api_games))
         .route("/api/games/{id}/rom", get(api_game_rom))
+        .route("/api/games/{id}/files", get(api_game_files))
         .route("/api/games/{id}/files/{*name}", get(api_game_file))
         .route("/api/plays/{id}", post(api_record_play))
         .route("/api/games/{id}/saves", get(api_list_saves).post(api_upload_save))

@@ -67,6 +67,7 @@ Inspect or clear caches from the console via `window.__emuserverCache.getCacheSt
 | `POST` | `/api/plays/{id}` | auth | Increments per-profile play count and timestamp. |
 | `GET/POST` | `/api/games/{id}/saves` | auth | A person's saves of a game, each with its device, its date and whether it is in use; or brings one (`kind`, `slot`, `device`, `session`, `core`, `build`, `at`, `use_it`). |
 | `GET` | `/api/games/{id}/saves/latest` | auth | The save in use of a `kind` (and of a memory card's `slot`), and what is known of it in the header `x-save`. `204`: there is none. |
+| `GET` | `/api/games/{id}/files` | auth | The files that a game is in, its own first: a disc's tracks, a playlist's discs. |
 | `GET` | `/api/games/{id}/files/{name}` | auth | A file beside the game, or its own, whole or in parts (`Range`): what a disc's core reads. |
 | `GET` | `/api/saves` | auth | All of a person's saves, by game. |
 | `GET/DELETE` | `/api/saves/{id}` | auth | A save's bytes; or deletes it. |
@@ -106,7 +107,7 @@ and what it says (`frontend::meta::link`):
 | Metadata: cached, scans, search, edits, artwork | yes | yes |
 | Pairing | key or link | a pairing key from the clipboard |
 | Playing | cores as WebAssembly | downloads a cartridge once; reads a disc as it is needed |
-| Discs | a CHD, whole in memory | CHD, CUE with its files, CCI and XISO are streamed; a ZIP is downloaded |
+| Discs | CHD, and CUE with its files, are streamed; a ZIP is downloaded | the same, and CCI and XISO |
 | Changing the disc of a running game | yes | yes |
 | Saves: battery, PlayStation card, Xbox saved games | the first two | yes |
 | Savestates on the server | yes | yes, but the Xbox's, which stay on the device |
@@ -137,6 +138,10 @@ downloads the file first.
 
 An arcade set comes with those of the same parent, as a clone's ZIP often has only the chips that
 differ. ROMs that are only in a device's or another game's ZIP do not come yet.
+
+In the browser the core runs in a worker, which reads the disc over HTTP in the same blocks
+(`FileReader` in `emuforge-wasm.mjs`) and keeps up to 192 MiB of it in memory. The browser's own
+cache has the rest for the next time. `GET /api/games/{id}/files` says which files a game is in.
 
 The discs of a game are the files whose names differ only by "Disc 1". The menu over the game puts
 another one in: a streamed one at once, a ZIP once it is downloaded. The session is of that disc from

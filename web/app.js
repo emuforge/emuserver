@@ -2,7 +2,7 @@
 // The real Rust emuforge frontend (emuserver_web.wasm) owns ALL screens:
 // Home, Settings (including Server admin, Profiles, QR Pairing & Metadata), LoadingScreen, and PauseMenu.
 
-import { fetchArtCached, fetchCoreCached, fetchRomBlockCached, fetchRomCached, getCacheStats, clearAllCaches } from "/cache.js";
+import { fetchArtCached, fetchCoreCached, fetchRomCached, getCacheStats, clearAllCaches } from "/cache.js";
 
 const loginOverlay = document.getElementById("login-overlay");
 const loginForm = document.getElementById("login-form");
@@ -675,7 +675,7 @@ async function insertDisc(gameId, name) {
   const meta = gamesById.get(gameId);
   try {
     let told = 0;
-    const { buf } = await fetchRomCached(gameId, meta ? `${meta.size}-${meta.modified}` : "0", (loaded, total) => {
+    const source = await gameSource(meta, gameId, (loaded, total) => {
       if (performance.now() - told < 250) return;
       told = performance.now();
       if (game === activeGame && isPaused) {
@@ -685,7 +685,7 @@ async function insertDisc(gameId, name) {
     // The player went on, or left, while it came.
     if (game !== activeGame || !isPaused || !worker) return;
     discComing = { game, gameId, name };
-    worker.postMessage({ type: "insert_disc", bytes: buf }, [buf]);
+    worker.postMessage({ type: "insert_disc", source }, source.bytes ? [source.bytes] : []);
   } catch (e) {
     pauseToast(`${name}: ${e.message}`);
   }
@@ -1396,6 +1396,30 @@ async function uploadSave(gameId, kind, bytes, note = "auto") {
   }
 }
 
+// The systems with discs. What a disc's core reads is fetched as it is needed (`FileReader`); a disc in
+// a ZIP can only be unpacked from its start, so that is fetched whole.
+const DISC_SYSTEMS = new Set(["psx", "md", "pcengine", "neogeo"]);
+const isStreamed = (game) => DISC_SYSTEMS.has(game?.system) && /\.(chd|cue|iso|m3u)$/i.test(game.file);
+
+// What the worker opens a game from: its files, with where they are read, or its bytes.
+async function gameSource(game, id, onProgress) {
+  if (isStreamed(game)) {
+    const at = `/api/games/${encodeURIComponent(id)}/files`;
+    const files = await apiJson(at);
+    const version = encodeURIComponent(`${game.size}-${game.modified}`);
+    return {
+      name: files[0].name,
+      files: files.map(({ name, size }) => ({
+        name,
+        size,
+        url: `${at}/${name.split("/").map(encodeURIComponent).join("/")}?v=${version}`,
+      })),
+    };
+  }
+  const { buf } = await fetchRomCached(id, game ? `${game.size}-${game.modified}` : "0", onProgress);
+  return { name: game?.file, bytes: buf, isDisc: DISC_SYSTEMS.has(game?.system) && /\.zip$/i.test(game.file) };
+}
+
 // The arcade sets of the same parent: a clone's ZIP often has only the chips that differ.
 async function setsBeside(game) {
   if (game?.system !== "arcade" || !game.game) return undefined;
@@ -1447,10 +1471,9 @@ async function startGame(req) {
     );
     if (coreCached) console.info(`[emuserver] cache hit: core ${req.emulator_id}`);
     const gMeta = gamesById.get(req.game_id);
-    const romVer = gMeta ? `${gMeta.size}-${gMeta.modified}` : "0";
-    const { buf: romBytes, cached: romCached } = await fetchRomCached(
+    const source = await gameSource(
+      gMeta,
       req.game_id,
-      romVer,
       (loaded, total) => {
         setLoading({
           title: req.title,
@@ -1463,7 +1486,6 @@ async function startGame(req) {
       },
     );
     const files = await setsBeside(gMeta);
-    if (romCached) console.info(`[emuserver] cache hit: rom ${req.game_id}`);
     // Record play count & timestamp for this profile on emuserver (fire-and-forget).
     fetch(`/api/plays/${encodeURIComponent(req.game_id)}`, {
       method: "POST",
@@ -1524,6 +1546,10 @@ async function startGame(req) {
         if (msg.pcm && audioNode) {
           audioNode.port.postMessage({ pcm: msg.pcm }, [msg.pcm]);
         }
+        const from = worker;
+        requestAnimationFrame(() => from?.postMessage({ type: "shown" }));
+      } else if (msg.type === "sound") {
+        audioNode?.port.postMessage({ pcm: msg.pcm }, [msg.pcm]);
       } else if (msg.type === "settings") {
         const merged = (msg.settings || []).map((s) =>
           s.owner === "app" && Object.prototype.hasOwnProperty.call(appSettings, s.id)
@@ -1550,10 +1576,11 @@ async function startGame(req) {
         exitGame(msg.message);
       }
     };
-    const transfer = [coreBytes, romBytes];
+    const transfer = [coreBytes];
+    if (source.bytes) transfer.push(source.bytes);
     if (saveBytes) transfer.push(saveBytes);
     worker.postMessage(
-      { type: "start", coreBytes, romBytes, saveBytes, coreSettings: coreSettingsCache, name: gMeta?.file || req.title, files },
+      { type: "start", coreBytes, source, saveBytes, coreSettings: coreSettingsCache, name: gMeta?.file || req.title, files },
       transfer,
     );
   } catch (e) {
@@ -1669,7 +1696,7 @@ loginForm.addEventListener("submit", async (e) => {
   }
 });
 
-window.__emuserverCache = { getCacheStats, clearAllCaches, fetchRomBlockCached };
+window.__emuserverCache = { getCacheStats, clearAllCaches };
 
 // For tests: what is on the screen, by name.
 window.__emuserver = {
