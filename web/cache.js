@@ -85,6 +85,55 @@ export async function fetchArtCached(artKey) {
   }
 }
 
+// Browser-side block cache for HTTP Range (206) disc streaming in wasm cores.
+export async function fetchRomBlockCached(gameId, versionTag, blockIdx, blockSize, totalSize) {
+  const start = blockIdx * blockSize;
+  if (totalSize > 0 && start >= totalSize) {
+    return { buf: new ArrayBuffer(0), cached: true };
+  }
+  const end = totalSize > 0 ? Math.min(totalSize - 1, start + blockSize - 1) : start + blockSize - 1;
+  const cacheKey = `/api/games/${encodeURIComponent(gameId)}/rom?v=${encodeURIComponent(versionTag)}&b=${blockIdx}&s=${blockSize}`;
+  const url = `/api/games/${encodeURIComponent(gameId)}/rom`;
+  if (canCache()) {
+    try {
+      const cache = await caches.open(ROM_CACHE);
+      const hit = await cache.match(cacheKey);
+      if (hit) {
+        return { buf: await hit.arrayBuffer(), cached: true };
+      }
+      const res = await fetch(url, {
+        credentials: "same-origin",
+        headers: { Range: `bytes=${start}-${end}` },
+      });
+      if (res.status !== 206 && res.status !== 200) {
+        throw new Error(`HTTP ${res.status} for range ${start}-${end}`);
+      }
+      const buf = await res.arrayBuffer();
+      await cache.put(
+        cacheKey,
+        new Response(buf.slice(0), {
+          status: 200,
+          headers: {
+            "Content-Type": "application/octet-stream",
+            "Content-Length": String(buf.byteLength),
+          },
+        }),
+      );
+      return { buf, cached: false };
+    } catch {
+      // Fall through to uncached fetch on quota errors.
+    }
+  }
+  const res = await fetch(url, {
+    credentials: "same-origin",
+    headers: { Range: `bytes=${start}-${end}` },
+  });
+  if (res.status !== 206 && res.status !== 200) {
+    throw new Error(`HTTP ${res.status} for range ${start}-${end}`);
+  }
+  return { buf: await res.arrayBuffer(), cached: false };
+}
+
 export async function getCacheStats() {
   if (!canCache()) {
     return { cores: 0, roms: 0, art: 0, entries: 0, bytes: 0, cores_bytes: 0, roms_bytes: 0, art_bytes: 0 };

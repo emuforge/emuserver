@@ -2,7 +2,7 @@
 // The real Rust emuforge frontend (emuserver_web.wasm) owns ALL screens:
 // Home, Settings (including Server admin, Profiles, QR Pairing & Metadata), LoadingScreen, and PauseMenu.
 
-import { fetchArtCached, fetchCoreCached, fetchRomCached, getCacheStats, clearAllCaches } from "/cache.js";
+import { fetchArtCached, fetchCoreCached, fetchRomBlockCached, fetchRomCached, getCacheStats, clearAllCaches } from "/cache.js";
 
 const loginOverlay = document.getElementById("login-overlay");
 const loginForm = document.getElementById("login-form");
@@ -1479,7 +1479,7 @@ loginForm.addEventListener("submit", async (e) => {
   }
 });
 
-window.__emuserverCache = { getCacheStats, clearAllCaches };
+window.__emuserverCache = { getCacheStats, clearAllCaches, fetchRomBlockCached };
 
 (async () => {
   try {

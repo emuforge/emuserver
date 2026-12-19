@@ -587,6 +587,8 @@ async fn api_rescan(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
     }
 }
 
+const MAX_RANGE_CHUNK: u64 = 16 * 1024 * 1024;
+
 fn parse_byte_range(raw: &str, total: u64) -> Option<(u64, u64)> {
     let spec = raw.strip_prefix("bytes=")?;
     let (start_s, end_s) = spec.split_once('-')?;
@@ -595,6 +597,9 @@ fn parse_byte_range(raw: &str, total: u64) -> Option<(u64, u64)> {
     }
     if start_s.is_empty() {
         let suffix: u64 = end_s.parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
         let start = total.saturating_sub(suffix);
         return Some((start, total - 1));
     }
@@ -604,7 +609,11 @@ fn parse_byte_range(raw: &str, total: u64) -> Option<(u64, u64)> {
     } else {
         end_s.parse::<u64>().ok()?.min(total - 1)
     };
-    (start <= end && start < total).then_some((start, end))
+    if start > end || start >= total {
+        return None;
+    }
+    let clamped_end = end.min(start.saturating_add(MAX_RANGE_CHUNK - 1));
+    Some((start, clamped_end))
 }
 
 async fn api_game_rom(
@@ -1751,4 +1760,26 @@ async fn main() {
 
     let listener = tokio::net::TcpListener::bind(bind).await.expect("failed to bind");
     axum::serve(listener, app).await.expect("server error");
+}
+
+#[cfg(test)]
+mod range_tests {
+    use super::*;
+
+    #[test]
+    fn parse_byte_range_handles_bounds_suffix_zero_and_chunk_cap() {
+        assert_eq!(parse_byte_range("bytes=0-3", 10), Some((0, 3)));
+        assert_eq!(parse_byte_range("bytes=5-", 10), Some((5, 9)));
+        assert_eq!(parse_byte_range("bytes=-4", 10), Some((6, 9)));
+        assert_eq!(parse_byte_range("bytes=-0", 10), None);
+        assert_eq!(parse_byte_range("bytes=10-12", 10), None);
+        assert_eq!(parse_byte_range("bytes=5-2", 10), None);
+        assert_eq!(parse_byte_range("bytes=0-1", 0), None);
+        // Huge open-ended range on a 4 GiB disc caps safely at MAX_RANGE_CHUNK.
+        let four_gib = 4 * 1024 * 1024 * 1024;
+        assert_eq!(
+            parse_byte_range("bytes=0-", four_gib),
+            Some((0, MAX_RANGE_CHUNK - 1))
+        );
+    }
 }
