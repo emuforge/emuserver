@@ -81,12 +81,16 @@ Inspect or clear caches from the console via `window.__emuserverCache.getCacheSt
 | `POST` | `/api/meta/scrape` | admin | Queues scrape using real `frontend::identify` hashes and configured provider. |
 | `GET` | `/api/meta/status` | auth | Live scraper progress and REG-Vault daily call usage. |
 | `GET/PUT` | `/api/settings` | auth | Per-profile persisted `settings.txt`. |
+| `GET/PUT` | `/api/core-settings/{emulator_id}` | auth | Per-profile persisted core settings JSON object, auto-applied on launch. |
 | `GET/PUT` | `/api/hotkeys` | auth | Per-profile persisted `hotkeys.txt` (shared with `Settings -> Controllers -> Hotkeys & Combos` and live in-game tracker). |
+| `GET` | `/api/stream/capabilities` | auth | Native-only core availability and `selkies-rtc` codec matrix (`h264`, `vp9`, `av1`, `opus`). |
+| `GET/POST` | `/api/stream/sessions` | auth | Lists or creates per-profile remote streaming session leases. |
+| `DELETE` | `/api/stream/sessions/{id}` | auth | Closes a streaming session owned by the caller (or any session as admin). |
 | `GET` | `/api/art/{*key}` | auth | Serves cached or sibling artwork with `ETag`, `304`, and `Cache-Control`. |
 
-## Next Phases
+## Progress Across Phases
 
-1. **Native `emuserver` REST client**: wire `ureq` inside `frontend` when `settings.active_server` is set so desktop and mobile apps stream games, art, settings, and saves identically to the browser.
-2. **In-canvas text prompt / OSK dialogs**: replace browser `window.prompt` calls for device name, expiry, profile name, and pairing paste for pure gamepad/TV use.
-3. **Disc streaming (`PS1`, `PS2`, `Xbox`)**: range-backed virtual block reader for large `.chd`/`.iso` titles to native frontends first, then WebAssembly.
-4. **Remote streaming (`selkies`)**: stream native-only cores (e.g. `ps2emu`, `xbemu`, `n64emu`) into the same single-pane-of-glass frontend.
+1. **Native `emuserver` REST client (`frontend::server_client` + `frontend::server_sync`)**: complete and verified end-to-end against live `emuserver` (`server_client_e2e.rs`), with background sync, disk cache stats, and source switching wired into `Front`.
+2. **In-canvas modals & Local Cache UI**: complete (`#prompt-overlay` themed modal replaces `window.prompt`; `Settings -> Server` displays per-bucket cache MB and `Clear Cache`; `Hotkeys & Combos` reserves banner height so rebinding never shifts rows).
+3. **Disc streaming foundation (`frontend::range_reader`)**: complete (`RangeReader<S>` LRU block cache with sequential read-ahead coalescing implementing `Read + Seek`, plus `HttpRangeSource` verified live against `emuserver` HTTP `206` responses).
+4. **Remote streaming session coordinator (`emuserver::stream`)**: protocol and per-profile RBAC lease manager live (both `emuserver` and `selkies` are `MPL-2.0`); next step is attaching the optional `selkies-rtc` + `pixelflux` + `pcmflux` media worker behind a Cargo feature flag.

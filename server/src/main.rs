@@ -5,6 +5,7 @@ mod admin;
 mod auth;
 mod saves;
 mod scan;
+mod stream;
 
 use std::collections::HashSet;
 use std::io::SeekFrom;
@@ -51,6 +52,9 @@ struct AppState {
     art_dir: PathBuf,
     extra_art_dirs: Vec<PathBuf>,
     web_dir: PathBuf,
+    native_cores_dir: Option<PathBuf>,
+    has_ice_servers: bool,
+    stream_mgr: stream::StreamManager,
     meta: Mutex<Option<frontend::meta::Meta>>,
     scrape_status: Mutex<Option<String>>,
 }
@@ -1421,6 +1425,78 @@ async fn api_put_core_settings(
     Json(serde_json::json!({ "ok": true })).into_response()
 }
 
+async fn api_stream_capabilities(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers) {
+        return resp;
+    }
+    let wasm = core_ids(&state.cores_dir);
+    let caps = state.stream_mgr.capabilities(
+        state.native_cores_dir.as_deref(),
+        &wasm,
+        state.has_ice_servers,
+    );
+    Json(caps).into_response()
+}
+
+async fn api_stream_list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let ident = match check_auth(&state, &headers) {
+        Ok(i) => i,
+        Err(resp) => return resp,
+    };
+    let sessions = state.stream_mgr.list_sessions(&ident.profile_id, ident.is_admin, now_secs());
+    Json(sessions).into_response()
+}
+
+async fn api_stream_create(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<stream::CreateStreamReq>,
+) -> Response {
+    let ident = match check_auth(&state, &headers) {
+        Ok(i) => i,
+        Err(resp) => return resp,
+    };
+    let emu_id: Option<String> = {
+        let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        db.query_row(
+            "SELECT emulator_id FROM games WHERE id = ?1",
+            rusqlite::params![req.game_id],
+            |r| r.get(0),
+        )
+        .ok()
+    };
+    let Some(emulator_id) = emu_id else {
+        return (StatusCode::NOT_FOUND, "game not found").into_response();
+    };
+    let session = state.stream_mgr.create_session(
+        &ident.profile_id,
+        &req.game_id,
+        &emulator_id,
+        &req,
+        now_secs(),
+    );
+    (StatusCode::CREATED, Json(session)).into_response()
+}
+
+async fn api_stream_close(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let ident = match check_auth(&state, &headers) {
+        Ok(i) => i,
+        Err(resp) => return resp,
+    };
+    match state.stream_mgr.close_session(&id, &ident.profile_id, ident.is_admin) {
+        Ok(true) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Ok(false) => (StatusCode::NOT_FOUND, "session not found").into_response(),
+        Err(()) => (StatusCode::FORBIDDEN, "session belongs to another profile").into_response(),
+    }
+}
+
 async fn api_art(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1528,6 +1604,8 @@ async fn main() {
         .expect("invalid EMUSERVER_BIND");
     let data_dir = env_path("EMUSERVER_DATA_DIR", "./data");
     let cores_dir = env_path("EMUSERVER_CORES_DIR", "./cores");
+    let native_cores_dir = std::env::var_os("EMUSERVER_NATIVE_CORES_DIR").map(PathBuf::from);
+    let has_ice_servers = std::env::var("EMUSERVER_ICE_SERVERS").is_ok_and(|s| !s.trim().is_empty());
     let web_dir = env_path("EMUSERVER_WEB_DIR", "./web");
     let roms_dirs = parse_roms_dirs();
 
@@ -1585,6 +1663,9 @@ async fn main() {
         art_dir,
         extra_art_dirs,
         web_dir,
+        native_cores_dir,
+        has_ice_servers,
+        stream_mgr: stream::StreamManager::new(),
         meta: Mutex::new(meta),
         scrape_status: Mutex::new(None),
     });
@@ -1659,6 +1740,9 @@ async fn main() {
         .route("/api/settings", get(api_get_settings).put(api_put_settings))
         .route("/api/core-settings/{emulator_id}", get(api_get_core_settings).put(api_put_core_settings))
         .route("/api/hotkeys", get(api_get_hotkeys).put(api_put_hotkeys))
+        .route("/api/stream/capabilities", get(api_stream_capabilities))
+        .route("/api/stream/sessions", get(api_stream_list).post(api_stream_create))
+        .route("/api/stream/sessions/{id}", axum::routing::delete(api_stream_close))
         .route("/api/art/{*key}", get(api_art))
         .route("/", get(serve_index))
         .route("/{*path}", get(serve_static))
