@@ -698,14 +698,21 @@ impl SaveQuery {
         })
     }
 
-    /// What the saves that are meant are kept by: the game's key, or a memory card's.
-    async fn key(&self, state: &AppState, file: &str) -> Result<String, Response> {
-        if self.kind.as_deref() != Some("memcard") {
-            return save_key(state, file).await;
-        }
+    /// The kind of save that is meant, and what it is kept by: the game's key, or a memory
+    /// card's. A PlayStation's game keeps nothing by itself, so what it keeps is on its card.
+    async fn kind_and_key(
+        &self,
+        state: &AppState,
+        file: &str,
+    ) -> Result<(&'static str, String), Response> {
+        let kind = self.kind()?;
         let list = state.shelf.list();
         let entry = list.file(file).ok_or_else(|| not_found("game not found"))?;
-        Ok(shelf::card_key(entry, self.slot.unwrap_or(1).clamp(1, 8)))
+        let on_card = frontend::SYSTEMS[entry.system].folder == "psx" && kind == "battery";
+        if kind == "memcard" || on_card {
+            return Ok(("memcard", shelf::card_key(entry, self.slot.unwrap_or(1).clamp(1, 8))));
+        }
+        Ok((kind, save_key(state, file).await?))
     }
 }
 
@@ -790,9 +797,9 @@ async fn api_save_latest(
         Ok(i) => i,
         Err(resp) => return resp,
     };
-    let (kind, key) = match (q.kind(), q.key(&state, &id).await) {
-        (Ok(kind), Ok(key)) => (kind, key),
-        (Err(resp), _) | (_, Err(resp)) => return resp,
+    let (kind, key) = match q.kind_and_key(&state, &id).await {
+        Ok(found) => found,
+        Err(resp) => return resp,
     };
     let db = state.db();
     let Some((save, bytes)) = saves::in_use(&db, &ident.profile_id, &key, kind).and_then(|save| {
@@ -852,9 +859,9 @@ async fn api_upload_save(
         Ok(i) => i,
         Err(resp) => return resp,
     };
-    let (kind, key) = match (q.kind(), q.key(&state, &id).await) {
-        (Ok(kind), Ok(key)) => (kind, key),
-        (Err(resp), _) | (_, Err(resp)) => return resp,
+    let (kind, key) = match q.kind_and_key(&state, &id).await {
+        Ok(found) => found,
+        Err(resp) => return resp,
     };
     let db = state.db();
     let named = ident.key_id.as_deref().and_then(|key| admin::key_name(&db, key));

@@ -563,6 +563,46 @@ fn the_files_beside_a_game_are_read_in_parts_and_nothing_else_is() {
 }
 
 #[test]
+fn a_disc_of_several_files_is_read_from_the_server_as_from_a_folder() {
+    let server = Server::start();
+    let folder = server.home.path().join("library/ps1/A Disc (USA)");
+    std::fs::create_dir_all(&folder).expect("a folder");
+    let sheet = "FILE \"A Disc (Track 1).bin\" BINARY\n  TRACK 01 MODE2/2352\n    INDEX 01 00:00:00\n\
+                 FILE \"A Disc (Track 2).bin\" BINARY\n  TRACK 02 AUDIO\n    INDEX 00 00:00:00\n    \
+                 INDEX 01 00:02:00\n";
+    let track = |seed: u32, sectors: u32| -> Vec<u8> {
+        (0..sectors * 2352).map(|at| (at.wrapping_mul(seed) >> 7) as u8).collect()
+    };
+    std::fs::write(folder.join("A Disc.cue"), sheet).expect("a file");
+    std::fs::write(folder.join("A Disc (Track 1).bin"), track(40_503, 3000)).expect("a file");
+    std::fs::write(folder.join("A Disc (Track 2).bin"), track(50_021, 700)).expect("a file");
+    server.post(&server.root, "/api/library/rescan", &json!({}));
+    // The list has the disc, and not its tracks.
+    let discs: Vec<Value> =
+        server.games(&server.root).into_iter().filter(|g| g["system"] == "psx").collect();
+    assert_eq!(discs.len(), 1, "{discs:?}");
+    let id = discs[0]["id"].as_str().expect("an id").to_owned();
+
+    let client = ServerClient::new(&server.url, &server.root);
+    let game = std::path::Path::new("/server").join(&id).join("A Disc.cue");
+    let cache = tempfile::tempdir().expect("a folder");
+    let files = frontend::server_files::GameFiles::open(client, id, &game, cache.path().into());
+    frontend::server_files::warm(&game).expect("its tracks");
+    let mut there = forge_disc::Disc::open(&game).expect("the server's");
+    let mut here = forge_disc::Disc::open(&folder.join("A Disc.cue")).expect("the folder's");
+    assert_eq!(there.tracks(), here.tracks());
+    let (mut a, mut b) = ([0; forge_disc::SECTOR], [0; forge_disc::SECTOR]);
+    for n in 0..here.sectors() {
+        let sector = n * 7 % here.sectors();
+        there.read(sector, &mut a).expect("a sector");
+        here.read(sector, &mut b).expect("a sector");
+        assert!(a == b, "{sector}");
+    }
+    drop((there, files));
+    assert!(cache.path().join("A Disc (Track 1).bin").exists(), "it came whole, and is kept");
+}
+
+#[test]
 fn a_new_game_is_told_of() {
     let server = Server::start();
     let (_, told) = server.listen(&server.root);
