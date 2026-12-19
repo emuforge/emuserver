@@ -5,19 +5,21 @@
 mod overlay;
 
 use std::cell::RefCell;
-use std::collections::HashMap;
-use std::io::Cursor;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use forge_app::clock::Instant;
 use forge_app::hotkeys::{HotkeyAction, HotkeyTracker, Hotkeys};
+use forge_app::standalone::Waker;
 use forge_app::shell::{Button, DisplayMetrics, DragPhase, Ended, PadSnapshot, Point, View};
-use frontend::draw::{Image, Text};
+use frontend::draw::Text;
 use frontend::front::Front;
 use frontend::home::{Home, Layout};
-use frontend::identify::Identity;
-use frontend::library::{Entry, Library};
-use frontend::meta::record::{Credit, Sourced};
-use frontend::meta::{Facts, Meta};
+use frontend::library::Library;
+use frontend::meta::Meta;
+use frontend::meta::link::{Ask, Remote, Tell};
+use frontend::remote::{self, RemoteGame};
 use frontend::settings::Settings;
 use frontend::setup::{ServerInfo, ServerKeyInfo, ServerProfileSummary};
 use frontend::theme::{ThemeMode, UiStyle};
@@ -36,7 +38,12 @@ struct WebState {
     touch: bool,
     rgba: Vec<u8>,
     out_buf: Vec<u8>,
-    game_map: HashMap<String, String>,
+    /// The metadata's other end, which the host carries to the server and back.
+    remote: Remote,
+    /// What was asked and is not sent yet.
+    asks: Vec<Ask>,
+    /// Set when something arrived that the view has to look at.
+    woken: Arc<AtomicBool>,
 }
 
 thread_local! {
@@ -84,56 +91,6 @@ fn btn_from_code(code: u32) -> Option<Button> {
     })
 }
 
-fn decode_image(bytes: &[u8]) -> Option<Image> {
-    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
-        return Image::png(bytes);
-    }
-    if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
-        let mut decoder = zune_jpeg::JpegDecoder::new(bytes);
-        let pixels = decoder.decode().ok()?;
-        let info = decoder.info()?;
-        let (w, h) = (u32::from(info.width), u32::from(info.height));
-        let expected = (w as usize).checked_mul(h as usize)?;
-        let rgba = if pixels.len() == expected * 3 {
-            let mut out = Vec::with_capacity(expected * 4);
-            for px in pixels.chunks_exact(3) {
-                out.extend_from_slice(&[px[0], px[1], px[2], 255]);
-            }
-            out
-        } else if pixels.len() == expected * 4 {
-            pixels
-        } else if pixels.len() == expected {
-            let mut out = Vec::with_capacity(expected * 4);
-            for &g in &pixels {
-                out.extend_from_slice(&[g, g, g, 255]);
-            }
-            out
-        } else {
-            return None;
-        };
-        return Some(Image::new(rgba, (w, h)));
-    }
-    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        let mut decoder = image_webp::WebPDecoder::new(Cursor::new(bytes)).ok()?;
-        let (w, h) = decoder.dimensions();
-        let has_alpha = decoder.has_alpha();
-        let buf_len = decoder.output_buffer_size()?;
-        let mut buf = vec![0u8; buf_len];
-        decoder.read_image(&mut buf).ok()?;
-        let rgba = if has_alpha {
-            buf
-        } else {
-            let mut out = Vec::with_capacity((w as usize) * (h as usize) * 4);
-            for px in buf.chunks_exact(3) {
-                out.extend_from_slice(&[px[0], px[1], px[2], 255]);
-            }
-            out
-        };
-        return Some(Image::new(rgba, (w, h)));
-    }
-    None
-}
-
 /// Allocates `len` bytes in wasm linear memory.
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_alloc(len: usize) -> *mut u8 {
@@ -173,7 +130,8 @@ pub extern "C" fn ef_init(width: u32, height: u32, scale: f32, touch: u32) {
         "Open Settings -> Server to add read-only ROM folders or rescan.".into(),
     ];
     let is_touch = touch != 0;
-    let home = Home::new(lib, empty, is_touch, None).with_meta(Meta::in_memory());
+    let (meta, remote) = Meta::remote();
+    let home = Home::new(lib, empty, is_touch, None).with_meta(meta);
     let mut settings = Settings::default();
     if is_touch {
         settings.view = Layout::Tiles;
@@ -181,6 +139,9 @@ pub extern "C" fn ef_init(width: u32, height: u32, scale: f32, touch: u32) {
     let mut front = Front::new(home, settings, PathBuf::new(), false);
     front.server_mode = true;
     front.set_gpu_accelerated(false);
+    let woken = Arc::new(AtomicBool::new(true));
+    let wake = woken.clone();
+    front.shown(Waker::from_fn(move || wake.store(true, Ordering::Relaxed)));
     front.display_metrics(DisplayMetrics {
         scale: scale.max(1.0),
         insets: [0.0; 4],
@@ -205,7 +166,9 @@ pub extern "C" fn ef_init(width: u32, height: u32, scale: f32, touch: u32) {
             touch: is_touch,
             rgba,
             out_buf: Vec::new(),
-            game_map: HashMap::new(),
+            remote,
+            asks: Vec::new(),
+            woken,
         });
     });
 }
@@ -294,8 +257,6 @@ struct ApiServerInfo {
     #[serde(default)]
     last_created_key_profile: Option<String>,
     #[serde(default)]
-    scrape_status: Option<String>,
-    #[serde(default)]
     has_igdb: bool,
     #[serde(default)]
     has_sgdb: bool,
@@ -360,7 +321,7 @@ pub extern "C" fn ef_set_server_info(ptr: *const u8, len: usize) {
             last_created_browser_url: raw.last_created_browser_url,
             last_created_key_name: raw.last_created_key_name,
             last_created_key_profile: raw.last_created_key_profile,
-            scrape_status: raw.scrape_status,
+            scrape_status: None,
             has_igdb: raw.has_igdb,
             has_sgdb: raw.has_sgdb,
             cache_entries: raw.cache_entries,
@@ -512,25 +473,6 @@ pub extern "C" fn ef_take_action() -> usize {
     })
 }
 
-/// Applies the result of a remote IGDB or SteamGridDB credential test into Settings -> Metadata.
-#[unsafe(no_mangle)]
-pub extern "C" fn ef_apply_meta_test(
-    provider_ptr: *const u8,
-    provider_len: usize,
-    ok: u32,
-    msg_ptr: *const u8,
-    msg_len: usize,
-) {
-    let provider = read_str(provider_ptr, provider_len);
-    let msg = read_str(msg_ptr, msg_len).to_owned();
-    let res = if ok != 0 { Ok(msg) } else { Err(msg) };
-    with_state(|st| match provider {
-        "igdb" => st.front.apply_igdb_test(res),
-        "sgdb" => st.front.apply_sgdb_test(res),
-        _ => {}
-    });
-}
-
 /// Opens or closes Settings (wired to Xbox / Guide button on controllers).
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_toggle_settings() {
@@ -596,122 +538,84 @@ pub extern "C" fn ef_set_available_cores(ptr: *const u8, len: usize) {
     }
 }
 
-#[derive(Deserialize)]
-struct ApiGame {
-    id: String,
-    system: String,
-    #[allow(dead_code)]
-    emulator_id: String,
-    title: String,
-    tags: String,
-    filename: String,
-    size: u64,
-    modified: i64,
-    #[serde(default)]
-    description: Option<String>,
-    #[serde(default)]
-    year: Option<String>,
-    #[serde(default)]
-    developer: Option<String>,
-    #[serde(default)]
-    genre: Option<String>,
-    #[serde(default)]
-    box_art: Option<String>,
-    #[serde(default)]
-    hero: Option<String>,
-    #[serde(default)]
-    logo: Option<String>,
-    #[serde(default)]
-    plays: u32,
-    #[serde(default)]
-    played: Option<i64>,
-}
-
-/// Replaces library entries and cached metadata/artwork keys from `/api/games`.
+/// Replaces the library with the list of `/api/games`.
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_set_games(ptr: *const u8, len: usize) {
-    let Ok(items) = serde_json::from_str::<Vec<ApiGame>>(read_str(ptr, len)) else {
+    let Ok(games) = serde_json::from_str::<Vec<RemoteGame>>(read_str(ptr, len)) else {
         return;
     };
     with_state(|st| {
-        st.game_map.clear();
-        let mut entries = Vec::with_capacity(items.len());
-        let mut meta_updates = Vec::new();
-        for g in items {
-            let Some(sys_idx) = frontend::system(&g.system) else {
-                continue;
-            };
-            let virtual_path = format!("/server/{}/{}", g.id, g.filename);
-            st.game_map.insert(virtual_path.clone(), g.id.clone());
-            let mut label = g.title.clone();
-            if !g.tags.is_empty() {
-                label.push(' ');
-                label.push_str(&g.tags);
-            }
-            let has_meta = g.description.is_some()
-                || g.year.is_some()
-                || g.developer.is_some()
-                || g.genre.is_some()
-                || g.box_art.is_some()
-                || g.hero.is_some()
-                || g.logo.is_some();
-            if has_meta {
-                fn src<T>(value: T) -> Sourced<T> {
-                    Sourced {
-                        value,
-                        provider: "emuserver".into(),
-                        credit: Credit {
-                            name: "emuserver".into(),
-                            link: String::new(),
-                            terms: "server cache".into(),
-                        },
-                        how: frontend::meta::How::Name,
-                    }
-                }
-                let facts = Facts {
-                    title: Some(src(g.title.clone())),
-                    description: g.description.map(src),
-                    year: g.year.and_then(|y| y.parse::<u16>().ok()).map(src),
-                    developer: g.developer.map(src),
-                    genres: g
-                        .genre
-                        .map(|s| src(s.split(',').map(|x| x.trim().to_owned()).collect())),
-                    ..Facts::default()
-                };
-                meta_updates.push((
-                    sys_idx,
-                    g.id.clone(),
-                    facts,
-                    g.box_art.clone(),
-                    g.box_art,
-                    g.hero,
-                    g.logo,
-                ));
-            }
-            entries.push(Entry {
-                system: sys_idx,
-                path: PathBuf::from(virtual_path),
-                size: g.size,
-                modified: g.modified,
-                identity: Some(Identity {
-                    id: g.id,
-                    label: Some(label),
-                    ..Identity::default()
-                }),
-                failed: None,
-                title: None,
-                plays: g.plays,
-                played: g.played,
-            });
-        }
-        if let Some(meta) = st.front.home.meta_mut() {
-            for (sys_idx, id, facts, box_art, grid, hero, logo) in meta_updates {
-                meta.set_entry_meta(sys_idx, id, facts, box_art, grid, hero, logo);
-            }
-        }
-        st.front.home.set_remote_entries(entries);
+        st.front.home.set_remote_entries(games.iter().filter_map(RemoteGame::entry).collect());
         st.front.mark_changed();
     });
+}
+
+/// The connection to the server is a new one: what is shown is asked about again.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_meta_connected() {
+    with_state(|st| {
+        st.asks.clear();
+        st.remote.teller().connected();
+        // The server keeps these for as long as it runs, and may be another one by now.
+        let settings = &st.front.settings;
+        st.asks.push(Ask::Sgdb { options: settings.sgdb_options() });
+        st.asks.push(Ask::Arcade { provider: settings.arcade_provider, art: settings.arcade_art });
+    });
+}
+
+/// What the server's metadata worker said, as JSON.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_meta_tell(ptr: *const u8, len: usize) -> u32 {
+    let Ok(tell) = serde_json::from_str::<Tell>(read_str(ptr, len)) else { return 0 };
+    with_state(|st| st.remote.teller().tell(tell));
+    1
+}
+
+/// What is asked of it, as a JSON list, or nothing.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_meta_take_asks() -> usize {
+    with_state(|st| {
+        st.asks.extend(st.remote.asked());
+        if st.asks.is_empty() {
+            return 0;
+        }
+        st.out_buf = serde_json::to_vec(&std::mem::take(&mut st.asks)).unwrap_or_default();
+        st.out_buf.len()
+    })
+}
+
+/// Whether the player wants to give a picture of their own, which comes to [`ef_own_art`].
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_take_wants_art_file() -> u32 {
+    with_state(|st| u32::from(st.front.home.take_wants_art_file()))
+}
+
+/// The picture that the player gave: the bytes of its file.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_own_art(ptr: *const u8, len: usize) {
+    let bytes = read_bytes(ptr, len).to_vec();
+    with_state(|st| {
+        st.front.home.own_art(bytes);
+        st.front.mark_changed();
+    });
+}
+
+/// What is on the screen, for tests and for people who do not see it: each control with its name,
+/// its place and its state, and the text, as JSON.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_inspect() -> usize {
+    with_state(|st| {
+        let mut out = forge_app::ui_inspect::UiRecorder::new();
+        st.front.inspect(st.size, &mut out);
+        let display = DisplayMetrics {
+            scale: st.scale,
+            insets: [0.0; 4],
+            touch: st.touch,
+            dark_mode: None,
+        };
+        st.out_buf = out.finish(st.size, display).to_json(None, true).to_string().into_bytes();
+        st.out_buf.len()
+    })
 }
 
 /// Switches the active UI shell (`"deck"`, `"kart"`, `"folio"`, `"forge01"`).
@@ -839,6 +743,10 @@ pub extern "C" fn ef_changed() -> u32 {
         } else if st.pause.open {
             u32::from(st.pause.dirty)
         } else {
+            let due = st.front.next().is_some_and(|at| at <= Instant::now());
+            if st.woken.swap(false, Ordering::Relaxed) || due {
+                let _ = st.front.woken();
+            }
             u32::from(st.front.changed())
         }
     })
@@ -978,6 +886,18 @@ pub extern "C" fn ef_typing() -> u32 {
     with_state(|st| if st.pause.open { 0 } else { u32::from(st.front.typing()) })
 }
 
+/// Whether the player wants the whole screen (2), or no longer (1), since the last time (0).
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_take_fullscreen() -> u32 {
+    with_state(|st| st.front.fullscreen().map_or(0, |on| 1 + u32::from(on)))
+}
+
+/// The browser has the page on the whole screen, or no longer.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_fullscreen_changed(on: u32) {
+    with_state(|st| st.front.fullscreen_changed(on != 0));
+}
+
 /// Delivers typed text while searching or editing fields in Settings.
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_text(ptr: *const u8, len: usize) {
@@ -1014,7 +934,7 @@ pub extern "C" fn ef_take_launch() -> usize {
         let Some((sys_idx, emulator_id, path, title)) = st.front.home.take_pending_launch() else {
             return 0;
         };
-        let game_id = st.game_map.get(&path).cloned().unwrap_or_default();
+        let game_id = remote::id_of(Path::new(&path)).unwrap_or_default().to_owned();
         let system = frontend::SYSTEMS
             .get(sys_idx)
             .map_or("", |s| s.folder)
@@ -1048,32 +968,23 @@ pub extern "C" fn ef_back_from_game(err_ptr: *const u8, err_len: usize) {
     });
 }
 
-/// Drains artwork keys requested by visible frames.
+/// The files of pictures that are to be shown, as a JSON list, or nothing.
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_take_wanted_images() -> usize {
     with_state(|st| {
-        let Some(meta) = st.front.home.meta_mut() else {
-            return 0;
-        };
-        let keys = meta.take_wanted_images();
-        if keys.is_empty() {
+        let files = st.remote.wanted_pictures();
+        if files.is_empty() {
             return 0;
         }
-        st.out_buf = serde_json::to_vec(&keys).unwrap_or_default();
+        st.out_buf = serde_json::to_vec(&files).unwrap_or_default();
         st.out_buf.len()
     })
 }
 
-/// Injects decoded artwork bytes (PNG, JPEG, or WebP) for a requested key.
+/// A picture that was asked for: the bytes of its file, or none.
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_set_image(key_ptr: *const u8, key_len: usize, data_ptr: *const u8, data_len: usize) {
-    let key = read_str(key_ptr, key_len).to_owned();
+    let file = read_str(key_ptr, key_len).to_owned();
     let bytes = read_bytes(data_ptr, data_len);
-    let image = (!bytes.is_empty()).then(|| decode_image(bytes)).flatten();
-    with_state(|st| {
-        if let Some(meta) = st.front.home.meta_mut() {
-            meta.set_image(key, image);
-            st.front.mark_changed();
-        }
-    });
+    with_state(|st| st.remote.teller().picture(file, (!bytes.is_empty()).then_some(bytes)));
 }

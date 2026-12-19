@@ -3,11 +3,10 @@
 
 mod admin;
 mod auth;
+mod live;
 mod saves;
-mod scan;
-mod stream;
+mod shelf;
 
-use std::collections::HashSet;
 use std::io::SeekFrom;
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
@@ -16,7 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::Json;
 use axum::Router;
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -24,6 +23,11 @@ use axum::routing::{get, post};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio_util::io::ReaderStream;
+
+use frontend::library::Entry;
+use frontend::meta::link::{Ask, Audience, Desk};
+use frontend::remote::RemoteGame;
 
 struct StderrLogger;
 
@@ -50,99 +54,15 @@ struct AppState {
     cores_dir: PathBuf,
     saves_dir: PathBuf,
     art_dir: PathBuf,
-    extra_art_dirs: Vec<PathBuf>,
     web_dir: PathBuf,
-    native_cores_dir: Option<PathBuf>,
-    has_ice_servers: bool,
-    stream_mgr: stream::StreamManager,
-    meta: Mutex<Option<frontend::meta::Meta>>,
-    scrape_status: Mutex<Option<String>>,
+    shelf: shelf::Shelf,
+    desk: Arc<Desk>,
+    live: Arc<live::Live>,
 }
 
-#[derive(Deserialize)]
-struct CatalogFile {
-    #[serde(default)]
-    games: Vec<CatalogGame>,
-}
-
-#[derive(Deserialize)]
-struct CatalogGame {
-    system: String,
-    rom: String,
-    #[serde(default)]
-    title: Option<String>,
-    #[serde(default)]
-    year: Option<u32>,
-    #[serde(default)]
-    developer: Option<String>,
-    #[serde(default)]
-    genres: Vec<String>,
-    #[serde(default)]
-    description: Option<String>,
-    #[serde(default)]
-    cover: Option<String>,
-    #[serde(default)]
-    hero: Option<String>,
-    #[serde(default)]
-    logo: Option<String>,
-}
-
-fn canonical_catalog_sys(raw: &str) -> String {
-    match raw.to_ascii_lowercase().as_str() {
-        "pce" | "tg16" | "turbografx16" | "pcecd" => "pcengine".into(),
-        "gg" | "gamegear" | "mastersystem" | "ms" => "sms".into(),
-        "ws" | "wsc" | "wonderswancolor" => "wonderswan".into(),
-        "sg" | "sc3000" => "sg1000".into(),
-        other => other.to_owned(),
-    }
-}
-
-fn enrich_from_catalogs(roms_dirs: &[PathBuf], games: &mut [scan::GameRecord]) {
-    let mut by_key: std::collections::HashMap<(String, String), CatalogGame> =
-        std::collections::HashMap::new();
-    for root in roms_dirs {
-        let Some(parent) = root.parent() else { continue };
-        let cat_path = parent.join("catalog.json");
-        let Ok(raw) = std::fs::read_to_string(&cat_path) else { continue };
-        let Ok(parsed) = serde_json::from_str::<CatalogFile>(&raw) else { continue };
-        for g in parsed.games {
-            let fname = Path::new(&g.rom)
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_ascii_lowercase();
-            by_key.insert((canonical_catalog_sys(&g.system), fname), g);
-        }
-    }
-    for game in games.iter_mut() {
-        let key = (canonical_catalog_sys(&game.system), game.filename.to_ascii_lowercase());
-        if let Some(cat) = by_key.get(&key) {
-            // Only fill fields not already provided by the user's real scraped `library.sqlite`.
-            if game.description.is_none() {
-                if let Some(t) = &cat.title {
-                    game.title = t.clone();
-                }
-                game.description = cat.description.clone();
-            }
-            if game.year.is_none() {
-                game.year = cat.year.map(|y| y.to_string());
-            }
-            if game.developer.is_none() {
-                game.developer = cat.developer.clone();
-            }
-            if game.genre.is_none() && !cat.genres.is_empty() {
-                game.genre = Some(cat.genres.join(", "));
-            }
-            if game.box_art.is_none() {
-                game.box_art = cat.cover.as_deref().map(|p| p.trim_start_matches("art/").to_owned());
-            }
-            if game.hero.is_none() {
-                game.hero = cat.hero.as_deref().map(|p| p.trim_start_matches("art/").to_owned());
-            }
-            if game.logo.is_none() {
-                game.logo = cat.logo.as_deref().map(|p| p.trim_start_matches("art/").to_owned());
-            }
-        }
+impl AppState {
+    fn db(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -160,16 +80,6 @@ fn init_db(path: &Path) -> Result<Connection, String> {
              user_name TEXT NOT NULL,
              created_at INTEGER NOT NULL,
              expires_at INTEGER NOT NULL
-         );
-         CREATE TABLE IF NOT EXISTS games (
-             id TEXT PRIMARY KEY,
-             system TEXT NOT NULL,
-             emulator_id TEXT NOT NULL,
-             title TEXT NOT NULL,
-             tags TEXT NOT NULL,
-             path TEXT NOT NULL,
-             size INTEGER NOT NULL,
-             modified INTEGER NOT NULL
          );
          CREATE TABLE IF NOT EXISTS saves (
              id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -207,6 +117,16 @@ fn check_admin(state: &AppState, headers: &HeaderMap) -> Result<auth::AuthIdenti
         Err((StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "admin required" })))
             .into_response())
     }
+}
+
+/// Who may make and revoke keys: an admin who did not come in with one.
+fn check_key_admin(state: &AppState, headers: &HeaderMap) -> Result<auth::AuthIdentity, Response> {
+    let ident = check_admin(state, headers)?;
+    if ident.key_id.is_none() {
+        return Ok(ident);
+    }
+    let error = "A device's key cannot make or revoke keys: sign in with the root key";
+    Err((StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": error }))).into_response())
 }
 
 fn public_url_for(headers: &HeaderMap) -> String {
@@ -254,8 +174,20 @@ fn core_settings_kv_key(profile_id: &str, emulator_id: &str) -> Option<String> {
     Some(format!("core_settings:{prof}:{clean}"))
 }
 
-fn core_ids(cores_dir: &Path) -> HashSet<String> {
-    scan::scan_wasm_cores(cores_dir).into_iter().map(|(id, _, _)| id).collect()
+/// The `.wasm` cores of the cores folder: each one's id, file and size.
+fn wasm_cores(cores_dir: &Path) -> Vec<(String, PathBuf, u64)> {
+    let Ok(entries) = std::fs::read_dir(cores_dir) else { return Vec::new() };
+    let mut all: Vec<(String, PathBuf, u64)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let id = path.file_name()?.to_str()?.strip_suffix(".wasm")?.to_owned();
+            let meta = std::fs::metadata(&path).ok().filter(|m| m.is_file())?;
+            Some((id, path, meta.len()))
+        })
+        .collect();
+    all.sort();
+    all
 }
 
 fn with_isolation_headers(mut resp: Response) -> Response {
@@ -306,26 +238,24 @@ async fn api_login(
     let raw = req.key.trim();
     let cleaned = raw.split('@').next().unwrap_or(raw).trim();
     let candidate_hash = auth::sha256_hex(cleaned.as_bytes());
-    let (profile_id, profile_name, is_admin) = if auth::constant_time_eq(candidate_hash.as_bytes(), state.root_key_hash.as_bytes()) {
-        let name = {
-            let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            admin::profile_name(&db, "admin")
-        };
-        ("admin".to_owned(), name, true)
+    let (profile_id, profile_name, is_admin, key_id) = if auth::constant_time_eq(
+        candidate_hash.as_bytes(),
+        state.root_key_hash.as_bytes(),
+    ) {
+        ("admin".to_owned(), admin::profile_name(&state.db(), "admin"), true, None)
     } else if cleaned.starts_with("efk_") {
-        let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(ident) = admin::verify_api_key(&db, cleaned, now_secs()) else {
+        let Some(ident) = admin::verify_api_key(&state.db(), cleaned, now_secs()) else {
             return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "invalid or expired key" })))
                 .into_response();
         };
-        (ident.profile_id, ident.profile_name, ident.is_admin)
+        (ident.profile_id, ident.profile_name, ident.is_admin, ident.key_id)
     } else {
         return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "invalid key" })))
             .into_response();
     };
     let token = {
         let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        match auth::create_session(&db, &profile_id, is_admin, now_secs()) {
+        match auth::create_session(&db, &profile_id, is_admin, key_id.as_deref(), now_secs()) {
             Ok(t) => t,
             Err(e) => {
                 return (
@@ -353,6 +283,8 @@ async fn api_logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
     if let Some(token) = auth::extract_token(&headers) {
         let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         auth::delete_session(&db, &token);
+        drop(db);
+        state.live.cut(|who| who.session_token.as_deref() == Some(token.as_str()));
     }
     let mut resp = Json(serde_json::json!({ "ok": true })).into_response();
     if let Ok(val) = HeaderValue::from_str(&auth::clear_cookie_header()) {
@@ -365,13 +297,9 @@ async fn api_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
     if let Err(resp) = check_auth(&state, &headers) {
         return resp;
     }
-    let cores = scan::scan_wasm_cores(&state.cores_dir);
-    let (game_count, roms_dirs): (usize, Vec<PathBuf>) = {
-        let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let n = db.query_row("SELECT COUNT(*) FROM games", [], |r| r.get::<_, i64>(0))
-            .map_or(0, |n| n as usize);
-        (n, admin::list_folders(&db))
-    };
+    let cores = wasm_cores(&state.cores_dir);
+    let game_count = state.shelf.list().games.len();
+    let roms_dirs = admin::list_folders(&state.db());
     Json(serde_json::json!({
         "version": env!("CARGO_PKG_VERSION"),
         "games": game_count,
@@ -392,7 +320,7 @@ async fn api_cores(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
     if let Err(resp) = check_auth(&state, &headers) {
         return resp;
     }
-    let list: Vec<CoreInfo> = scan::scan_wasm_cores(&state.cores_dir)
+    let list: Vec<CoreInfo> = wasm_cores(&state.cores_dir)
         .into_iter()
         .map(|(id, _, size)| CoreInfo { url: format!("/api/cores/{id}"), id, size })
         .collect();
@@ -441,7 +369,7 @@ async fn api_core_wasm(
     if let Err(resp) = check_auth(&state, &headers) {
         return resp;
     }
-    let found = scan::scan_wasm_cores(&state.cores_dir)
+    let found = wasm_cores(&state.cores_dir)
         .into_iter()
         .find(|(cid, _, _)| cid == &id);
     let Some((_, path, size)) = found else {
@@ -476,56 +404,39 @@ async fn api_games(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
         Ok(i) => i,
         Err(resp) => return resp,
     };
-    let cores = core_ids(&state.cores_dir);
-    let games = {
-        let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        scan::list_games(&db, &cores)
-    };
-    match games {
-        Ok(mut list) => {
-            let roms_dirs = {
-                let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                admin::enrich_play_history(&db, &ident.profile_id, &mut list);
-                admin::list_folders(&db)
-            };
-            admin::enrich_from_meta_db(&state.data_dir, &mut list);
-            enrich_from_catalogs(&roms_dirs, &mut list);
-            Json(list).into_response()
-        }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e })),
-        )
-            .into_response(),
-    }
+    let played = admin::play_history(&state.db(), &ident.profile_id);
+    let list = state.shelf.list();
+    let games: Vec<RemoteGame> = list
+        .games
+        .iter()
+        .map(|(id, entry)| {
+            let (plays, last) = played
+                .get(&shelf::save_key(id, entry))
+                .map_or((0, None), |&(plays, last)| (plays, Some(last)));
+            RemoteGame::of(id.clone(), entry, plays, last)
+        })
+        .collect();
+    Json(games).into_response()
 }
 
-async fn api_game_meta(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
-    if let Err(resp) = check_auth(&state, &headers) {
-        return resp;
+fn not_found(what: &str) -> Response {
+    (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": what }))).into_response()
+}
+
+/// What a person's saves of the game in a file are kept by. A game that is not identified yet is
+/// identified now, as what is saved before would not be found after.
+async fn save_key(state: &AppState, file: &str) -> Result<String, Response> {
+    let missing = || not_found("game not found");
+    let mut entry: Entry = state.shelf.list().file(file).cloned().ok_or_else(missing)?;
+    if entry.identity.is_none() && entry.failed.is_none() {
+        let (kind, path) = (frontend::SYSTEMS[entry.system].kind, entry.path.clone());
+        entry.identity =
+            tokio::task::spawn_blocking(move || frontend::identify::identify(kind, &path).ok())
+                .await
+                .ok()
+                .flatten();
     }
-    let cores = core_ids(&state.cores_dir);
-    let game = {
-        let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        scan::list_games(&db, &cores).ok().and_then(|l| l.into_iter().find(|g| g.id == id))
-    };
-    let Some(g) = game else {
-        return (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "game not found" })))
-            .into_response();
-    };
-    let records = admin::load_game_meta_records(&state.data_dir, &g.system, &g.meta_id);
-    Json(serde_json::json!({
-        "id": g.id,
-        "meta_id": g.meta_id,
-        "system": g.system,
-        "title": g.title,
-        "records": records,
-    }))
-    .into_response()
+    Ok(shelf::save_key(file, &entry))
 }
 
 async fn api_record_play(
@@ -537,10 +448,12 @@ async fn api_record_play(
         Ok(i) => i,
         Err(resp) => return resp,
     };
-    let (plays, last_played) = {
-        let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        admin::record_play(&db, &ident.profile_id, &id, now_secs())
+    let key = match save_key(&state, &id).await {
+        Ok(key) => key,
+        Err(resp) => return resp,
     };
+    let (plays, last_played) =
+        admin::record_play(&state.db(), &ident.profile_id, &key, now_secs());
     Json(serde_json::json!({ "ok": true, "plays": plays, "played": last_played })).into_response()
 }
 
@@ -551,10 +464,7 @@ async fn api_cache_manifest(State(state): State<Arc<AppState>>, headers: HeaderM
     let (core_files, core_bytes) = dir_size(&state.cores_dir);
     let (art_files, art_bytes) = dir_size(&state.art_dir);
     let (save_files, save_bytes) = dir_size(&state.saves_dir);
-    let games = {
-        let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        db.query_row("SELECT COUNT(*) FROM games", [], |r| r.get::<_, i64>(0)).unwrap_or(0)
-    };
+    let games = state.shelf.list().games.len();
     let meta_db_bytes = std::fs::metadata(state.data_dir.join("library.sqlite"))
         .map_or(0, |m| m.len());
     Json(serde_json::json!({
@@ -568,26 +478,81 @@ async fn api_cache_manifest(State(state): State<Arc<AppState>>, headers: HeaderM
 }
 
 async fn api_rescan(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if let Err(resp) = check_auth(&state, &headers) {
+    if let Err(resp) = check_admin(&state, &headers) {
         return resp;
     }
-    let cores = core_ids(&state.cores_dir);
-    let result = {
-        let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let roms_dirs = admin::list_folders(&db);
-        scan::rescan_into_db(&db, &roms_dirs, &cores)
-    };
-    match result {
-        Ok(count) => Json(serde_json::json!({ "ok": true, "games": count })).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e })),
-        )
-            .into_response(),
+    rescan(&state).await
+}
+
+/// Lists the folders of games again, and answers with how many games there are.
+async fn rescan(state: &AppState) -> Response {
+    let roots = admin::list_folders(&state.db());
+    match state.shelf.scan(roots).await {
+        Ok(games) => Json(serde_json::json!({ "ok": true, "games": games })).into_response(),
+        Err(e) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e })))
+                .into_response()
+        }
     }
 }
 
-const MAX_RANGE_CHUNK: u64 = 16 * 1024 * 1024;
+/// `GET /api/events`: what happens, as it does. See [`live`].
+async fn api_events(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    use axum::response::sse::{KeepAlive, Sse};
+    let ident = match check_auth(&state, &headers) {
+        Ok(i) => i,
+        Err(resp) => return resp,
+    };
+    let events = state.live.connect(ident, state.desk.clone());
+    let mut resp = Sse::new(events).keep_alive(KeepAlive::default()).into_response();
+    // A proxy that gathers an answer would hold the events back.
+    resp.headers_mut().insert("x-accel-buffering", HeaderValue::from_static("no"));
+    resp
+}
+
+#[derive(Deserialize)]
+struct AskQuery {
+    client: u64,
+}
+
+/// `POST /api/meta/ask`: what a front end asks of the metadata worker. The answers are events.
+async fn api_meta_ask(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<AskQuery>,
+    Json(asks): Json<Vec<Ask>>,
+) -> Response {
+    let ident = match check_auth(&state, &headers) {
+        Ok(i) => i,
+        Err(resp) => return resp,
+    };
+    if !state.live.is_theirs(q.client, &ident) {
+        return (StatusCode::CONFLICT, Json(serde_json::json!({ "error": "not connected" })))
+            .into_response();
+    }
+    let list = state.shelf.list();
+    for ask in asks {
+        let why = if ask.manages() && !ident.is_admin {
+            "Only an admin of this server can change what is known of its games"
+        } else {
+            let refused = ask.refused("The server does not have this game any more");
+            if state.desk.ask(q.client, ask, &|game| list.find(game)) {
+                continue;
+            }
+            if let Some(tell) = refused {
+                state.live.tell(Audience::One(q.client), &tell);
+            }
+            continue;
+        };
+        if let Some(tell) = ask.refused(why) {
+            state.live.tell(Audience::One(q.client), &tell);
+        }
+    }
+    StatusCode::ACCEPTED.into_response()
+}
+
+/// How much of a file is read at once as it is sent.
+const CHUNK: usize = 256 << 10;
 
 fn parse_byte_range(raw: &str, total: u64) -> Option<(u64, u64)> {
     let spec = raw.strip_prefix("bytes=")?;
@@ -612,8 +577,7 @@ fn parse_byte_range(raw: &str, total: u64) -> Option<(u64, u64)> {
     if start > end || start >= total {
         return None;
     }
-    let clamped_end = end.min(start.saturating_add(MAX_RANGE_CHUNK - 1));
-    Some((start, clamped_end))
+    Some((start, end))
 }
 
 async fn api_game_rom(
@@ -624,12 +588,14 @@ async fn api_game_rom(
     if let Err(resp) = check_auth(&state, &headers) {
         return resp;
     }
-    let entry = {
-        let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        scan::game_path(&db, &id)
+    let Some(path) = state.shelf.list().file(&id).map(|entry| entry.path.clone()) else {
+        return not_found("game not found");
     };
-    let Some((path, size)) = entry else {
-        return (StatusCode::NOT_FOUND, "game not found").into_response();
+    let Ok(mut file) = tokio::fs::File::open(&path).await else {
+        return not_found("game file missing");
+    };
+    let Ok(size) = file.metadata().await.map(|m| m.len()) else {
+        return not_found("game file missing");
     };
     let etag = file_etag(&path, size);
     let range_hdr = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
@@ -640,9 +606,6 @@ async fn api_game_rom(
         }
         return with_isolation_headers(resp);
     }
-    let Ok(mut file) = tokio::fs::File::open(&path).await else {
-        return (StatusCode::NOT_FOUND, "game file missing").into_response();
-    };
     if let Some(raw_range) = range_hdr {
         let Some((start, end)) = parse_byte_range(raw_range, size) else {
             let mut resp = (StatusCode::RANGE_NOT_SATISFIABLE, "invalid range").into_response();
@@ -655,11 +618,8 @@ async fn api_game_rom(
         if file.seek(SeekFrom::Start(start)).await.is_err() {
             return (StatusCode::INTERNAL_SERVER_ERROR, "seek failed").into_response();
         }
-        let mut buf = vec![0u8; len as usize];
-        if file.read_exact(&mut buf).await.is_err() {
-            return (StatusCode::INTERNAL_SERVER_ERROR, "read failed").into_response();
-        }
-        let mut resp = (StatusCode::PARTIAL_CONTENT, buf).into_response();
+        let body = Body::from_stream(ReaderStream::with_capacity(file.take(len), CHUNK));
+        let mut resp = (StatusCode::PARTIAL_CONTENT, body).into_response();
         let h = resp.headers_mut();
         h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
         h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
@@ -672,13 +632,9 @@ async fn api_game_rom(
         return with_isolation_headers(resp);
     }
 
-    let mut buf = Vec::with_capacity(size as usize);
-    if file.read_to_end(&mut buf).await.is_err() {
-        return (StatusCode::INTERNAL_SERVER_ERROR, "read failed").into_response();
-    }
-    let mut resp = (StatusCode::OK, buf).into_response();
+    let body = Body::from_stream(ReaderStream::with_capacity(file, CHUNK));
+    let mut resp = (StatusCode::OK, body).into_response();
     let h = resp.headers_mut();
-    let etag = file_etag(&path, size);
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
     h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=604800"));
@@ -695,6 +651,17 @@ async fn api_game_rom(
 struct SaveQuery {
     kind: Option<String>,
     note: Option<String>,
+    /// The core that wrote it, and its build.
+    core: Option<String>,
+    build: Option<String>,
+}
+
+fn save_kind(q: &SaveQuery) -> Result<&'static str, Response> {
+    let named = q.kind.as_deref().unwrap_or("battery");
+    saves::KINDS.into_iter().find(|kind| *kind == named).ok_or_else(|| {
+        let error = format!("unknown kind of save: {named}");
+        (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": error }))).into_response()
+    })
 }
 
 async fn api_list_saves(
@@ -704,6 +671,10 @@ async fn api_list_saves(
 ) -> Response {
     let ident = match check_auth(&state, &headers) {
         Ok(i) => i,
+        Err(resp) => return resp,
+    };
+    let id = match save_key(&state, &id).await {
+        Ok(key) => key,
         Err(resp) => return resp,
     };
     let res = {
@@ -730,7 +701,14 @@ async fn api_save_latest(
         Ok(i) => i,
         Err(resp) => return resp,
     };
-    let kind = q.kind.as_deref().unwrap_or("battery");
+    let id = match save_key(&state, &id).await {
+        Ok(key) => key,
+        Err(resp) => return resp,
+    };
+    let kind = match save_kind(&q) {
+        Ok(kind) => kind,
+        Err(resp) => return resp,
+    };
     let found = {
         let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         saves::read_latest(&db, &state.saves_dir, &ident.profile_id, &id, kind)
@@ -754,6 +732,10 @@ async fn api_save_version(
 ) -> Response {
     let ident = match check_auth(&state, &headers) {
         Ok(i) => i,
+        Err(resp) => return resp,
+    };
+    let id = match save_key(&state, &id).await {
+        Ok(key) => key,
         Err(resp) => return resp,
     };
     let found = {
@@ -780,11 +762,31 @@ async fn api_upload_save(
         Ok(i) => i,
         Err(resp) => return resp,
     };
-    let kind = q.kind.as_deref().unwrap_or("battery");
+    let id = match save_key(&state, &id).await {
+        Ok(key) => key,
+        Err(resp) => return resp,
+    };
+    let kind = match save_kind(&q) {
+        Ok(kind) => kind,
+        Err(resp) => return resp,
+    };
     let note = q.note.as_deref().unwrap_or("");
     let res = {
         let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        saves::store_version(&db, &state.saves_dir, &ident.profile_id, &id, kind, note, &body, now_secs())
+        saves::store_version(
+            &db,
+            &state.saves_dir,
+            &saves::NewSave {
+                profile_id: &ident.profile_id,
+                game_id: &id,
+                kind,
+                note,
+                core: q.core.as_deref().unwrap_or(""),
+                build: q.build.as_deref().unwrap_or(""),
+            },
+            &body,
+            now_secs(),
+        )
     };
     match res {
         Ok(ver) => (StatusCode::CREATED, Json(ver)).into_response(),
@@ -803,6 +805,10 @@ async fn api_delete_save(
 ) -> Response {
     let ident = match check_auth(&state, &headers) {
         Ok(i) => i,
+        Err(resp) => return resp,
+    };
+    let id = match save_key(&state, &id).await {
+        Ok(key) => key,
         Err(resp) => return resp,
     };
     let ok = {
@@ -848,33 +854,30 @@ async fn api_server_info(State(state): State<Arc<AppState>>, headers: HeaderMap)
         Ok(i) => i,
         Err(resp) => return resp,
     };
-    let cores = scan::scan_wasm_cores(&state.cores_dir).len();
+    let cores = wasm_cores(&state.cores_dir).len();
     let now = now_secs();
-    let (games, folders, keys, profiles) = {
-        let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let n = db.query_row("SELECT COUNT(*) FROM games", [], |r| r.get::<_, i64>(0))
-            .map_or(0, |n| n as usize);
+    let list = state.shelf.list();
+    let (folders, keys, profiles) = {
+        let db = state.db();
         let folders = if ident.is_admin { admin::list_folders(&db) } else { Vec::new() };
         let keys = if ident.is_admin { admin::list_keys(&db, now) } else { Vec::new() };
-        let profiles = admin::list_profiles(&db);
-        (n, folders, keys, profiles)
+        (folders, keys, admin::list_profiles(&db))
     };
     let creds = frontend::meta::creds::Credentials::read(&state.data_dir);
-    let scrape_status = state.scrape_status.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
     Json(serde_json::json!({
         "version": env!("CARGO_PKG_VERSION"),
         "public_url": public_url_for(&headers),
         "current_profile": ident.profile_id,
         "current_profile_name": ident.profile_name,
         "is_admin": ident.is_admin,
-        "games": games,
+        "games": list.games.len(),
+        "identifying": list.working.0 - list.working.1.min(list.working.0),
         "cores": cores,
         "folders": folders.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
         "profiles": profiles,
         "keys": keys,
         "has_igdb": !creds.igdb_client_id.is_empty() && !creds.igdb_client_secret.is_empty(),
         "has_sgdb": !creds.steamgriddb_api_key.is_empty(),
-        "scrape_status": scrape_status,
     }))
     .into_response()
 }
@@ -927,6 +930,9 @@ async fn api_server_delete_profile(
         let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         admin::delete_profile(&db, &id)
     };
+    if ok {
+        state.live.cut(|who| who.profile_id == id);
+    }
     Json(serde_json::json!({ "ok": ok })).into_response()
 }
 
@@ -965,19 +971,10 @@ async fn api_server_add_folder(
     if let Err(resp) = check_admin(&state, &headers) {
         return resp;
     }
-    let cores = core_ids(&state.cores_dir);
-    let res = {
-        let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        admin::add_folder(&db, &req.path, now_secs()).and_then(|p| {
-            let dirs = admin::list_folders(&db);
-            let count = scan::rescan_into_db(&db, &dirs, &cores)?;
-            Ok((p, count))
-        })
-    };
-    match res {
-        Ok((path, games)) => Json(serde_json::json!({ "ok": true, "path": path.display().to_string(), "games": games })).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))).into_response(),
+    if let Err(e) = admin::add_folder(&state.db(), &req.path, now_secs()) {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))).into_response();
     }
+    rescan(&state).await
 }
 
 async fn api_server_remove_folder(
@@ -988,15 +985,10 @@ async fn api_server_remove_folder(
     if let Err(resp) = check_admin(&state, &headers) {
         return resp;
     }
-    let cores = core_ids(&state.cores_dir);
-    let (ok, games) = {
-        let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let ok = admin::remove_folder(&db, &req.path);
-        let dirs = admin::list_folders(&db);
-        let count = scan::rescan_into_db(&db, &dirs, &cores).unwrap_or(0);
-        (ok, count)
-    };
-    Json(serde_json::json!({ "ok": ok, "games": games })).into_response()
+    if !admin::remove_folder(&state.db(), &req.path) {
+        return not_found("the server has no such folder");
+    }
+    rescan(&state).await
 }
 
 #[derive(Deserialize)]
@@ -1015,7 +1007,7 @@ async fn api_server_create_key(
     headers: HeaderMap,
     Json(req): Json<CreateKeyReq>,
 ) -> Response {
-    let ident = match check_admin(&state, &headers) {
+    let ident = match check_key_admin(&state, &headers) {
         Ok(i) => i,
         Err(resp) => return resp,
     };
@@ -1051,255 +1043,17 @@ async fn api_server_revoke_key(
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
-    if let Err(resp) = check_admin(&state, &headers) {
+    if let Err(resp) = check_key_admin(&state, &headers) {
         return resp;
     }
     let ok = {
         let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         admin::revoke_key(&db, &id)
     };
+    if ok {
+        state.live.cut(|who| who.key_id.as_deref() == Some(id.as_str()));
+    }
     Json(serde_json::json!({ "ok": ok })).into_response()
-}
-
-#[derive(Deserialize)]
-struct CredsReq {
-    igdb_id: Option<String>,
-    igdb_secret: Option<String>,
-    sgdb_key: Option<String>,
-}
-
-async fn api_meta_creds(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Json(req): Json<CredsReq>,
-) -> Response {
-    if let Err(resp) = check_admin(&state, &headers) {
-        return resp;
-    }
-    let mut creds = frontend::meta::creds::Credentials::read(&state.data_dir);
-    if let Some(v) = req.igdb_id {
-        creds.igdb_client_id = v.trim().to_owned();
-    }
-    if let Some(v) = req.igdb_secret {
-        creds.igdb_client_secret = v.trim().to_owned();
-    }
-    if let Some(v) = req.sgdb_key {
-        creds.steamgriddb_api_key = v.trim().to_owned();
-    }
-    if let Err(e) = creds.write(&state.data_dir) {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response();
-    }
-    if let Some(meta) = state.meta.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref() {
-        meta.reload_credentials();
-    }
-    Json(serde_json::json!({ "ok": true })).into_response()
-}
-
-#[derive(Deserialize)]
-struct ScrapeReq {
-    system: Option<String>,
-    #[serde(default)]
-    missing_only: Option<bool>,
-}
-
-async fn api_meta_scrape(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Json(req): Json<ScrapeReq>,
-) -> Response {
-    if let Err(resp) = check_admin(&state, &headers) {
-        return resp;
-    }
-    let cores = core_ids(&state.cores_dir);
-    let (games, saved_settings_text) = {
-        let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let txt: String = db
-            .query_row("SELECT value FROM kv WHERE key = 'settings'", [], |r| r.get(0))
-            .unwrap_or_default();
-        (scan::list_games(&db, &cores).unwrap_or_default(), txt)
-    };
-    let parsed_settings = frontend::settings::Settings::parse(&saved_settings_text);
-    let provider = parsed_settings.provider;
-    let sgdb_opts = parsed_settings.sgdb_options();
-
-    let mut hashed_count = 0usize;
-    let meta_games: Vec<frontend::meta::Game> = games
-        .into_iter()
-        .filter(|g| req.system.as_deref().is_none_or(|s| s.eq_ignore_ascii_case(&g.system)))
-        .filter_map(|g| {
-            let sys_idx = frontend::system(&g.system)?;
-            let identity = g
-                .identity_json
-                .as_deref()
-                .and_then(|s| serde_json::from_str::<frontend::identify::Identity>(s).ok())
-                .unwrap_or_else(|| frontend::identify::Identity {
-                    id: g.meta_id.clone(),
-                    ..Default::default()
-                });
-            if identity.file.is_some() || identity.data.is_some() || identity.serial.is_some() {
-                hashed_count += 1;
-            }
-            Some(frontend::meta::Game {
-                versions: vec![frontend::meta::Version {
-                    system: sys_idx,
-                    name: g.title,
-                    tags: g.tags,
-                    identity,
-                    title: None,
-                    disc: matches!(g.system.as_str(), "psx" | "ps2" | "xbox" | "segacd"),
-                }],
-            })
-        })
-        .collect();
-    let count = meta_games.len();
-    eprintln!(
-        "emuserver: scraping {count} games ({hashed_count} with full ROM hashes) via {}",
-        provider.name()
-    );
-    let missing_only = req.missing_only.unwrap_or(true);
-    {
-        let mut guard = state.meta.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(meta) = guard.as_mut() {
-            meta.set_sgdb_options(sgdb_opts);
-            let label = req.system.clone().unwrap_or_else(|| "All Systems".into());
-            meta.scrape(meta_games, provider, missing_only, label);
-        } else {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(serde_json::json!({ "ok": false, "error": "metadata worker unavailable" })),
-            )
-                .into_response();
-        }
-    }
-    *state.scrape_status.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
-        Some(format!("Queued {count} games ({hashed_count} hashed) via {}...", provider.name()));
-    Json(serde_json::json!({
-        "ok": true,
-        "queued": count,
-        "hashed": hashed_count,
-        "provider": provider.name(),
-    }))
-    .into_response()
-}
-
-#[derive(Deserialize)]
-struct TestIgdbReq {
-    client_id: String,
-    client_secret: String,
-}
-
-#[derive(Deserialize)]
-struct TestSgdbReq {
-    api_key: String,
-}
-
-async fn api_meta_test_igdb(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Json(req): Json<TestIgdbReq>,
-) -> Response {
-    if let Err(resp) = check_admin(&state, &headers) {
-        return resp;
-    }
-    {
-        let mut guard = state.meta.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(meta) = guard.as_mut() else {
-            return Json(serde_json::json!({ "ok": false, "message": "Metadata worker unavailable" }))
-                .into_response();
-        };
-        meta.test_igdb(req.client_id, req.client_secret);
-    }
-    for _ in 0..120 {
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        let res = {
-            let mut guard = state.meta.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.as_mut().and_then(|m| m.take_igdb_test())
-        };
-        if let Some(outcome) = res {
-            return match outcome {
-                Ok(msg) => Json(serde_json::json!({ "ok": true, "message": msg })).into_response(),
-                Err(msg) => Json(serde_json::json!({ "ok": false, "message": msg })).into_response(),
-            };
-        }
-    }
-    Json(serde_json::json!({ "ok": false, "message": "Timed out testing IGDB credentials" }))
-        .into_response()
-}
-
-async fn api_meta_test_sgdb(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Json(req): Json<TestSgdbReq>,
-) -> Response {
-    if let Err(resp) = check_admin(&state, &headers) {
-        return resp;
-    }
-    {
-        let mut guard = state.meta.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(meta) = guard.as_mut() else {
-            return Json(serde_json::json!({ "ok": false, "message": "Metadata worker unavailable" }))
-                .into_response();
-        };
-        meta.test_steamgriddb(req.api_key);
-    }
-    for _ in 0..120 {
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        let res = {
-            let mut guard = state.meta.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.as_mut().and_then(|m| m.take_sgdb_test())
-        };
-        if let Some(outcome) = res {
-            return match outcome {
-                Ok(msg) => Json(serde_json::json!({ "ok": true, "message": msg })).into_response(),
-                Err(msg) => Json(serde_json::json!({ "ok": false, "message": msg })).into_response(),
-            };
-        }
-    }
-    Json(serde_json::json!({ "ok": false, "message": "Timed out testing SteamGridDB API key" }))
-        .into_response()
-}
-
-async fn api_meta_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if let Err(resp) = check_auth(&state, &headers) {
-        return resp;
-    }
-    let (status, today, limit) = {
-        let mut guard = state.meta.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(meta) = guard.as_mut() {
-            let _ = meta.take_found();
-            let p = meta.progress().map(|p| {
-                serde_json::json!({
-                    "active": p.active,
-                    "done": p.done,
-                    "total": p.total,
-                    "matched": p.matched,
-                    "missed": p.missed,
-                    "label": p.label,
-                    "now": p.now,
-                    "note": p.note,
-                })
-            });
-            if let Some(prog) = meta.progress() {
-                *state.scrape_status.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
-                    if prog.active {
-                        Some(format!("Scraping {}/{}: {}", prog.done, prog.total, prog.now))
-                    } else if let Some(note) = &prog.note {
-                        Some(note.clone())
-                    } else {
-                        Some(format!("Done: {} matched of {}", prog.matched, prog.total))
-                    };
-            }
-            (p, meta.regvault_today(), meta.regvault_limit())
-        } else {
-            (None, 0, 1000)
-        }
-    };
-    Json(serde_json::json!({
-        "progress": status,
-        "regvault_today": today,
-        "regvault_limit": limit,
-    }))
-    .into_response()
 }
 
 fn hotkeys_kv_key(profile_id: &str) -> String {
@@ -1434,78 +1188,6 @@ async fn api_put_core_settings(
     Json(serde_json::json!({ "ok": true })).into_response()
 }
 
-async fn api_stream_capabilities(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-) -> Response {
-    if let Err(resp) = check_auth(&state, &headers) {
-        return resp;
-    }
-    let wasm = core_ids(&state.cores_dir);
-    let caps = state.stream_mgr.capabilities(
-        state.native_cores_dir.as_deref(),
-        &wasm,
-        state.has_ice_servers,
-    );
-    Json(caps).into_response()
-}
-
-async fn api_stream_list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let ident = match check_auth(&state, &headers) {
-        Ok(i) => i,
-        Err(resp) => return resp,
-    };
-    let sessions = state.stream_mgr.list_sessions(&ident.profile_id, ident.is_admin, now_secs());
-    Json(sessions).into_response()
-}
-
-async fn api_stream_create(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Json(req): Json<stream::CreateStreamReq>,
-) -> Response {
-    let ident = match check_auth(&state, &headers) {
-        Ok(i) => i,
-        Err(resp) => return resp,
-    };
-    let emu_id: Option<String> = {
-        let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        db.query_row(
-            "SELECT emulator_id FROM games WHERE id = ?1",
-            rusqlite::params![req.game_id],
-            |r| r.get(0),
-        )
-        .ok()
-    };
-    let Some(emulator_id) = emu_id else {
-        return (StatusCode::NOT_FOUND, "game not found").into_response();
-    };
-    let session = state.stream_mgr.create_session(
-        &ident.profile_id,
-        &req.game_id,
-        &emulator_id,
-        &req,
-        now_secs(),
-    );
-    (StatusCode::CREATED, Json(session)).into_response()
-}
-
-async fn api_stream_close(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
-    let ident = match check_auth(&state, &headers) {
-        Ok(i) => i,
-        Err(resp) => return resp,
-    };
-    match state.stream_mgr.close_session(&id, &ident.profile_id, ident.is_admin) {
-        Ok(true) => Json(serde_json::json!({ "ok": true })).into_response(),
-        Ok(false) => (StatusCode::NOT_FOUND, "session not found").into_response(),
-        Err(()) => (StatusCode::FORBIDDEN, "session belongs to another profile").into_response(),
-    }
-}
-
 async fn api_art(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1514,26 +1196,8 @@ async fn api_art(
     if let Err(resp) = check_auth(&state, &headers) {
         return resp;
     }
-    let mut dynamic_dirs: Vec<PathBuf> = {
-        let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        admin::list_folders(&db)
-            .into_iter()
-            .filter_map(|p| p.parent().map(|par| par.join("art")))
-            .filter(|p| p.is_dir())
-            .collect()
-    };
-    dynamic_dirs.extend(state.extra_art_dirs.iter().cloned());
-    let mut found = None;
-    for dir in std::iter::once(&state.art_dir).chain(dynamic_dirs.iter()) {
-        if let Some(path) = safe_join(dir, &key)
-            && path.is_file()
-        {
-            found = Some(path);
-            break;
-        }
-    }
-    let Some(path) = found else {
-        return (StatusCode::NOT_FOUND, "art not found").into_response();
+    let Some(path) = safe_join(&state.art_dir, &key).filter(|path| path.is_file()) else {
+        return not_found("art not found");
     };
     let Ok(bytes) = tokio::fs::read(&path).await else {
         return (StatusCode::NOT_FOUND, "art not found").into_response();
@@ -1613,8 +1277,6 @@ async fn main() {
         .expect("invalid EMUSERVER_BIND");
     let data_dir = env_path("EMUSERVER_DATA_DIR", "./data");
     let cores_dir = env_path("EMUSERVER_CORES_DIR", "./cores");
-    let native_cores_dir = std::env::var_os("EMUSERVER_NATIVE_CORES_DIR").map(PathBuf::from);
-    let has_ice_servers = std::env::var("EMUSERVER_ICE_SERVERS").is_ok_and(|s| !s.trim().is_empty());
     let web_dir = env_path("EMUSERVER_WEB_DIR", "./web");
     let roms_dirs = parse_roms_dirs();
 
@@ -1625,37 +1287,29 @@ async fn main() {
     let art_dir = data_dir.join("pictures");
     let _ = std::fs::create_dir_all(&saves_dir);
     let _ = std::fs::create_dir_all(&art_dir);
-    let mut extra_art_dirs = Vec::new();
-    if let Some(env_art) = std::env::var_os("EMUSERVER_ART_DIR") {
-        extra_art_dirs.push(PathBuf::from(env_art));
-    }
-
     let db_path = data_dir.join("emuserver.sqlite");
     let conn = init_db(&db_path).expect("database initialization failed");
     admin::init_tables(&conn, now_secs()).expect("admin table initialization failed");
     admin::seed_folders_if_empty(&conn, &roms_dirs, now_secs());
     let active_roms_dirs = admin::list_folders(&conn);
-    for root in &active_roms_dirs {
-        if let Some(parent) = root.parent() {
-            let sibling_art = parent.join("art");
-            if sibling_art.is_dir() {
-                extra_art_dirs.push(sibling_art);
-            }
-        }
-    }
-    let available = core_ids(&cores_dir);
-    let game_count = scan::rescan_into_db(&conn, &active_roms_dirs, &available).unwrap_or(0);
-    let meta = frontend::meta::Meta::open(&data_dir, &data_dir.join("library.sqlite"), true).ok();
+    let live = Arc::new(live::Live::default());
+    let library = data_dir.join("library.sqlite");
+    let (told, listed) = (live.clone(), live.clone());
+    let desk = Desk::open(&data_dir, &library, move |to, tell| told.tell(to, &tell))
+        .expect("the metadata cannot be opened");
+    let shelf = shelf::Shelf::open(&library, active_roms_dirs.clone(), move || {
+        listed.library_changed();
+    })
+    .expect("the library cannot be opened");
 
     eprintln!("emuserver {}", env!("CARGO_PKG_VERSION"));
     eprintln!("  bind:      http://{bind}");
     eprintln!("  data dir:  {}", data_dir.display());
-    eprintln!("  cores dir: {} ({} wasm cores)", cores_dir.display(), available.len());
+    eprintln!("  cores dir: {} ({} wasm cores)", cores_dir.display(), wasm_cores(&cores_dir).len());
     eprintln!("  web dir:   {}", web_dir.display());
     eprintln!(
-        "  roms dirs: {} ({} games found, read-only)",
+        "  roms dirs: {} (read-only)",
         active_roms_dirs.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "),
-        game_count
     );
     if created {
         eprintln!("  root key (generated, saved to {}/root_key): {root_key}", data_dir.display());
@@ -1670,52 +1324,10 @@ async fn main() {
         cores_dir,
         saves_dir,
         art_dir,
-        extra_art_dirs,
         web_dir,
-        native_cores_dir,
-        has_ice_servers,
-        stream_mgr: stream::StreamManager::new(),
-        meta: Mutex::new(meta),
-        scrape_status: Mutex::new(None),
-    });
-
-    // Background pump draining `frontend::meta::Meta` results even while no browser polls.
-    let pump_state = Arc::clone(&state);
-    tokio::spawn(async move {
-        let mut last_logged = String::new();
-        loop {
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            let next_msg = {
-                let mut guard = pump_state.meta.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some(meta) = guard.as_mut() {
-                    let _ = meta.take_found();
-                    meta.progress().map(|prog| {
-                        if prog.active {
-                            format!("Scraping {}/{}: {}", prog.done, prog.total, prog.now)
-                        } else if let Some(note) = &prog.note {
-                            note.clone()
-                        } else if prog.unreached > 0 {
-                            format!(
-                                "Done: {} matched, {} missed, {} unreachable",
-                                prog.matched, prog.missed, prog.unreached
-                            )
-                        } else {
-                            format!("Done: {} matched, {} missed", prog.matched, prog.total.saturating_sub(prog.matched))
-                        }
-                    })
-                } else {
-                    None
-                }
-            };
-            if let Some(msg) = next_msg {
-                if msg != last_logged {
-                    eprintln!("emuserver [meta]: {msg}");
-                    last_logged = msg.clone();
-                }
-                *pump_state.scrape_status.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
-                    Some(msg);
-            }
-        }
+        shelf,
+        desk: Arc::new(desk),
+        live,
     });
 
     let app = Router::new()
@@ -1727,7 +1339,6 @@ async fn main() {
         .route("/api/cores", get(api_cores))
         .route("/api/cores/{id}", get(api_core_wasm))
         .route("/api/games", get(api_games))
-        .route("/api/games/{id}/meta", get(api_game_meta))
         .route("/api/games/{id}/rom", get(api_game_rom))
         .route("/api/plays/{id}", post(api_record_play))
         .route("/api/games/{id}/saves", get(api_list_saves).post(api_upload_save))
@@ -1741,17 +1352,11 @@ async fn main() {
         .route("/api/server/folders", post(api_server_add_folder).delete(api_server_remove_folder))
         .route("/api/server/keys", post(api_server_create_key))
         .route("/api/server/keys/{id}", axum::routing::delete(api_server_revoke_key))
-        .route("/api/meta/creds", post(api_meta_creds))
-        .route("/api/meta/test-igdb", post(api_meta_test_igdb))
-        .route("/api/meta/test-sgdb", post(api_meta_test_sgdb))
-        .route("/api/meta/scrape", post(api_meta_scrape))
-        .route("/api/meta/status", get(api_meta_status))
+        .route("/api/events", get(api_events))
+        .route("/api/meta/ask", post(api_meta_ask))
         .route("/api/settings", get(api_get_settings).put(api_put_settings))
         .route("/api/core-settings/{emulator_id}", get(api_get_core_settings).put(api_put_core_settings))
         .route("/api/hotkeys", get(api_get_hotkeys).put(api_put_hotkeys))
-        .route("/api/stream/capabilities", get(api_stream_capabilities))
-        .route("/api/stream/sessions", get(api_stream_list).post(api_stream_create))
-        .route("/api/stream/sessions/{id}", axum::routing::delete(api_stream_close))
         .route("/api/art/{*key}", get(api_art))
         .route("/", get(serve_index))
         .route("/{*path}", get(serve_static))
@@ -1775,11 +1380,7 @@ mod range_tests {
         assert_eq!(parse_byte_range("bytes=10-12", 10), None);
         assert_eq!(parse_byte_range("bytes=5-2", 10), None);
         assert_eq!(parse_byte_range("bytes=0-1", 0), None);
-        // Huge open-ended range on a 4 GiB disc caps safely at MAX_RANGE_CHUNK.
         let four_gib = 4 * 1024 * 1024 * 1024;
-        assert_eq!(
-            parse_byte_range("bytes=0-", four_gib),
-            Some((0, MAX_RANGE_CHUNK - 1))
-        );
+        assert_eq!(parse_byte_range("bytes=0-", four_gib), Some((0, four_gib - 1)));
     }
 }

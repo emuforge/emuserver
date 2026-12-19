@@ -7,6 +7,25 @@ use serde::Serialize;
 
 use crate::auth::sha256_hex;
 
+/// The kinds of saves.
+pub const KINDS: [&str; 3] = ["battery", "state", "memcard"];
+
+/// A save that is to be kept.
+pub struct NewSave<'a> {
+    /// Whose it is.
+    pub profile_id: &'a str,
+    /// The game's save key.
+    pub game_id: &'a str,
+    /// One of [`KINDS`].
+    pub kind: &'static str,
+    /// What its maker says of it.
+    pub note: &'a str,
+    /// The core that wrote it, or nothing.
+    pub core: &'a str,
+    /// That core's build, or nothing.
+    pub build: &'a str,
+}
+
 /// One immutable save version returned by the API.
 #[derive(Clone, Debug, Serialize)]
 pub struct SaveVersion {
@@ -17,46 +36,48 @@ pub struct SaveVersion {
     pub size: u64,
     pub sha256: String,
     pub created_at: i64,
+    pub core: String,
+    pub build: String,
 }
 
 /// Stores a new immutable save version on disk and records it in SQLite scoped to `profile_id`.
 pub fn store_version(
     conn: &Connection,
     saves_dir: &Path,
-    profile_id: &str,
-    game_id: &str,
-    kind: &str,
-    note: &str,
+    new: &NewSave<'_>,
     bytes: &[u8],
     now_secs: i64,
 ) -> Result<SaveVersion, String> {
-    let safe_kind = match kind {
-        "battery" | "state" | "memcard" => kind,
-        _ => "battery",
-    };
+    let NewSave { profile_id, game_id, kind, note, core, build } = *new;
     let digest = sha256_hex(bytes);
     let game_dir = saves_dir.join(profile_id).join(game_id);
     std::fs::create_dir_all(&game_dir)
         .map_err(|e| format!("create saves dir {}: {e}", game_dir.display()))?;
-    let rel_file = format!("{profile_id}/{game_id}/{safe_kind}-{now_secs}-{}.bin", &digest[..12]);
+    // Each version has a file of its own, also when it is the same as another.
+    let rel_file =
+        format!("{profile_id}/{game_id}/{kind}-{now_secs}-{}.bin", crate::auth::random_hex(6)?);
     let abs_file = saves_dir.join(&rel_file);
     std::fs::write(&abs_file, bytes)
         .map_err(|e| format!("write save {}: {e}", abs_file.display()))?;
     conn.execute(
-        "INSERT INTO saves (profile_id, game_id, kind, note, file, size, sha256, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        params![profile_id, game_id, safe_kind, note, rel_file, bytes.len() as i64, digest, now_secs],
+        "INSERT INTO saves (profile_id, game_id, kind, note, file, size, sha256, created_at, core, build)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            profile_id, game_id, kind, note, rel_file, bytes.len() as i64, digest, now_secs, core, build
+        ],
     )
     .map_err(|e| format!("insert save: {e}"))?;
     let id = conn.last_insert_rowid();
     Ok(SaveVersion {
         id,
         game_id: game_id.to_owned(),
-        kind: safe_kind.to_owned(),
+        kind: kind.to_owned(),
         note: note.to_owned(),
         size: bytes.len() as u64,
         sha256: digest,
         created_at: now_secs,
+        core: core.to_owned(),
+        build: build.to_owned(),
     })
 }
 
@@ -68,7 +89,7 @@ pub fn list_versions(
 ) -> Result<Vec<SaveVersion>, String> {
     let mut stmt = conn
         .prepare(
-            "SELECT id, game_id, kind, note, size, sha256, created_at
+            "SELECT id, game_id, kind, note, size, sha256, created_at, core, build
              FROM saves WHERE COALESCE(profile_id, 'admin') = ?1 AND game_id = ?2 ORDER BY id DESC",
         )
         .map_err(|e| format!("prepare list saves: {e}"))?;
@@ -82,6 +103,8 @@ pub fn list_versions(
                 size: row.get::<_, i64>(4)? as u64,
                 sha256: row.get(5)?,
                 created_at: row.get(6)?,
+                core: row.get(7)?,
+                build: row.get(8)?,
             })
         })
         .map_err(|e| format!("query saves: {e}"))?;
@@ -102,7 +125,7 @@ pub fn read_latest(
 ) -> Option<(SaveVersion, Vec<u8>)> {
     let (meta, rel): (SaveVersion, String) = conn
         .query_row(
-            "SELECT id, game_id, kind, note, size, sha256, created_at, file
+            "SELECT id, game_id, kind, note, size, sha256, created_at, core, build, file
              FROM saves WHERE COALESCE(profile_id, 'admin') = ?1 AND game_id = ?2 AND kind = ?3
              ORDER BY id DESC LIMIT 1",
             params![profile_id, game_id, kind],
@@ -116,8 +139,10 @@ pub fn read_latest(
                         size: row.get::<_, i64>(4)? as u64,
                         sha256: row.get(5)?,
                         created_at: row.get(6)?,
+                        core: row.get(7)?,
+                        build: row.get(8)?,
                     },
-                    row.get(7)?,
+                    row.get(9)?,
                 ))
             },
         )
@@ -136,7 +161,7 @@ pub fn read_version(
 ) -> Option<(SaveVersion, Vec<u8>)> {
     let (meta, rel): (SaveVersion, String) = conn
         .query_row(
-            "SELECT id, game_id, kind, note, size, sha256, created_at, file
+            "SELECT id, game_id, kind, note, size, sha256, created_at, core, build, file
              FROM saves WHERE COALESCE(profile_id, 'admin') = ?1 AND game_id = ?2 AND id = ?3",
             params![profile_id, game_id, version_id],
             |row| {
@@ -149,8 +174,10 @@ pub fn read_version(
                         size: row.get::<_, i64>(4)? as u64,
                         sha256: row.get(5)?,
                         created_at: row.get(6)?,
+                        core: row.get(7)?,
+                        build: row.get(8)?,
                     },
-                    row.get(7)?,
+                    row.get(9)?,
                 ))
             },
         )

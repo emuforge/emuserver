@@ -1,0 +1,356 @@
+//! The server's HTTP interface, against the real program with a library of made-up games.
+
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant};
+
+use frontend::meta::link::{Ask, GameRef, Tell};
+use serde_json::{Value, json};
+
+struct Server {
+    home: tempfile::TempDir,
+    child: Child,
+    url: String,
+    root: String,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn game(file: &Path, what: u8, size: usize) {
+    std::fs::create_dir_all(file.parent().expect("a folder")).expect("a folder");
+    let mut bytes = b"NES\x1a".to_vec();
+    bytes.extend((0..size).map(|at| (at as u8).wrapping_mul(31) ^ what));
+    std::fs::write(file, bytes).expect("a game");
+}
+
+impl Server {
+    fn start() -> Self {
+        let home = tempfile::tempdir().expect("a folder");
+        let at = |name: &str| home.path().join(name);
+        for folder in ["library/nes", "web", "cores", "data"] {
+            std::fs::create_dir_all(at(folder)).expect("a folder");
+        }
+        game(&at("library/nes/One (USA).nes"), 1, 600_000);
+        game(&at("library/nes/Copy of one.nes"), 1, 600_000);
+        game(&at("library/nes/Two.nes"), 2, 4096);
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .expect("a port")
+            .port();
+        let child = Command::new(env!("CARGO_BIN_EXE_emuserver"))
+            .env("EMUSERVER_BIND", format!("127.0.0.1:{port}"))
+            .env("EMUSERVER_DATA_DIR", at("data"))
+            .env("EMUSERVER_ROMS_DIR", at("library"))
+            .env("EMUSERVER_CORES_DIR", at("cores"))
+            .env("EMUSERVER_WEB_DIR", at("web"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("the server");
+        let mut server = Self { home, child, url: format!("http://127.0.0.1:{port}"), root: String::new() };
+        server.wait(|s| ureq::get(format!("{}/api/me", s.url)).call().is_ok());
+        server.root = std::fs::read_to_string(server.home.path().join("data/root_key"))
+            .expect("the root key")
+            .trim()
+            .into();
+        server.wait(|s| {
+            let games = s.get(&s.root, "/api/games");
+            let games = games.1.as_array().cloned().unwrap_or_default();
+            games.len() == 3 && games.iter().all(|g| !g["game"].is_null())
+        });
+        server
+    }
+
+    fn wait(&self, mut done: impl FnMut(&Self) -> bool) {
+        let end = Instant::now() + Duration::from_secs(15);
+        while !done(self) {
+            assert!(Instant::now() < end, "the server did not get there");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn send(&self, key: &str, method: &str, path: &str, body: &[u8]) -> (u16, Value) {
+        let agent: ureq::Agent =
+            ureq::Agent::config_builder().http_status_as_error(false).build().into();
+        let request = ureq::http::Request::builder()
+            .method(method)
+            .uri(format!("{}{path}", self.url))
+            .header(if key.contains('=') { "Cookie" } else { "Authorization" }, if key.contains('=') {
+                key.to_owned()
+            } else {
+                format!("Bearer {key}")
+            })
+            .header("Content-Type", "application/json")
+            .body(body.to_vec())
+            .expect("a request");
+        let mut answer = agent.run(request).expect("an answer");
+        let status = answer.status().as_u16();
+        let text = answer.body_mut().read_to_vec().expect("a body");
+        (status, serde_json::from_slice(&text).unwrap_or(Value::Null))
+    }
+
+    fn get(&self, key: &str, path: &str) -> (u16, Value) {
+        self.send(key, "GET", path, b"")
+    }
+
+    fn post(&self, key: &str, path: &str, body: &Value) -> (u16, Value) {
+        self.send(key, "POST", path, body.to_string().as_bytes())
+    }
+
+    /// A player, and a key of theirs.
+    fn player(&self, name: &str) -> (String, String, String) {
+        let (_, made) = self.post(&self.root, "/api/server/profiles", &json!({ "name": name }));
+        let profile = made["id"].as_str().expect("an id").to_owned();
+        let body = json!({ "name": "phone", "profile_id": profile });
+        let (_, made) = self.post(&self.root, "/api/server/keys", &body);
+        let key = made["key"].as_str().expect("a key").to_owned();
+        (profile, key, made["info"]["id"].as_str().expect("an id").to_owned())
+    }
+
+    fn games(&self, key: &str) -> Vec<Value> {
+        self.get(key, "/api/games").1.as_array().expect("games").clone()
+    }
+
+    fn file(&self, name: &str) -> Value {
+        self.games(&self.root).into_iter().find(|g| g["file"] == name).expect("a game")
+    }
+
+    /// Signs in as a browser does, and gives the cookie.
+    fn sign_in(&self, key: &str) -> String {
+        let answer = ureq::post(format!("{}/api/auth/login", self.url))
+            .header("Content-Type", "application/json")
+            .send(json!({ "key": key }).to_string())
+            .expect("a session");
+        let cookie = answer.headers()["set-cookie"].to_str().expect("text").to_owned();
+        cookie.split(';').next().expect("a cookie").to_owned()
+    }
+
+    /// What somebody is told: their number, and then each event's name and data. The end of the
+    /// events is the end of the channel.
+    fn listen(&self, key: &str) -> (String, Receiver<(String, String)>) {
+        let body = ureq::get(format!("{}/api/events", self.url))
+            .header("Authorization", format!("Bearer {key}"))
+            .call()
+            .expect("events")
+            .into_body()
+            .into_reader();
+        let (send, told) = channel();
+        std::thread::spawn(move || {
+            let mut name = String::new();
+            for line in BufReader::new(body).lines().map_while(Result::ok) {
+                if let Some(event) = line.strip_prefix("event: ") {
+                    name = event.into();
+                } else if let Some(data) = line.strip_prefix("data:") {
+                    if send.send((name.clone(), data.trim_start().into())).is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        let (name, number) = told.recv_timeout(Duration::from_secs(5)).expect("a first event");
+        assert_eq!(name, "hello");
+        (number, told)
+    }
+}
+
+fn next(told: &Receiver<(String, String)>, want: impl Fn(&Tell) -> bool) -> Tell {
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        let left = end.saturating_duration_since(Instant::now());
+        let (name, data) = told.recv_timeout(left).expect("it was not told");
+        if name != "meta" {
+            continue;
+        }
+        let tell: Tell = serde_json::from_str(&data).expect("something to tell");
+        if want(&tell) {
+            return tell;
+        }
+    }
+}
+
+fn files(folder: &Path) -> Vec<PathBuf> {
+    let mut all: Vec<PathBuf> =
+        std::fs::read_dir(folder).expect("a folder").map(|e| e.expect("a file").path()).collect();
+    all.sort();
+    all
+}
+
+#[test]
+fn the_game_folders_are_never_written_to() {
+    let server = Server::start();
+    let (_, kid, _) = server.player("Kid");
+    let folder = server.home.path().join("library/nes");
+    let before = files(&folder);
+    for path in [
+        "/api/games/..%2F..%2F..%2Flibrary%2Fnes/saves?kind=battery",
+        "/api/games/..%2Flibrary%2Fnes/saves",
+        "/api/games/nope/saves",
+    ] {
+        assert_eq!(server.send(&kid, "POST", path, b"x").0, 404, "{path}");
+    }
+    assert_eq!(files(&folder), before);
+    for path in ["/api/art/..%2Froot_key", "/api/art/../root_key", "/..%2Fdata%2Froot_key"] {
+        assert_ne!(server.get(&kid, path).0, 200, "{path}");
+    }
+}
+
+#[test]
+fn saves_are_versions_of_a_game_and_not_of_its_file() {
+    let server = Server::start();
+    let (_, kid, _) = server.player("Kid");
+    let one = server.file("One (USA).nes")["id"].as_str().expect("an id").to_owned();
+    let copy = server.file("Copy of one.nes")["id"].as_str().expect("an id").to_owned();
+    let two = server.file("Two.nes")["id"].as_str().expect("an id").to_owned();
+    let saves = |key: &str, id: &str| {
+        server.get(key, &format!("/api/games/{id}/saves")).1.as_array().expect("saves").clone()
+    };
+    let path = format!("/api/games/{one}/saves?kind=state&note=first&core=nesemu&build=abc123");
+    let (status, first) = server.send(&kid, "POST", &path, b"same");
+    assert_eq!((status, &first["core"], &first["build"]), (201, &json!("nesemu"), &json!("abc123")));
+    let (_, second) = server.send(&kid, "POST", &path, b"same");
+    // The same game in another file has them, and nobody else's do.
+    assert_eq!(saves(&kid, &copy).len(), 2);
+    assert!(saves(&kid, &two).is_empty() && saves(&server.root, &one).is_empty());
+    // To delete one of two that are the same leaves the other one.
+    let gone = format!("/api/games/{one}/saves/{}", first["id"]);
+    assert_eq!(server.send(&kid, "DELETE", &gone, b"").0, 200);
+    let kept = format!("/api/games/{copy}/saves/{}", second["id"]);
+    assert_eq!(server.get(&kid, &kept).0, 200);
+    assert_eq!(server.get(&server.root, &kept).0, 404);
+    // A kind that there is none of is not taken for a battery's.
+    let path = format!("/api/games/{one}/saves?kind=other");
+    assert_eq!(server.send(&kid, "POST", &path, b"x").0, 400);
+}
+
+#[test]
+fn a_devices_key_is_only_a_way_in() {
+    let server = Server::start();
+    let body = json!({ "name": "admin's phone" });
+    let (_, made) = server.post(&server.root, "/api/server/keys", &body);
+    let phone = made["key"].as_str().expect("a key");
+    // As a bearer, and as a session that it opened.
+    for key in [phone, &server.sign_in(phone)] {
+        assert_eq!(server.get(key, "/api/games").0, 200);
+        assert_eq!(server.post(key, "/api/server/keys", &body).0, 403);
+    }
+    let root = server.sign_in(&server.root);
+    assert_eq!(server.post(&root, "/api/server/keys", &body).0, 201);
+    // A key for somebody who is not there is nobody's, and not the admin's.
+    let nobody = json!({ "name": "x", "profile_id": "p_nobody" });
+    assert_ne!(server.post(&server.root, "/api/server/keys", &nobody).0, 201);
+}
+
+#[test]
+fn a_way_in_that_is_gone_is_gone_at_once() {
+    let server = Server::start();
+    let (_, key, key_id) = server.player("Guest");
+    let session = server.sign_in(&key);
+    let (_, told) = server.listen(&key);
+    assert_eq!(server.get(&session, "/api/games").0, 200);
+    let revoked = server.send(&server.root, "DELETE", &format!("/api/server/keys/{key_id}"), b"");
+    assert_eq!(revoked.0, 200);
+    assert_eq!(server.get(&key, "/api/games").0, 401);
+    assert_eq!(server.get(&session, "/api/games").0, 401);
+    while told.recv_timeout(Duration::from_secs(5)).is_ok() {}
+
+    let (profile, key, _) = server.player("Kid");
+    let session = server.sign_in(&key);
+    server.send(&server.root, "DELETE", &format!("/api/server/profiles/{profile}"), b"");
+    assert_eq!(server.get(&session, "/api/games").0, 401);
+    assert_eq!(server.get(&key, "/api/games").0, 401);
+}
+
+#[test]
+fn a_file_comes_whole_and_in_parts() {
+    let server = Server::start();
+    let one = server.file("One (USA).nes");
+    let whole = std::fs::read(server.home.path().join("library/nes/One (USA).nes")).expect("a file");
+    let get = |range: Option<&str>| {
+        let mut request =
+            ureq::get(format!("{}/api/games/{}/rom", server.url, one["id"].as_str().expect("id")))
+                .header("Authorization", format!("Bearer {}", server.root));
+        if let Some(range) = range {
+            request = request.header("Range", range);
+        }
+        let mut answer = request.call().expect("a file");
+        let mut bytes = Vec::new();
+        answer.body_mut().as_reader().read_to_end(&mut bytes).expect("bytes");
+        let length = answer.headers()["content-length"].to_str().expect("text").to_owned();
+        assert_eq!(length, bytes.len().to_string());
+        (answer.status().as_u16(), bytes)
+    };
+    assert_eq!(get(None), (200, whole.clone()));
+    assert_eq!(get(Some("bytes=300000-")), (206, whole[300_000..].to_vec()));
+    assert_eq!(get(Some("bytes=5-9")), (206, whole[5..10].to_vec()));
+    assert_eq!(get(Some("bytes=-7")), (206, whole[whole.len() - 7..].to_vec()));
+}
+
+#[test]
+fn metadata_is_the_admins_to_change_and_everybodys_to_see() {
+    let server = Server::start();
+    let (_, kid, _) = server.player("Kid");
+    let (admin_number, admin) = server.listen(&server.root);
+    let (kid_number, player) = server.listen(&kid);
+    let id = server.file("Two.nes")["game"]["id"].as_str().expect("what it is").to_owned();
+    let game = GameRef { system: "nes".into(), ids: vec![id.clone()] };
+    let ask = |key: &str, number: &str, ask: &Ask| {
+        server.post(key, &format!("/api/meta/ask?client={number}"), &json!([ask])).0
+    };
+    let edit = |title: &str| Ask::Edit {
+        game: game.clone(),
+        edit: frontend::meta::PlayerEdit { title: title.into(), ..Default::default() },
+    };
+    // A player's is refused, and they are told why.
+    assert_eq!(ask(&kid, &kid_number, &edit("Mine")), 202);
+    let said = next(&player, |t| matches!(t, Tell::Notice { .. }));
+    assert!(matches!(said, Tell::Notice { text } if text.contains("admin")));
+    // Nobody asks with another's number.
+    assert_eq!(ask(&kid, &admin_number, &edit("Mine")), 409);
+    // The admin's is kept, and both are told.
+    assert_eq!(ask(&server.root, &admin_number, &edit("The Second")), 202);
+    for told in [&admin, &player] {
+        let Tell::Facts { game, facts, .. } = next(told, |t| matches!(t, Tell::Facts { .. })) else {
+            unreachable!()
+        };
+        assert_eq!(game.ids, [id.clone()]);
+        assert_eq!(facts.title.expect("a title").value, "The Second");
+    }
+    // A player sees what is known.
+    assert_eq!(ask(&kid, &kid_number, &Ask::Cached { games: vec![game.clone()] }), 202);
+    let Tell::Facts { facts, .. } = next(&player, |t| matches!(t, Tell::Facts { .. })) else {
+        unreachable!()
+    };
+    assert_eq!(facts.title.expect("a title").value, "The Second");
+    // A search for a game that the server does not have ends, too.
+    let search = Ask::Search {
+        game: GameRef { system: "nes".into(), ids: vec!["unknown".into()] },
+        query: "x".into(),
+        provider: frontend::meta::ProviderChoice::RegVault,
+    };
+    assert_eq!(ask(&server.root, &admin_number, &search), 202);
+    next(&admin, |t| matches!(t, Tell::Search { result: Err(_), .. }));
+}
+
+#[test]
+fn a_new_game_is_told_of() {
+    let server = Server::start();
+    let (_, told) = server.listen(&server.root);
+    game(&server.home.path().join("library/nes/Three.nes"), 3, 4096);
+    let (status, answer) = server.post(&server.root, "/api/library/rescan", &json!({}));
+    assert_eq!((status, &answer["games"]), (200, &json!(4)));
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        let left = end.saturating_duration_since(Instant::now());
+        let (name, _) = told.recv_timeout(left).expect("it was not told");
+        if name == "library" && !server.file("Three.nes")["game"].is_null() {
+            return;
+        }
+    }
+}

@@ -76,7 +76,7 @@ pub struct AuthIdentity {
     pub profile_id: String,
     pub profile_name: String,
     pub is_admin: bool,
-    #[allow(dead_code)]
+    /// The device key that they came in with, also for a session that one opened.
     pub key_id: Option<String>,
     pub session_token: Option<String>,
 }
@@ -86,15 +86,16 @@ pub fn create_session(
     conn: &Connection,
     profile_id: &str,
     is_admin: bool,
+    key_id: Option<&str>,
     now_secs: i64,
 ) -> Result<String, String> {
     let token = random_hex(32)?;
     let hash = sha256_hex(token.as_bytes());
     let expires = now_secs + 60 * 60 * 24 * 30;
     conn.execute(
-        "INSERT INTO sessions (token_hash, user_name, profile_id, is_admin, created_at, expires_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![hash, profile_id, profile_id, i64::from(is_admin), now_secs, expires],
+        "INSERT INTO sessions (token_hash, user_name, profile_id, is_admin, created_at, expires_at, key_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![hash, profile_id, profile_id, i64::from(is_admin), now_secs, expires, key_id],
     )
     .map_err(|e| format!("insert session: {e}"))?;
     Ok(token)
@@ -119,12 +120,17 @@ pub fn delete_session(conn: &Connection, token: &str) {
 /// Resolves a valid session cookie into its [`AuthIdentity`].
 pub fn session_identity(conn: &Connection, token: &str, now_secs: i64) -> Option<AuthIdentity> {
     let hash = sha256_hex(token.as_bytes());
-    let (profile_id, is_admin): (String, i64) = conn
+    // A session ends with its profile, and with the key that opened it.
+    let (profile_id, is_admin, key_id): (String, i64, Option<String>) = conn
         .query_row(
-            "SELECT COALESCE(profile_id, 'admin'), COALESCE(is_admin, 1)
-             FROM sessions WHERE token_hash = ?1 AND expires_at > ?2",
+            "SELECT s.profile_id, s.is_admin, s.key_id
+             FROM sessions s JOIN profiles p ON p.id = s.profile_id
+             LEFT JOIN api_keys k ON k.id = s.key_id
+             WHERE s.token_hash = ?1 AND s.expires_at > ?2
+               AND (s.key_id IS NULL
+                    OR (k.revoked = 0 AND (k.expires_at IS NULL OR k.expires_at > ?2)))",
             params![hash, now_secs],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .ok()?;
     let profile_name = crate::admin::profile_name(conn, &profile_id);
@@ -132,7 +138,7 @@ pub fn session_identity(conn: &Connection, token: &str, now_secs: i64) -> Option
         profile_id,
         profile_name,
         is_admin: is_admin != 0,
-        key_id: None,
+        key_id,
         session_token: Some(token.to_owned()),
     })
 }

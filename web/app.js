@@ -262,22 +262,83 @@ async function refreshLibrary() {
   requestDraw();
 }
 
-async function pollScrapeStatus() {
-  clearInterval(scrapePollTimer);
-  scrapePollTimer = setInterval(async () => {
-    try {
-      const st = await apiJson("/api/meta/status");
-      await refreshServerInfo();
-      if (!st.progress || !st.progress.active) {
-        clearInterval(scrapePollTimer);
-        scrapePollTimer = null;
-        await refreshLibrary();
-      }
-    } catch {
-      clearInterval(scrapePollTimer);
-      scrapePollTimer = null;
+// --- What happens on the server, as it does, and what the frontend asks of its metadata worker ---
+
+let events = null;
+let clientNumber = null;
+let asksToSend = Promise.resolve();
+let libraryTimer = null;
+
+function connectEvents() {
+  events?.close();
+  clientNumber = null;
+  events = new EventSource("/api/events");
+  events.addEventListener("hello", (e) => {
+    const again = clientNumber !== null;
+    clientNumber = e.data;
+    ui.ef_meta_connected();
+    // The list may have changed while nobody was told.
+    if (again) refreshLibrary().catch(() => {});
+    sendAsks();
+  });
+  events.addEventListener("meta", (e) => {
+    const sb = writeUtf8(e.data);
+    if (!ui.ef_meta_tell(sb.ptr, sb.len)) console.warn("[emuserver] not understood:", e.data.slice(0, 200));
+    sb.free();
+  });
+  events.addEventListener("library", () => {
+    clearTimeout(libraryTimer);
+    libraryTimer = setTimeout(() => refreshLibrary().catch(() => {}), 100);
+  });
+  events.onerror = () => {
+    // The browser connects again by itself, unless the server refused.
+    if (events?.readyState === EventSource.CLOSED) {
+      clientNumber = null;
+      fetch("/api/me", { credentials: "same-origin" })
+        .then((r) => r.json())
+        .then((me) => (me.authenticated ? setTimeout(connectEvents, 3000) : showLogin()))
+        .catch(() => setTimeout(connectEvents, 3000));
     }
-  }, 1500);
+  };
+}
+
+// What is asked before there is a connection is asked again by the frontend when there is one.
+function sendAsks() {
+  if (clientNumber === null) return;
+  const len = ui.ef_meta_take_asks();
+  if (!len) return;
+  const body = readOutBytes(len);
+  const client = clientNumber;
+  asksToSend = asksToSend.then(async () => {
+    try {
+      const res = await fetch(`/api/meta/ask?client=${client}`, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body,
+      });
+      if (res.status === 401) showLogin();
+      else if (res.status === 409 && client === clientNumber) connectEvents();
+      else if (!res.ok) toast(`The server did not take that (${res.status})`);
+    } catch {
+      // Without the server there is no event stream either: it asks again when that is back.
+    }
+  });
+}
+
+function pickOwnArt() {
+  const input = document.createElement("input");
+  input.type = "file";
+  input.accept = "image/png,image/jpeg,image/webp";
+  input.addEventListener("change", async () => {
+    const file = input.files?.[0];
+    if (!file) return;
+    const sb = writeBytes(new Uint8Array(await file.arrayBuffer()));
+    ui.ef_own_art(sb.ptr, sb.len);
+    sb.free();
+    requestDraw();
+  });
+  input.click();
 }
 
 async function dispatchFrontAction(raw) {
@@ -422,70 +483,6 @@ async function dispatchFrontAction(raw) {
   } else if (msg.action === "server_revoke_key") {
     await apiJson(`/api/server/keys/${encodeURIComponent(msg.id)}`, { method: "DELETE" });
     await refreshServerInfo();
-  } else if (msg.action === "scrape") {
-    await apiJson("/api/meta/scrape", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ system: msg.system || null }),
-    });
-    await refreshServerInfo();
-    pollScrapeStatus();
-  } else if (msg.action === "save_creds") {
-    await apiJson("/api/meta/creds", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        igdb_id: msg.igdb_id,
-        igdb_secret: msg.igdb_secret,
-        sgdb_key: msg.sgdb_key,
-      }),
-    });
-    await refreshServerInfo();
-  } else if (msg.action === "test_igdb") {
-    try {
-      const res = await apiJson("/api/meta/test-igdb", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          client_id: msg.client_id || "",
-          client_secret: msg.client_secret || "",
-        }),
-      });
-      const pb = writeUtf8("igdb");
-      const mb = writeUtf8(res.message || (res.ok ? "Connected" : "Failed"));
-      ui.ef_apply_meta_test(pb.ptr, pb.len, res.ok ? 1 : 0, mb.ptr, mb.len);
-      pb.free();
-      mb.free();
-      requestDraw();
-    } catch (e) {
-      const pb = writeUtf8("igdb");
-      const mb = writeUtf8(String(e.message || e));
-      ui.ef_apply_meta_test(pb.ptr, pb.len, 0, mb.ptr, mb.len);
-      pb.free();
-      mb.free();
-      requestDraw();
-    }
-  } else if (msg.action === "test_sgdb") {
-    try {
-      const res = await apiJson("/api/meta/test-sgdb", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ api_key: msg.api_key || "" }),
-      });
-      const pb = writeUtf8("sgdb");
-      const mb = writeUtf8(res.message || (res.ok ? "Connected" : "Failed"));
-      ui.ef_apply_meta_test(pb.ptr, pb.len, res.ok ? 1 : 0, mb.ptr, mb.len);
-      pb.free();
-      mb.free();
-      requestDraw();
-    } catch (e) {
-      const pb = writeUtf8("sgdb");
-      const mb = writeUtf8(String(e.message || e));
-      ui.ef_apply_meta_test(pb.ptr, pb.len, 0, mb.ptr, mb.len);
-      pb.free();
-      mb.free();
-      requestDraw();
-    }
   } else if (msg.action === "server_signout") {
     await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" });
     lastCreatedKey = null;
@@ -493,6 +490,9 @@ async function dispatchFrontAction(raw) {
     lastCreatedBrowserUrl = null;
     lastCreatedKeyName = null;
     lastCreatedKeyProfile = null;
+    events?.close();
+    events = null;
+    clientNumber = null;
     showLogin();
   }
 }
@@ -619,10 +619,14 @@ async function syncDirtyState() {
   if (ui.ef_take_rescan()) {
     apiJson("/api/library/rescan", { method: "POST" }).then(refreshLibrary).catch(() => {});
   }
+  sendAsks();
+  if (ui.ef_take_wants_art_file()) pickOwnArt();
+  const whole = ui.ef_take_fullscreen();
+  if (whole) applyAppSetting("fullscreen", whole === 2);
   const aLen = ui.ef_take_action();
   if (aLen > 0) {
     const list = readOutJson(aLen) || [];
-    for (const raw of list) dispatchFrontAction(raw);
+    for (const raw of list) dispatchFrontAction(raw).catch((e) => toast(e.message));
   }
   const pLen = ui.ef_pause_take_actions();
   if (pLen > 0) {
@@ -900,13 +904,20 @@ function loop() {
   requestAnimationFrame(loop);
 }
 
+function typeText(text) {
+  const tb = writeUtf8(text);
+  ui.ef_text(tb.ptr, tb.len);
+  tb.free();
+  requestDraw();
+}
+
 function mapUiKey(e) {
   switch (e.code) {
     case "ArrowUp": case "KeyW": return BTN.Up;
     case "ArrowDown": case "KeyS": return BTN.Down;
     case "ArrowLeft": case "KeyA": return BTN.Left;
     case "ArrowRight": case "KeyD": return BTN.Right;
-    case "Enter": case "KeyZ": return BTN.South;
+    case "Enter": case "NumpadEnter": case "KeyZ": return BTN.South;
     case "Escape": case "Backspace": case "KeyX": return BTN.East;
     case "KeyC": return BTN.West;
     case "KeyV": return BTN.North;
@@ -1028,25 +1039,41 @@ function attachInputListeners() {
       requestDraw();
       return;
     }
+    // While text is typed, the keys are the app's own: Backspace deletes, and Ctrl+Backspace or
+    // Ctrl+U deletes it all. What is pasted comes as an event of its own.
     if (!isPaused && ui.ef_typing()) {
-      if (e.key.length === 1 && !e.ctrlKey && !e.metaKey) {
+      const held = e.ctrlKey || e.metaKey;
+      if (held && (e.code === "KeyV" || e.code === "Insert")) return;
+      if (e.shiftKey && e.code === "Insert") return;
+      let text = null;
+      if (held && (e.code === "Backspace" || e.code === "KeyU")) text = "\x15";
+      else if (e.code === "Backspace") text = "\x08";
+      else if (!held && !e.altKey && e.key.length === 1) text = e.key;
+      if (text !== null) {
         e.preventDefault();
-        const tb = writeUtf8(e.key);
-        ui.ef_text(tb.ptr, tb.len);
-        tb.free();
-        requestDraw();
-        return;
-      }
-      if (!["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Enter", "Escape", "Backspace", "Tab"].includes(e.code)) {
+        typeText(text);
         return;
       }
     }
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
     const btn = mapUiKey(e);
     if (btn !== null) {
       e.preventDefault();
+      if (e.repeat && btn > BTN.Right && (btn < BTN.L1 || btn > BTN.R2)) return;
       ui.ef_press(btn);
       requestDraw();
     }
+  });
+
+  window.addEventListener("paste", (e) => {
+    const text = e.clipboardData?.getData("text/plain");
+    if (!text || !ui || isPaused || e.target === keyInput || e.target === promptInput || !ui.ef_typing()) return;
+    e.preventDefault();
+    typeText(text);
+  });
+
+  document.addEventListener("fullscreenchange", () => {
+    ui?.ef_fullscreen_changed(document.fullscreenElement ? 1 : 0);
   });
 
   window.addEventListener("keyup", (e) => {
@@ -1205,7 +1232,7 @@ async function uploadSave(gameId, kind, bytes, note = "auto") {
   if (!bytes || !bytes.byteLength) return;
   try {
     const res = await fetch(
-      `/api/games/${encodeURIComponent(gameId)}/saves?kind=${encodeURIComponent(kind)}&note=${encodeURIComponent(note)}`,
+      `/api/games/${encodeURIComponent(gameId)}/saves?kind=${encodeURIComponent(kind)}&note=${encodeURIComponent(note)}&core=${encodeURIComponent(coreHello?.emulator?.id || activeGame?.emulator_id || "")}&build=${encodeURIComponent(coreHello?.emulator?.commit || coreHello?.emulator?.version || "")}`,
       {
         method: "POST",
         credentials: "same-origin",
@@ -1416,6 +1443,7 @@ function exitGame(errText = "") {
 async function bootFrontend() {
   if (started) {
     await refreshLibrary();
+    connectEvents();
     hideLogin();
     return;
   }
@@ -1453,6 +1481,7 @@ async function bootFrontend() {
     // ignore missing settings
   }
   await refreshLibrary();
+  connectEvents();
   hideLogin();
   requestDraw();
   loop();
@@ -1480,6 +1509,13 @@ loginForm.addEventListener("submit", async (e) => {
 });
 
 window.__emuserverCache = { getCacheStats, clearAllCaches, fetchRomBlockCached };
+
+// For tests: what is on the screen, by name.
+window.__emuserver = {
+  inspect: () => (ui ? readOutJson(ui.ef_inspect()) : null),
+  connected: () => clientNumber !== null,
+  playing: () => (activeGame ? { ...activeGame, core: coreHello?.emulator || null } : null),
+};
 
 (async () => {
   try {

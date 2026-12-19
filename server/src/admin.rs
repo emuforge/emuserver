@@ -1,7 +1,8 @@
 //! Admin endpoints for read-only ROM folders, pairing/application keys (`efk_...`), and
 //! real server-side metadata scraping powered by `frontend::meta::Meta`.
 
-use std::path::{Path, PathBuf};
+use std::collections::HashMap;
+use std::path::PathBuf;
 
 use rusqlite::{Connection, params};
 use serde::Serialize;
@@ -66,7 +67,10 @@ pub fn init_tables(conn: &Connection, now_secs: i64) -> Result<(), String> {
         "ALTER TABLE api_keys ADD COLUMN expires_at INTEGER",
         "ALTER TABLE sessions ADD COLUMN profile_id TEXT NOT NULL DEFAULT 'admin'",
         "ALTER TABLE sessions ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 1",
+        "ALTER TABLE sessions ADD COLUMN key_id TEXT",
         "ALTER TABLE saves ADD COLUMN profile_id TEXT NOT NULL DEFAULT 'admin'",
+        "ALTER TABLE saves ADD COLUMN core TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE saves ADD COLUMN build TEXT NOT NULL DEFAULT ''",
     ] {
         let _ = conn.execute(sql, []);
     }
@@ -83,7 +87,7 @@ pub fn init_tables(conn: &Connection, now_secs: i64) -> Result<(), String> {
         "INSERT OR IGNORE INTO profiles (id, name, is_admin, created_at) VALUES ('admin', 'Admin', 1, ?1)",
         params![now_secs],
     );
-    Ok(())
+    keep_by_game(conn).map_err(|e| format!("the saves of an older version: {e}"))
 }
 
 /// Lists all profiles (`admin` first, then by creation time).
@@ -143,6 +147,7 @@ pub fn delete_profile(conn: &Connection, id: &str) -> bool {
         return false;
     }
     let _ = conn.execute("UPDATE api_keys SET revoked = 1 WHERE profile_id = ?1", params![id]);
+    let _ = conn.execute("DELETE FROM sessions WHERE profile_id = ?1", params![id]);
     conn.execute("DELETE FROM profiles WHERE id = ?1 AND is_admin = 0", params![id])
         .map_or(false, |n| n > 0)
 }
@@ -212,7 +217,10 @@ pub fn create_key(
 ) -> Result<(ApiKeyInfo, String), String> {
     let clean_name = name.trim();
     let label = if clean_name.is_empty() { "Client Key" } else { clean_name };
-    let prof_id = if profile_role(conn, profile_id).is_some() { profile_id } else { "admin" };
+    if profile_role(conn, profile_id).is_none() {
+        return Err("there is no such profile".into());
+    }
+    let prof_id = profile_id;
     let prof_name = profile_name(conn, prof_id);
     let expires_at = expires_days.filter(|&d| d > 0).map(|d| now_secs + d * 86_400);
     let id = random_hex(6)?;
@@ -313,7 +321,7 @@ pub fn verify_api_key(
         "UPDATE api_keys SET last_used = ?1 WHERE id = ?2",
         params![now_secs, id],
     );
-    let (prof_name, is_admin) = profile_role(conn, &profile_id).unwrap_or_else(|| ("Admin".into(), profile_id == "admin"));
+    let (prof_name, is_admin) = profile_role(conn, &profile_id)?;
     Some(crate::auth::AuthIdentity {
         profile_id,
         profile_name: prof_name,
@@ -338,140 +346,80 @@ pub fn record_play(conn: &Connection, profile_id: &str, game_id: &str, now_secs:
     .unwrap_or((1, now_secs))
 }
 
-/// Applies per-profile `plays` and `last_played` values onto a list of games.
-pub fn enrich_play_history(conn: &Connection, profile_id: &str, games: &mut [crate::scan::GameRecord]) {
-    let Ok(mut stmt) = conn.prepare(
-        "SELECT game_id, plays, last_played FROM play_history WHERE profile_id = ?1",
-    ) else {
-        return;
+/// How often a person played each game, and when they last did, by the games' save keys.
+pub fn play_history(conn: &Connection, profile_id: &str) -> HashMap<String, (u32, i64)> {
+    let mut all = HashMap::new();
+    let Ok(mut stmt) = conn
+        .prepare("SELECT game_id, plays, last_played FROM play_history WHERE profile_id = ?1")
+    else {
+        return all;
     };
-    let Ok(rows) = stmt.query_map(params![profile_id], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u32, r.get::<_, i64>(2)?))
-    }) else {
-        return;
-    };
-    let mut by_id = std::collections::HashMap::new();
-    for (gid, plays, last) in rows.flatten() {
-        by_id.insert(gid, (plays, last));
+    if let Ok(rows) = stmt.query_map(params![profile_id], |r| {
+        Ok((r.get::<_, String>(0)?, (r.get::<_, i64>(1)? as u32, r.get::<_, i64>(2)?)))
+    }) {
+        all.extend(rows.flatten());
     }
-    for g in games.iter_mut() {
-        if let Some(&(plays, last)) = by_id.get(&g.id) {
-            g.plays = plays;
-            g.played = Some(last);
-        }
-    }
+    all
 }
 
-/// Returns all full `meta_records` JSON rows matching `(system, meta_id)` for `/api/games/{id}/meta`.
-pub fn load_game_meta_records(data_dir: &Path, system: &str, meta_id: &str) -> Vec<frontend::meta::Record> {
-    let db_path = data_dir.join("library.sqlite");
-    if !db_path.is_file() {
-        return Vec::new();
+/// Saves and plays were kept by the place of a game's file. They go on by what the game is, which
+/// the table of games of that time still knows.
+fn keep_by_game(conn: &Connection) -> rusqlite::Result<()> {
+    let old = conn.prepare("SELECT id, system, meta_id FROM games");
+    let Ok(mut old) = old else { return Ok(()) };
+    let games: Vec<(String, String)> = old
+        .query_map([], |r| {
+            let (id, system, game): (String, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?);
+            Ok((id, format!("{system}-{game}")))
+        })?
+        .flatten()
+        .collect();
+    drop(old);
+    let change = conn.unchecked_transaction()?;
+    for (id, key) in games {
+        change.execute("UPDATE saves SET game_id = ?2 WHERE game_id = ?1", params![id, key])?;
+        change.execute(
+            "INSERT INTO play_history (profile_id, game_id, plays, last_played)
+             SELECT profile_id, ?2, plays, last_played FROM play_history WHERE game_id = ?1
+             ON CONFLICT(profile_id, game_id) DO UPDATE
+                 SET plays = plays + excluded.plays,
+                     last_played = MAX(last_played, excluded.last_played)",
+            params![id, key],
+        )?;
+        change.execute("DELETE FROM play_history WHERE game_id = ?1", params![id])?;
     }
-    let Ok(conn) = Connection::open(&db_path) else { return Vec::new() };
-    let Ok(mut stmt) = conn.prepare(
-        "SELECT r.record
-         FROM meta_matches m
-         JOIN meta_records r ON r.provider = m.provider AND r.key = m.key
-         WHERE LOWER(m.system) = LOWER(?1) AND LOWER(m.game) = LOWER(?2) AND m.key IS NOT NULL",
-    ) else {
-        return Vec::new();
-    };
-    let Ok(rows) = stmt.query_map(params![system, meta_id], |r| r.get::<_, String>(0)) else {
-        return Vec::new();
-    };
-    rows.flatten()
-        .filter_map(|raw| serde_json::from_str::<frontend::meta::Record>(&raw).ok())
-        .collect()
+    change.execute("DROP TABLE games", [])?;
+    change.commit()
 }
 
-/// Loads cached metadata & artwork from `frontend`'s real `library.sqlite` cache if present.
-pub fn enrich_from_meta_db(data_dir: &Path, games: &mut [crate::scan::GameRecord]) {
-    let db_path = data_dir.join("library.sqlite");
-    if !db_path.is_file() {
-        return;
-    }
-    let Ok(conn) = Connection::open(&db_path) else { return };
-    // Map downloaded image URLs -> cached filenames inside <data_dir>/pictures/.
-    let mut pic_files: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    if let Ok(mut stmt) = conn.prepare("SELECT url, file FROM meta_pictures WHERE file IS NOT NULL")
-        && let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-    {
-        for (url, file) in rows.flatten() {
-            pic_files.insert(url, file);
-        }
-    }
-    // Load matched records keyed by (system, game).
-    let Ok(mut stmt) = conn.prepare(
-        "SELECT m.system, m.game, r.record
-         FROM meta_matches m
-         JOIN meta_records r ON r.provider = m.provider AND r.key = m.key
-         WHERE m.key IS NOT NULL",
-    ) else {
-        return;
-    };
-    let Ok(rows) = stmt.query_map([], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-        ))
-    }) else {
-        return;
-    };
-    let mut by_key: std::collections::HashMap<(String, String), Vec<frontend::meta::Record>> =
-        std::collections::HashMap::new();
-    for (sys, game_id, raw) in rows.flatten() {
-        if let Ok(rec) = serde_json::from_str::<frontend::meta::Record>(&raw) {
-            by_key.entry((sys.to_ascii_lowercase(), game_id.to_ascii_lowercase())).or_default().push(rec);
-        }
-    }
-    for game in games.iter_mut() {
-        let primary_key = (game.system.to_ascii_lowercase(), game.meta_id.to_ascii_lowercase());
-        let fallback_key = (game.system.to_ascii_lowercase(), game.id.to_ascii_lowercase());
-        let Some(recs) = by_key.get(&primary_key).or_else(|| by_key.get(&fallback_key)) else {
-            continue;
-        };
-        for rec in recs {
-            if game.description.is_none() {
-                game.description = rec
-                    .descriptions
-                    .get("en")
-                    .or_else(|| rec.descriptions.values().next())
-                    .cloned();
-            }
-            if game.year.is_none() {
-                game.year = rec.year.map(|y| y.to_string());
-            }
-            if game.developer.is_none() {
-                game.developer = rec.developer.clone();
-            }
-            if game.genre.is_none() && !rec.genres.is_empty() {
-                game.genre = Some(rec.genres.join(", "));
-            }
-            for p in &rec.pictures {
-                let Some(file) = pic_files.get(&p.url) else { continue };
-                match p.kind {
-                    frontend::meta::record::Kind::BoxFront | frontend::meta::record::Kind::Grid
-                        if game.box_art.is_none() =>
-                    {
-                        game.box_art = Some(file.clone());
-                    }
-                    frontend::meta::record::Kind::Hero
-                    | frontend::meta::record::Kind::Fanart
-                        if game.hero.is_none() =>
-                    {
-                        game.hero = Some(file.clone());
-                    }
-                    frontend::meta::record::Kind::Logo
-                    | frontend::meta::record::Kind::Wheel
-                        if game.logo.is_none() =>
-                    {
-                        game.logo = Some(file.clone());
-                    }
-                    _ => {}
-                }
-            }
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saves_that_were_kept_by_place_go_on_by_game() {
+        let conn = Connection::open_in_memory().expect("a database");
+        conn.execute_batch(
+            "CREATE TABLE sessions (token_hash TEXT PRIMARY KEY, user_name TEXT NOT NULL,
+                 created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);
+             CREATE TABLE games (id TEXT PRIMARY KEY, system TEXT, meta_id TEXT);
+             CREATE TABLE saves (id INTEGER PRIMARY KEY, game_id TEXT NOT NULL);
+             INSERT INTO games VALUES ('one', 'nes', 'abc'), ('two', 'nes', 'abc');
+             INSERT INTO saves (game_id) VALUES ('one'), ('two'), ('other');
+             CREATE TABLE play_history (profile_id TEXT NOT NULL, game_id TEXT NOT NULL,
+                 plays INTEGER NOT NULL DEFAULT 0, last_played INTEGER NOT NULL DEFAULT 0,
+                 PRIMARY KEY (profile_id, game_id));
+             INSERT INTO play_history VALUES ('admin', 'one', 2, 10), ('admin', 'two', 3, 7);",
+        )
+        .expect("the old tables");
+        init_tables(&conn, 1).expect("the new ones");
+        init_tables(&conn, 2).expect("a second start");
+        let mut kept = conn.prepare("SELECT game_id FROM saves ORDER BY id").expect("saves");
+        let kept: Vec<String> =
+            kept.query_map([], |r| r.get(0)).expect("saves").flatten().collect();
+        assert_eq!(kept, ["nes-abc", "nes-abc", "other"]);
+        let played = play_history(&conn, "admin");
+        assert_eq!(played.len(), 1);
+        assert_eq!(played["nes-abc"], (5, 10));
     }
 }

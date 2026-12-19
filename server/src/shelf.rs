@@ -1,0 +1,272 @@
+//! **The games of the server**: the frontend's own library ([`frontend::library::Library`]) over
+//! the server's read-only folders, on a thread of its own. Requests read what it last listed, and
+//! never wait for a scan.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, PoisonError, RwLock};
+use std::time::{Duration, Instant};
+
+use forge_app::standalone::Waker;
+use frontend::SYSTEMS;
+use frontend::library::{Entry, Library};
+use frontend::meta::link::GameRef;
+use frontend::meta::{Game, Version};
+use frontend::places;
+use sha1::{Digest, Sha1};
+use tokio::sync::oneshot;
+
+/// How long the list waits for more of what is being found out, while games are identified.
+const GATHER: Duration = Duration::from_secs(1);
+
+/// A list of the games, which does not change.
+#[derive(Default)]
+pub struct List {
+    /// Each game's file, and what the server knows it by.
+    pub games: Vec<(String, Entry)>,
+    /// How many games are being identified, and how many of them are done.
+    pub working: (usize, usize),
+    by_file: HashMap<String, usize>,
+    by_game: HashMap<(usize, String), usize>,
+}
+
+impl List {
+    fn of(library: &Library) -> Self {
+        let games: Vec<(String, Entry)> =
+            library.games.iter().map(|entry| (file_id(&entry.path), entry.clone())).collect();
+        let by_file = games.iter().enumerate().map(|(at, (id, _))| (id.clone(), at)).collect();
+        let by_game = games
+            .iter()
+            .enumerate()
+            .filter_map(|(at, (_, e))| Some(((e.system, e.identity.as_ref()?.id.clone()), at)))
+            .collect();
+        Self { games, working: library.working, by_file, by_game }
+    }
+
+    /// The game whose file has this id.
+    pub fn file(&self, id: &str) -> Option<&Entry> {
+        self.by_file.get(id).map(|&at| &self.games[at].1)
+    }
+
+    /// The games that a front end means, as the metadata worker is asked about them. Only what
+    /// the server found out about its own files counts.
+    pub fn find(&self, game: &GameRef) -> Option<Game> {
+        let system = frontend::system(&game.system)?;
+        let versions: Vec<Version> = game
+            .ids
+            .iter()
+            .filter_map(|id| self.by_game.get(&(system, id.clone())))
+            .filter_map(|&at| Version::of(&self.games[at].1))
+            .collect();
+        (!versions.is_empty()).then_some(Game { versions })
+    }
+}
+
+/// What a person's saves of a game are kept by: what the game is, so that they stay with it when
+/// its file is moved or renamed. A file that nothing is known of has only its place.
+pub fn save_key(id: &str, entry: &Entry) -> String {
+    let game = entry.identity.as_ref().map_or_else(|| format!("file-{id}"), |i| i.id.clone());
+    let safe = |c: char| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c } else { '_' };
+    format!("{}-{}", SYSTEMS[entry.system].folder, game.chars().map(safe).collect::<String>())
+}
+
+/// What a file is known by: its path, so that a game is the same one after a restart.
+fn file_id(path: &Path) -> String {
+    let digest = Sha1::digest(path.as_os_str().as_encoded_bytes());
+    digest.iter().take(10).map(|b| format!("{b:02x}")).collect()
+}
+
+enum Job {
+    /// List these folders again, and say when they are listed.
+    Scan(Vec<PathBuf>, Option<oneshot::Sender<Result<usize, String>>>),
+    /// A game was identified.
+    Found,
+}
+
+/// See the module.
+pub struct Shelf {
+    list: Arc<RwLock<Arc<List>>>,
+    jobs: Sender<Job>,
+}
+
+impl Shelf {
+    /// Opens the library in `file` and starts to list the folders. `changed` is called after each
+    /// new list.
+    pub fn open(file: &Path, roots: Vec<PathBuf>, changed: impl Fn() + Send + 'static) -> Result<Self, String> {
+        let library = Library::open(file, &[])?;
+        let list = Arc::new(RwLock::new(Arc::new(List::default())));
+        let (jobs, todo) = channel();
+        let (to_list, wake) = (list.clone(), jobs.clone());
+        std::thread::Builder::new()
+            .name("shelf".into())
+            .spawn(move || run(library, &todo, wake, &to_list, &changed))
+            .map_err(|e| e.to_string())?;
+        let shelf = Self { list, jobs };
+        let _ = shelf.jobs.send(Job::Scan(roots, None));
+        Ok(shelf)
+    }
+
+    /// The games, as they were last listed.
+    pub fn list(&self) -> Arc<List> {
+        self.list.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Lists the folders again, and says how many games there are.
+    pub async fn scan(&self, roots: Vec<PathBuf>) -> Result<usize, String> {
+        let (done, told) = oneshot::channel();
+        self.jobs.send(Job::Scan(roots, Some(done))).map_err(|e| e.to_string())?;
+        told.await.map_err(|e| e.to_string())?
+    }
+}
+
+/// The folders of games under the admin's: each system's in it, or itself if it is a system's.
+fn folders(roots: &[PathBuf]) -> Vec<(usize, PathBuf)> {
+    let mut all = Vec::new();
+    for root in roots {
+        let own = root
+            .file_name()
+            .and_then(|name| places::match_system_folder(name.to_str()?))
+            .and_then(frontend::system)
+            .map(|system| (system, root.clone()));
+        let inside = places::discover_in_root(root);
+        // A folder "NES" with a folder "fds" in it is the NES's, with all that is in it.
+        for found in own.map_or(inside, |own| vec![own]) {
+            if !all.contains(&found) {
+                all.push(found);
+            }
+        }
+    }
+    all
+}
+
+fn run(
+    mut library: Library,
+    jobs: &Receiver<Job>,
+    wake: Sender<Job>,
+    list: &RwLock<Arc<List>>,
+    changed: &dyn Fn(),
+) {
+    library.set_waker(Waker::from_fn(move || {
+        let _ = wake.send(Job::Found);
+    }));
+    let mut listed = Instant::now();
+    let mut waiting = false;
+    loop {
+        let job = if waiting {
+            match jobs.recv_timeout(GATHER.saturating_sub(listed.elapsed())) {
+                Ok(job) => Some(job),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        } else {
+            match jobs.recv() {
+                Ok(job) => Some(job),
+                Err(_) => return,
+            }
+        };
+        let mut done = None;
+        match job {
+            Some(Job::Scan(roots, tell)) => {
+                let result = library.rescan(&folders(&roots));
+                done = tell.map(|tell| (tell, result.map(|()| library.games.len())));
+            }
+            Some(Job::Found) => {
+                // The last one is listed at once.
+                let more = library.take_found() && library.working.1 < library.working.0;
+                waiting = waiting || more;
+                if more && listed.elapsed() < GATHER {
+                    continue;
+                }
+            }
+            None => {}
+        }
+        waiting = false;
+        *list.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(List::of(&library));
+        listed = Instant::now();
+        changed();
+        if let Some((tell, result)) = done {
+            let _ = tell.send(result);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn nes(folder: &Path, name: &str, what: u8) {
+        std::fs::create_dir_all(folder).expect("a folder");
+        let mut file = b"NES\x1a".to_vec();
+        file.resize(16 + 64, what);
+        std::fs::write(folder.join(name), file).expect("a game");
+    }
+
+    async fn known(shelf: &Shelf, count: usize) -> Arc<List> {
+        for _ in 0..400 {
+            let list = shelf.list();
+            if list.games.len() == count && list.games.iter().all(|(_, e)| e.identity.is_some()) {
+                return list;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the games were not identified");
+    }
+
+    #[tokio::test]
+    async fn saves_stay_with_a_game_whatever_its_file_is_called() {
+        let home = tempfile::tempdir().expect("a folder");
+        let root = home.path().join("library");
+        nes(&root.join("Nintendo - Nintendo Entertainment System (Headered)"), "One.nes", 1);
+        nes(&root.join("nes"), "Another name.nes", 1);
+        nes(&root.join("nes"), "Two.nes", 2);
+        let file = home.path().join("library.sqlite");
+        let shelf = Shelf::open(&file, vec![root.clone()], || {}).expect("a library");
+        let list = known(&shelf, 3).await;
+        let key = |name: &str| {
+            let (id, entry) =
+                list.games.iter().find(|(_, e)| e.path.ends_with(name)).expect("a game");
+            save_key(id, entry)
+        };
+        assert_eq!(key("One.nes"), key("Another name.nes"));
+        assert_ne!(key("One.nes"), key("Two.nes"));
+        // The same files have the same ids after a restart.
+        let again = Shelf::open(&file, vec![root], || {}).expect("a library");
+        let ids = |list: &Arc<List>| list.games.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&known(&again, 3).await), ids(&list));
+    }
+
+    #[tokio::test]
+    async fn a_system_folder_is_a_library_of_its_own() {
+        let home = tempfile::tempdir().expect("a folder");
+        let root = home.path().join("roms").join("nes");
+        nes(&root.join("fds"), "Disk.nes", 3);
+        nes(&root, "One.nes", 1);
+        let file = home.path().join("library.sqlite");
+        let shelf = Shelf::open(&file, Vec::new(), || {}).expect("a library");
+        assert_eq!(shelf.scan(vec![root.clone()]).await, Ok(2));
+        assert_eq!(shelf.scan(vec![root.clone(), root]).await, Ok(2));
+        assert_eq!(shelf.scan(Vec::new()).await, Ok(0));
+    }
+
+    #[tokio::test]
+    async fn only_the_servers_own_games_are_asked_about() {
+        let home = tempfile::tempdir().expect("a folder");
+        nes(&home.path().join("nes"), "One.nes", 1);
+        let file = home.path().join("library.sqlite");
+        let shelf = Shelf::open(&file, vec![home.path().into()], || {}).expect("a library");
+        let list = known(&shelf, 1).await;
+        let id = list.games[0].1.identity.clone().expect("what it is").id;
+        let ask = |system: &str, ids: &[&str]| {
+            let ids = ids.iter().map(|id| (*id).to_owned()).collect();
+            list.find(&GameRef { system: system.into(), ids })
+        };
+        let found = ask("nes", &["unknown", &id]).expect("a game");
+        assert_eq!(found.versions.len(), 1);
+        // The server's own hashes go to the providers.
+        assert!(found.versions[0].identity.file.is_some());
+        assert!(ask("snes", &[&id]).is_none());
+        assert!(ask("nowhere", &[&id]).is_none());
+        assert!(ask("nes", &["unknown"]).is_none());
+    }
+}
