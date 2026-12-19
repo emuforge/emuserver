@@ -6,7 +6,7 @@
 |---|---|
 | `server/` | The program: the library, people and keys, saves, metadata, and the files of the page. |
 | `web-ui/` | The frontend's screens as WebAssembly, for the page. |
-| `web/` | The page around them: input, the cores' workers, sound and pictures. |
+| `web/` | The page around them: input, the cores' workers, sound and pictures. `tools/icons.sh` makes `web/icons/` from the logo. |
 | `root/`, `Dockerfile`, `Dockerfile.aarch64` | The container. |
 | `tools/` | Building, packaging and checks. |
 

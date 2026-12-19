@@ -1118,6 +1118,7 @@ window.addEventListener("popstate", () => {
   if (!promptOverlay.classList.contains("hidden")) promptCancel.click();
   else if (activeGame && !isPaused && !isLoading) exitGame();
   else ui.ef_back();
+  keepBack();
   requestDraw();
 });
 
@@ -1198,6 +1199,8 @@ function attachInputListeners() {
 
   window.addEventListener("keydown", (e) => {
     if (!loginOverlay.classList.contains("hidden") || !promptOverlay.classList.contains("hidden")) return;
+    // The browser's own Back and Forward.
+    if (e.altKey && (e.code === "ArrowLeft" || e.code === "ArrowRight")) return;
     if (activeGame && !isLoading && ui) {
       const cb = writeUtf8(e.code);
       const hkLen = ui.ef_hotkey_for_key(cb.ptr, cb.len, e.altKey ? 1 : 0);
@@ -1562,10 +1565,32 @@ async function coreOf(req) {
   return null;
 }
 
+// The page's title and icon are the game's and its emulator's while one runs.
+const pageIcon = document.getElementById("page-icon");
+const ownPage = { title: document.title, icon: pageIcon.href };
+const iconsOfCores = new Map();
+
+function iconOf(emulator) {
+  if (!iconsOfCores.has(emulator)) {
+    const id = writeUtf8(emulator);
+    const length = ui.ef_emulator_icon(id.ptr, id.len);
+    id.free();
+    const picture = length ? new Blob([readOutBytes(length).slice()], { type: "image/png" }) : null;
+    iconsOfCores.set(emulator, picture ? URL.createObjectURL(picture) : ownPage.icon);
+  }
+  return iconsOfCores.get(emulator);
+}
+
+function showInTab(game) {
+  document.title = game?.title || ownPage.title;
+  pageIcon.href = game ? iconOf(game.emulator_id) : ownPage.icon;
+}
+
 async function startGame(req) {
   // What is saved from here on is one save, however often it is written.
   playSession = Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, "0")).join("");
   activeGame = req;
+  showInTab(req);
   coreAspect = 0;
   squareAspect = 0;
   coreHello = null;
@@ -1700,6 +1725,7 @@ function exitGame(errText = "") {
     gainNode = null;
   }
   activeGame = null;
+  showInTab(null);
   isPaused = false;
   isLoading = false;
   fastForward = false;

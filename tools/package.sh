@@ -23,7 +23,7 @@ stage=$(mktemp -d)
 trap 'rm -rf "${stage:?}"' EXIT
 mkdir -p "$stage/emuserver/web" dist
 cp "$target/release/emuserver" COPYING README.md "$stage/emuserver/"
-cp web/*.js web/*.html ../forge/crates/forge-wasm/js/emuforge-wasm.mjs "$stage/emuserver/web/"
+cp -r web/icons web/*.js web/*.html web/*.webmanifest ../forge/crates/forge-wasm/js/emuforge-wasm.mjs "$stage/emuserver/web/"
 page="$target/wasm32-unknown-unknown/release/emuserver_web.wasm"
 if command -v wasm-opt > /dev/null; then
   wasm-opt -O3 --enable-simd --enable-bulk-memory --enable-sign-ext --enable-mutable-globals \

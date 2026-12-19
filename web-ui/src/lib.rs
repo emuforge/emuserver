@@ -767,6 +767,17 @@ pub extern "C" fn ef_set_dark(dark: u32) {
     });
 }
 
+/// The icon (PNG) of an emulator, by its id: its length, or 0.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_emulator_icon(ptr: *const u8, len: usize) -> usize {
+    let id = read_str(ptr, len);
+    let icon = frontend::SYSTEMS.iter().find(|s| s.emulator_id() == Some(id)).and_then(|s| s.icon_png());
+    with_state(|st| {
+        st.out_buf = icon.unwrap_or_default();
+        st.out_buf.len()
+    })
+}
+
 /// A QR code as a picture (PNG) to send to somebody, from `{"text", "name", "browser"}`: its length,
 /// or 0.
 #[unsafe(no_mangle)]

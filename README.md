@@ -60,6 +60,12 @@ of its own in there. The games are only read, and `:ro` makes sure of it.
 Put it in place of the one in `/config/ssl`, as `cert.pem` (with its chain) and `cert.key`. It is used
 within a minute, and after it is renewed too.
 
+### Install it as an app
+
+The page can be installed from the browser's menu (**Install**, or **Add to Home Screen**), and then
+has its own window and icon. Chrome and Edge offer that only where they trust the certificate, so it
+takes one of your own or a reverse proxy with one.
+
 ### Reverse proxies
 
 A proxy that does not check the certificate can be given `https://emuserver:8443`.
