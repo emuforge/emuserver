@@ -27,7 +27,7 @@ use tokio_util::io::ReaderStream;
 
 use frontend::library::Entry;
 use frontend::meta::link::{Ask, Audience, Desk};
-use frontend::remote::RemoteGame;
+use frontend::remote::{RemoteGame, SavedGame};
 
 struct StderrLogger;
 
@@ -673,20 +673,85 @@ async fn send_file(path: &Path, headers: &HeaderMap) -> Response {
 #[derive(Deserialize)]
 struct SaveQuery {
     kind: Option<String>,
+    /// Which memory card: 1 or 2.
+    slot: Option<u32>,
     note: Option<String>,
+    /// The device that it is from, by its own name. Without one, it is the name of its key.
+    device: Option<String>,
     /// The core that wrote it, and its build.
     core: Option<String>,
     build: Option<String>,
+    /// The time of play that it is from.
+    session: Option<String>,
+    /// When it was written, if that was not now.
+    at: Option<i64>,
+    /// `false`: it is kept, and the one in use stays.
+    use_it: Option<bool>,
 }
 
-fn save_kind(q: &SaveQuery) -> Result<&'static str, Response> {
-    let named = q.kind.as_deref().unwrap_or("battery");
-    saves::KINDS.into_iter().find(|kind| *kind == named).ok_or_else(|| {
-        let error = format!("unknown kind of save: {named}");
-        (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": error }))).into_response()
-    })
+impl SaveQuery {
+    fn kind(&self) -> Result<&'static str, Response> {
+        let named = self.kind.as_deref().unwrap_or("battery");
+        saves::KINDS.into_iter().find(|kind| *kind == named).ok_or_else(|| {
+            let error = format!("unknown kind of save: {named}");
+            (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": error }))).into_response()
+        })
+    }
+
+    /// What the saves that are meant are kept by: the game's key, or a memory card's.
+    async fn key(&self, state: &AppState, file: &str) -> Result<String, Response> {
+        if self.kind.as_deref() != Some("memcard") {
+            return save_key(state, file).await;
+        }
+        let list = state.shelf.list();
+        let entry = list.file(file).ok_or_else(|| not_found("game not found"))?;
+        Ok(shelf::card_key(entry, self.slot.unwrap_or(1).clamp(1, 8)))
+    }
 }
 
+fn failed(error: String) -> Response {
+    (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": error }))).into_response()
+}
+
+/// `GET /api/saves`: all of a person's saves, by game.
+async fn api_all_saves(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let ident = match check_auth(&state, &headers) {
+        Ok(i) => i,
+        Err(resp) => return resp,
+    };
+    let all = match saves::all(&state.db(), &ident.profile_id) {
+        Ok(all) => all,
+        Err(e) => return failed(e),
+    };
+    let list = state.shelf.list();
+    let games: std::collections::HashMap<String, (&String, &Entry)> =
+        list.games.iter().map(|(id, entry)| (shelf::save_key(id, entry), (id, entry))).collect();
+    let mut found: Vec<SavedGame> = all
+        .into_iter()
+        .map(|(key, saves)| {
+            let system = key.split('-').next().unwrap_or_default().to_owned();
+            let label = frontend::system(&system).map_or("", |at| frontend::SYSTEMS[at].label);
+            let card = key.split_once("-card").and_then(|(_, slot)| slot.parse::<u32>().ok());
+            let game = games.get(&key);
+            let name = match (game, card) {
+                (Some((_, entry)), _) => entry.name(),
+                (None, Some(slot)) => format!("{label}: memory card {slot}"),
+                (None, None) => "A game that is not here any more".into(),
+            };
+            // A card is seen through any game of its system.
+            let file = game.map(|(id, _)| (*id).clone()).or_else(|| {
+                card?;
+                let of = |e: &Entry| frontend::SYSTEMS[e.system].folder == system;
+                list.games.iter().find(|(_, e)| of(e)).map(|(id, _)| id.clone())
+            });
+            SavedGame { file, system, name, saves }
+        })
+        .collect();
+    found.sort_by_key(|game| std::cmp::Reverse(game.saves.iter().map(|s| s.at).max()));
+    Json(found).into_response()
+}
+
+/// `GET /api/games/{id}/saves`: a person's saves of a game, and of its system's memory cards.
 async fn api_list_saves(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -696,24 +761,25 @@ async fn api_list_saves(
         Ok(i) => i,
         Err(resp) => return resp,
     };
-    let id = match save_key(&state, &id).await {
+    let key = match save_key(&state, &id).await {
         Ok(key) => key,
         Err(resp) => return resp,
     };
-    let res = {
-        let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        saves::list_versions(&db, &ident.profile_id, &id)
-    };
-    match res {
-        Ok(list) => Json(list).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e })),
-        )
-            .into_response(),
+    let games = state.shelf.list();
+    let cards = games.file(&id).map(|entry| [1, 2].map(|slot| shelf::card_key(entry, slot)));
+    let db = state.db();
+    let mut all = Vec::new();
+    for key in std::iter::once(key).chain(cards.into_iter().flatten()) {
+        match saves::list(&db, &ident.profile_id, &key) {
+            Ok(list) => all.extend(list),
+            Err(e) => return failed(e),
+        }
     }
+    Json(all).into_response()
 }
 
+/// `GET /api/games/{id}/saves/latest`: the save in use, and what is known of it in a header. With
+/// `HEAD`, only that.
 async fn api_save_latest(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -724,50 +790,51 @@ async fn api_save_latest(
         Ok(i) => i,
         Err(resp) => return resp,
     };
-    let id = match save_key(&state, &id).await {
-        Ok(key) => key,
-        Err(resp) => return resp,
+    let (kind, key) = match (q.kind(), q.key(&state, &id).await) {
+        (Ok(kind), Ok(key)) => (kind, key),
+        (Err(resp), _) | (_, Err(resp)) => return resp,
     };
-    let kind = match save_kind(&q) {
-        Ok(kind) => kind,
-        Err(resp) => return resp,
-    };
-    let found = {
-        let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        saves::read_latest(&db, &state.saves_dir, &ident.profile_id, &id, kind)
-    };
-    let Some((meta, bytes)) = found else {
+    let db = state.db();
+    let Some((save, bytes)) = saves::in_use(&db, &ident.profile_id, &key, kind).and_then(|save| {
+        let bytes = saves::bytes(&db, &state.saves_dir, &ident.profile_id, save.id)?;
+        Some((save, bytes))
+    }) else {
         return StatusCode::NO_CONTENT.into_response();
     };
     let mut resp = (StatusCode::OK, bytes).into_response();
     let h = resp.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
-    if let Ok(v) = HeaderValue::from_str(&meta.id.to_string()) {
-        h.insert(header::HeaderName::from_static("x-save-version"), v);
+    let about = serde_json::to_string(&save).unwrap_or_default();
+    // A header is ASCII, and JSON can say any letter in it.
+    let about: String = about
+        .chars()
+        .flat_map(|c| {
+            let mut units = [0; 2];
+            if c.is_ascii() {
+                vec![c.to_string()]
+            } else {
+                c.encode_utf16(&mut units).iter().map(|u| format!("\\u{u:04x}")).collect()
+            }
+        })
+        .collect();
+    if let Ok(v) = HeaderValue::from_str(&about) {
+        h.insert(header::HeaderName::from_static("x-save"), v);
     }
     resp
 }
 
+/// `GET /api/saves/{id}`: a save's bytes.
 async fn api_save_version(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((id, version_id)): AxumPath<(String, i64)>,
+    AxumPath(id): AxumPath<i64>,
 ) -> Response {
     let ident = match check_auth(&state, &headers) {
         Ok(i) => i,
         Err(resp) => return resp,
     };
-    let id = match save_key(&state, &id).await {
-        Ok(key) => key,
-        Err(resp) => return resp,
-    };
-    let found = {
-        let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        saves::read_version(&db, &state.saves_dir, &ident.profile_id, &id, version_id)
-    };
-    let Some((_, bytes)) = found else {
-        return (StatusCode::NOT_FOUND, "save version not found").into_response();
-    };
+    let found = saves::bytes(&state.db(), &state.saves_dir, &ident.profile_id, id);
+    let Some(bytes) = found else { return not_found("there is no such save") };
     let mut resp = (StatusCode::OK, bytes).into_response();
     resp.headers_mut()
         .insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
@@ -785,63 +852,73 @@ async fn api_upload_save(
         Ok(i) => i,
         Err(resp) => return resp,
     };
-    let id = match save_key(&state, &id).await {
-        Ok(key) => key,
-        Err(resp) => return resp,
+    let (kind, key) = match (q.kind(), q.key(&state, &id).await) {
+        (Ok(kind), Ok(key)) => (kind, key),
+        (Err(resp), _) | (_, Err(resp)) => return resp,
     };
-    let kind = match save_kind(&q) {
-        Ok(kind) => kind,
-        Err(resp) => return resp,
+    let db = state.db();
+    let named = ident.key_id.as_deref().and_then(|key| admin::key_name(&db, key));
+    let device: String = q
+        .device
+        .clone()
+        .filter(|device| !device.trim().is_empty())
+        .or(named)
+        .unwrap_or_else(|| "Browser".into())
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(60)
+        .collect();
+    let now = now_secs();
+    let new = saves::NewSave {
+        profile: &ident.profile_id,
+        game: &key,
+        kind,
+        note: q.note.as_deref().unwrap_or(""),
+        device: &device,
+        core: q.core.as_deref().unwrap_or(""),
+        build: q.build.as_deref().unwrap_or(""),
+        session: q.session.as_deref().unwrap_or(""),
+        // A device whose clock is ahead does not have the last word for ever.
+        at: q.at.unwrap_or(now).min(now),
+        use_it: q.use_it.unwrap_or(true),
     };
-    let note = q.note.as_deref().unwrap_or("");
-    let res = {
-        let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        saves::store_version(
-            &db,
-            &state.saves_dir,
-            &saves::NewSave {
-                profile_id: &ident.profile_id,
-                game_id: &id,
-                kind,
-                note,
-                core: q.core.as_deref().unwrap_or(""),
-                build: q.build.as_deref().unwrap_or(""),
-            },
-            &body,
-            now_secs(),
-        )
-    };
-    match res {
-        Ok(ver) => (StatusCode::CREATED, Json(ver)).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e })),
-        )
-            .into_response(),
+    match saves::keep(&db, &state.saves_dir, &new, &body) {
+        Ok(save) => (StatusCode::CREATED, Json(save)).into_response(),
+        Err(e) => failed(e),
     }
 }
 
-async fn api_delete_save(
+/// `POST /api/saves/{id}/use`: every device plays on with this save.
+async fn api_use_save(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((id, version_id)): AxumPath<(String, i64)>,
+    AxumPath(id): AxumPath<i64>,
 ) -> Response {
     let ident = match check_auth(&state, &headers) {
         Ok(i) => i,
         Err(resp) => return resp,
     };
-    let id = match save_key(&state, &id).await {
-        Ok(key) => key,
-        Err(resp) => return resp,
-    };
-    let ok = {
-        let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        saves::delete_version(&db, &state.saves_dir, &ident.profile_id, &id, version_id)
-    };
-    if ok {
+    if saves::take_into_use(&state.db(), &ident.profile_id, id) {
         Json(serde_json::json!({ "ok": true })).into_response()
     } else {
-        (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "not found" }))).into_response()
+        not_found("there is no such save")
+    }
+}
+
+/// `DELETE /api/saves/{id}`.
+async fn api_delete_save(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<i64>,
+) -> Response {
+    let ident = match check_auth(&state, &headers) {
+        Ok(i) => i,
+        Err(resp) => return resp,
+    };
+    if saves::delete(&state.db(), &state.saves_dir, &ident.profile_id, id) {
+        Json(serde_json::json!({ "ok": true })).into_response()
+    } else {
+        not_found("there is no such save")
     }
 }
 
@@ -1372,7 +1449,9 @@ async fn main() {
         .route("/api/plays/{id}", post(api_record_play))
         .route("/api/games/{id}/saves", get(api_list_saves).post(api_upload_save))
         .route("/api/games/{id}/saves/latest", get(api_save_latest))
-        .route("/api/games/{id}/saves/{version_id}", get(api_save_version).delete(api_delete_save))
+        .route("/api/saves", get(api_all_saves))
+        .route("/api/saves/{id}", get(api_save_version).delete(api_delete_save))
+        .route("/api/saves/{id}/use", post(api_use_save))
         .route("/api/library/rescan", post(api_rescan))
         .route("/api/server/info", get(api_server_info))
         .route("/api/server/profiles", get(api_server_list_profiles).post(api_server_create_profile))

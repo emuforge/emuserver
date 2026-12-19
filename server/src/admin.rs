@@ -69,8 +69,6 @@ pub fn init_tables(conn: &Connection, now_secs: i64) -> Result<(), String> {
         "ALTER TABLE sessions ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 1",
         "ALTER TABLE sessions ADD COLUMN key_id TEXT",
         "ALTER TABLE saves ADD COLUMN profile_id TEXT NOT NULL DEFAULT 'admin'",
-        "ALTER TABLE saves ADD COLUMN core TEXT NOT NULL DEFAULT ''",
-        "ALTER TABLE saves ADD COLUMN build TEXT NOT NULL DEFAULT ''",
     ] {
         let _ = conn.execute(sql, []);
     }
@@ -87,7 +85,9 @@ pub fn init_tables(conn: &Connection, now_secs: i64) -> Result<(), String> {
         "INSERT OR IGNORE INTO profiles (id, name, is_admin, created_at) VALUES ('admin', 'Admin', 1, ?1)",
         params![now_secs],
     );
-    keep_by_game(conn).map_err(|e| format!("the saves of an older version: {e}"))
+    keep_by_game(conn)
+        .and_then(|()| crate::saves::init(conn))
+        .map_err(|e| format!("the saves of an older version: {e}"))
 }
 
 /// Lists all profiles (`admin` first, then by creation time).
@@ -293,6 +293,11 @@ pub fn revoke_key(conn: &Connection, id: &str) -> bool {
         .map_or(false, |n| n > 0)
 }
 
+/// The name that a key was given, such as of the device that has it.
+pub fn key_name(conn: &Connection, id: &str) -> Option<String> {
+    conn.query_row("SELECT name FROM api_keys WHERE id = ?1", params![id], |r| r.get(0)).ok()
+}
+
 /// Verifies an `efk_<id>_<secret>` bearer token, enforcing revocation & expiry, and updates `last_used`.
 pub fn verify_api_key(
     conn: &Connection,
@@ -403,7 +408,8 @@ mod tests {
             "CREATE TABLE sessions (token_hash TEXT PRIMARY KEY, user_name TEXT NOT NULL,
                  created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);
              CREATE TABLE games (id TEXT PRIMARY KEY, system TEXT, meta_id TEXT);
-             CREATE TABLE saves (id INTEGER PRIMARY KEY, game_id TEXT NOT NULL);
+             CREATE TABLE saves (id INTEGER PRIMARY KEY, game_id TEXT NOT NULL,
+                 kind TEXT NOT NULL DEFAULT 'battery');
              INSERT INTO games VALUES ('one', 'nes', 'abc'), ('two', 'nes', 'abc');
              INSERT INTO saves (game_id) VALUES ('one'), ('two'), ('other');
              CREATE TABLE play_history (profile_id TEXT NOT NULL, game_id TEXT NOT NULL,

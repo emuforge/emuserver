@@ -13,7 +13,8 @@ use frontend::home::Home;
 use frontend::library::Library;
 use frontend::meta::Meta;
 use frontend::meta::link::{Ask, GameRef, Tell};
-use frontend::server_client::ServerClient;
+use frontend::server_client::{NewSave, ServerClient};
+use frontend::server_saves::GameSaves;
 use frontend::server_sync;
 use frontend::settings::Settings;
 use serde_json::{Value, json};
@@ -212,31 +213,102 @@ fn the_game_folders_are_never_written_to() {
 }
 
 #[test]
-fn saves_are_versions_of_a_game_and_not_of_its_file() {
+fn saves_are_of_a_game_and_not_of_its_file() {
     let server = Server::start();
     let (_, kid, _) = server.player("Kid");
-    let one = server.file("One (USA).nes")["id"].as_str().expect("an id").to_owned();
-    let copy = server.file("Copy of one.nes")["id"].as_str().expect("an id").to_owned();
-    let two = server.file("Two.nes")["id"].as_str().expect("an id").to_owned();
-    let saves = |key: &str, id: &str| {
-        server.get(key, &format!("/api/games/{id}/saves")).1.as_array().expect("saves").clone()
+    let id = |name: &str| server.file(name)["id"].as_str().expect("an id").to_owned();
+    let (one, copy, two) = (id("One (USA).nes"), id("Copy of one.nes"), id("Two.nes"));
+    let (client, admin) =
+        (ServerClient::new(&server.url, &kid), ServerClient::new(&server.url, &server.root));
+    let new = NewSave {
+        kind: "battery",
+        slot: 1,
+        note: "",
+        device: "Kid's PC \u{2013} \u{1f3ae}",
+        core: "nesemu",
+        build: "abc",
+        session: "one",
+        at: 100,
+        use_it: true,
     };
-    let path = format!("/api/games/{one}/saves?kind=state&note=first&core=nesemu&build=abc123");
-    let (status, first) = server.send(&kid, "POST", &path, b"same");
-    assert_eq!((status, &first["core"], &first["build"]), (201, &json!("nesemu"), &json!("abc123")));
-    let (_, second) = server.send(&kid, "POST", &path, b"same");
-    // The same game in another file has them, and nobody else's do.
-    assert_eq!(saves(&kid, &copy).len(), 2);
-    assert!(saves(&kid, &two).is_empty() && saves(&server.root, &one).is_empty());
-    // To delete one of two that are the same leaves the other one.
-    let gone = format!("/api/games/{one}/saves/{}", first["id"]);
-    assert_eq!(server.send(&kid, "DELETE", &gone, b"").0, 200);
-    let kept = format!("/api/games/{copy}/saves/{}", second["id"]);
-    assert_eq!(server.get(&kid, &kept).0, 200);
-    assert_eq!(server.get(&server.root, &kept).0, 404);
+    let first = client.bring_save(&one, &new, b"1").expect("kept");
+    let second =
+        client.bring_save(&one, &NewSave { session: "two", at: 200, ..new }, b"2").expect("kept");
+    // The same game in another file goes on with it, and nobody else's does.
+    let (used, bytes) = client.save_in_use(&copy, "battery", 1).expect("an answer").expect("one");
+    assert_eq!((used.id, used.at, bytes.as_slice()), (second.id, 200, &b"2"[..]));
+    assert_eq!((used.device.as_str(), used.core.as_str()), (new.device, "nesemu"));
+    assert!(client.saves(&two).expect("saves").is_empty());
+    assert!(admin.saves(&one).expect("saves").is_empty());
+    // Another one is taken into use, by the one whose it is.
+    assert!(admin.use_save(first.id).is_err() && admin.save_bytes(first.id).is_err());
+    client.use_save(first.id).expect("in use");
+    let list = client.saves(&one).expect("saves");
+    assert_eq!(list.iter().map(|s| (s.id, s.in_use)).collect::<Vec<_>>(), [(first.id, true), (second.id, false)]);
+    assert!(admin.delete_save(first.id).is_err());
+    client.delete_save(first.id).expect("deleted");
+    assert_eq!(client.save_in_use(&one, "battery", 1).expect("an answer").expect("one").0.id, second.id);
+    let all = client.all_saves().expect("saves");
+    assert_eq!((all.len(), all[0].system.as_str(), all[0].saves.len()), (1, "nes", 1));
+    assert!(all[0].file == Some(one.clone()) || all[0].file == Some(copy));
     // A kind that there is none of is not taken for a battery's.
     let path = format!("/api/games/{one}/saves?kind=other");
     assert_eq!(server.send(&kid, "POST", &path, b"x").0, 400);
+}
+
+#[test]
+fn a_save_goes_from_device_to_device() {
+    let server = Server::start();
+    let client = ServerClient::new(&server.url, &server.root);
+    let file = server.file("Two.nes");
+    let game = file["game"]["id"].as_str().expect("what it is").to_owned();
+    let id = file["id"].as_str().expect("an id").to_owned();
+    let home = tempfile::tempdir().expect("a folder");
+    let device = |name: &str| {
+        let core = home.path().join(name).join("nesemu");
+        let saves = GameSaves::new(
+            client.clone(),
+            home.path().join(name),
+            "srv-1".into(),
+            (id.clone(), "nes".into(), game.clone()),
+            ("nesemu".into(), "1".into(), core.clone()),
+        );
+        (saves, core.join(format!("saves/{game}.sav")))
+    };
+    let play = |(saves, file): &(GameSaves, PathBuf), then: &[u8]| {
+        saves.before().expect("the save comes");
+        let had = std::fs::read(file).ok();
+        std::fs::create_dir_all(file.parent().expect("a folder")).expect("a folder");
+        std::fs::write(file, then).expect("a save");
+        saves.after().expect("the save goes");
+        had
+    };
+    let (pc, deck) = (device("pc"), device("deck"));
+    assert_eq!(play(&pc, b"level 1"), None);
+    assert_eq!(play(&deck, b"level 2").as_deref(), Some(&b"level 1"[..]));
+    assert_eq!(play(&device("pc"), b"level 3").as_deref(), Some(&b"level 2"[..]));
+    // To go back to another one is for every device.
+    let old = client.saves(&id).expect("saves").into_iter().last().expect("the first one");
+    client.use_save(old.id).expect("in use");
+    let deck = device("deck");
+    assert_eq!(play(&deck, b"level 1 b").as_deref(), Some(&b"level 1"[..]));
+    // What was played away from the server is kept, also when another device was later.
+    let later = std::time::SystemTime::now() - Duration::from_secs(3600);
+    std::fs::write(&deck.1, b"away").expect("a save");
+    std::fs::File::options().write(true).open(&deck.1).expect("a file").set_modified(later).expect("a time");
+    play(&device("pc"), b"level 4");
+    assert_eq!(play(&device("deck"), b"level 5").as_deref(), Some(&b"level 4"[..]));
+    let kept: Vec<Vec<u8>> = client
+        .saves(&id)
+        .expect("saves")
+        .iter()
+        .map(|save| client.save_bytes(save.id).expect("bytes"))
+        .collect();
+    assert_eq!(kept[0], b"level 5", "the one in use is the first");
+    for save in [&b"level 1"[..], b"level 2", b"level 3", b"level 1 b", b"away", b"level 4"] {
+        assert!(kept.iter().any(|k| k == save), "{save:?} is lost");
+    }
+    assert_eq!(kept.len(), 7);
 }
 
 #[test]

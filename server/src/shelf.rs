@@ -73,6 +73,11 @@ pub fn save_key(id: &str, entry: &Entry) -> String {
     format!("{}-{}", SYSTEMS[entry.system].folder, game.chars().map(safe).collect::<String>())
 }
 
+/// What a person's memory card of a system is kept by: it goes from game to game.
+pub fn card_key(entry: &Entry, slot: u32) -> String {
+    format!("{}-card{slot}", SYSTEMS[entry.system].folder)
+}
+
 /// What a file is known by: its path, so that a game is the same one after a restart.
 fn file_id(path: &Path) -> String {
     let digest = Sha1::digest(path.as_os_str().as_encoded_bytes());

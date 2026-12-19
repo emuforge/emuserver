@@ -167,17 +167,6 @@ fn server_client_roundtrip_against_live_emuserver() {
     admin.put_core_settings("gbemu", &cs).expect("put_core_settings");
     assert_eq!(admin.get_core_settings("gbemu").expect("get_core_settings"), cs);
 
-    // 5. Saves (initially none -> Ok(None)) + upload + list + latest + delete.
-    assert_eq!(admin.latest_save(&game.id, "state").expect("latest empty"), None);
-    let saved = admin.upload_save(&game.id, "state", "slot-0", b"STATE_V1").expect("upload_save");
-    assert_eq!(saved.kind, "state");
-    assert_eq!(saved.note, "slot-0");
-    assert_eq!(admin.latest_save(&game.id, "state").expect("latest").as_deref(), Some(&b"STATE_V1"[..]));
-    let saves = admin.list_saves(&game.id).expect("list_saves");
-    assert_eq!(saves.len(), 1);
-    admin.delete_save(&game.id, saved.id).expect("delete_save");
-    assert!(admin.list_saves(&game.id).expect("list_saves after delete").is_empty());
-
     // 6. Play history.
     admin.record_play(&game.id).expect("record_play");
     let games_after = admin.list_games().expect("list_games after play");
