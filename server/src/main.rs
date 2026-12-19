@@ -24,6 +24,24 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
+struct StderrLogger;
+
+impl log::Log for StderrLogger {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.level() <= log::Level::Info
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if self.enabled(record.metadata()) {
+            eprintln!("[{} {}] {}", record.level(), record.target(), record.args());
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+static LOGGER: StderrLogger = StderrLogger;
+
 struct AppState {
     db: Mutex<Connection>,
     root_key_hash: String,
@@ -65,6 +83,16 @@ struct CatalogGame {
     logo: Option<String>,
 }
 
+fn canonical_catalog_sys(raw: &str) -> String {
+    match raw.to_ascii_lowercase().as_str() {
+        "pce" | "tg16" | "turbografx16" | "pcecd" => "pcengine".into(),
+        "gg" | "gamegear" | "mastersystem" | "ms" => "sms".into(),
+        "ws" | "wsc" | "wonderswancolor" => "wonderswan".into(),
+        "sg" | "sc3000" => "sg1000".into(),
+        other => other.to_owned(),
+    }
+}
+
 fn enrich_from_catalogs(roms_dirs: &[PathBuf], games: &mut [scan::GameRecord]) {
     let mut by_key: std::collections::HashMap<(String, String), CatalogGame> =
         std::collections::HashMap::new();
@@ -79,24 +107,37 @@ fn enrich_from_catalogs(roms_dirs: &[PathBuf], games: &mut [scan::GameRecord]) {
                 .unwrap_or_default()
                 .to_string_lossy()
                 .to_ascii_lowercase();
-            by_key.insert((g.system.to_ascii_lowercase(), fname), g);
+            by_key.insert((canonical_catalog_sys(&g.system), fname), g);
         }
     }
     for game in games.iter_mut() {
-        let key = (game.system.to_ascii_lowercase(), game.filename.to_ascii_lowercase());
+        let key = (canonical_catalog_sys(&game.system), game.filename.to_ascii_lowercase());
         if let Some(cat) = by_key.get(&key) {
-            if let Some(t) = &cat.title {
-                game.title = t.clone();
+            // Only fill fields not already provided by the user's real scraped `library.sqlite`.
+            if game.description.is_none() {
+                if let Some(t) = &cat.title {
+                    game.title = t.clone();
+                }
+                game.description = cat.description.clone();
             }
-            game.description = cat.description.clone();
-            game.year = cat.year.map(|y| y.to_string());
-            game.developer = cat.developer.clone();
-            if !cat.genres.is_empty() {
+            if game.year.is_none() {
+                game.year = cat.year.map(|y| y.to_string());
+            }
+            if game.developer.is_none() {
+                game.developer = cat.developer.clone();
+            }
+            if game.genre.is_none() && !cat.genres.is_empty() {
                 game.genre = Some(cat.genres.join(", "));
             }
-            game.box_art = cat.cover.as_deref().map(|p| p.trim_start_matches("art/").to_owned());
-            game.hero = cat.hero.as_deref().map(|p| p.trim_start_matches("art/").to_owned());
-            game.logo = cat.logo.as_deref().map(|p| p.trim_start_matches("art/").to_owned());
+            if game.box_art.is_none() {
+                game.box_art = cat.cover.as_deref().map(|p| p.trim_start_matches("art/").to_owned());
+            }
+            if game.hero.is_none() {
+                game.hero = cat.hero.as_deref().map(|p| p.trim_start_matches("art/").to_owned());
+            }
+            if game.logo.is_none() {
+                game.logo = cat.logo.as_deref().map(|p| p.trim_start_matches("art/").to_owned());
+            }
         }
     }
 }
@@ -1032,6 +1073,8 @@ async fn api_meta_creds(
 #[derive(Deserialize)]
 struct ScrapeReq {
     system: Option<String>,
+    #[serde(default)]
+    missing_only: Option<bool>,
 }
 
 async fn api_meta_scrape(
@@ -1074,7 +1117,7 @@ async fn api_meta_scrape(
             Some(frontend::meta::Game {
                 versions: vec![frontend::meta::Version {
                     system: sys_idx,
-                    name: g.filename.clone(),
+                    name: g.title,
                     tags: g.tags,
                     identity,
                     title: None,
@@ -1088,12 +1131,13 @@ async fn api_meta_scrape(
         "emuserver: scraping {count} games ({hashed_count} with full ROM hashes) via {}",
         provider.name()
     );
+    let missing_only = req.missing_only.unwrap_or(true);
     {
         let mut guard = state.meta.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(meta) = guard.as_mut() {
             meta.set_sgdb_options(sgdb_opts);
             let label = req.system.clone().unwrap_or_else(|| "All Systems".into());
-            meta.scrape(meta_games, provider, true, label);
+            meta.scrape(meta_games, provider, missing_only, label);
         } else {
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -1411,6 +1455,8 @@ fn parse_roms_dirs() -> Vec<PathBuf> {
 
 #[tokio::main]
 async fn main() {
+    let _ = log::set_logger(&LOGGER);
+    log::set_max_level(log::LevelFilter::Info);
     let bind: SocketAddr = std::env::var("EMUSERVER_BIND")
         .unwrap_or_else(|_| "0.0.0.0:8080".into())
         .parse()

@@ -929,6 +929,34 @@ pub extern "C" fn ef_scroll_end() {
     with_state(|st| st.front.scroll_end());
 }
 
+/// Returns `1` when Settings -> Controllers is actively capturing a key or gamepad button.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_capturing() -> u32 {
+    with_state(|st| if st.pause.open { 0 } else { u32::from(st.front.capturing_input()) })
+}
+
+/// Delivers a captured keyboard key name (e.g. `"F5"`, `"KeyP"`) during interactive rebinding.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_captured_key(ptr: *const u8, len: usize) {
+    let key = read_str(ptr, len);
+    with_state(|st| {
+        if !st.pause.open {
+            let _ = st.front.captured_key(key);
+        }
+    });
+}
+
+/// Delivers a captured gamepad token name (e.g. `"north"`, `"r1"`, `"l3"`) during rebinding.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_captured_pad(ptr: *const u8, len: usize) {
+    let pad = read_str(ptr, len);
+    with_state(|st| {
+        if !st.pause.open {
+            let _ = st.front.captured_pad(pad);
+        }
+    });
+}
+
 /// Returns `1` when the view is actively capturing text input.
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_typing() -> u32 {

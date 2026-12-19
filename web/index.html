@@ -125,6 +125,18 @@
     </form>
   </div>
 
+  <div id="prompt-overlay" class="hidden" style="position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:rgba(8,11,17,0.72);z-index:60;">
+    <form class="login-card" id="prompt-form">
+      <h1 id="prompt-title" style="font-size:19px;">Input</h1>
+      <p id="prompt-label" style="margin-bottom:14px;"></p>
+      <input id="prompt-input" type="text" autocomplete="off">
+      <div style="display:flex;gap:10px;margin-top:14px;">
+        <button type="button" id="prompt-cancel" style="margin-top:0;background:#202736;color:#d6deeb;">Cancel</button>
+        <button type="submit" id="prompt-ok" style="margin-top:0;">OK</button>
+      </div>
+    </form>
+  </div>
+
   <script type="module" src="/app.js"></script>
 </body>
 </html>

@@ -8,6 +8,40 @@ const loginOverlay = document.getElementById("login-overlay");
 const loginForm = document.getElementById("login-form");
 const keyInput = document.getElementById("key-input");
 const loginError = document.getElementById("login-error");
+const promptOverlay = document.getElementById("prompt-overlay");
+const promptForm = document.getElementById("prompt-form");
+const promptTitle = document.getElementById("prompt-title");
+const promptLabel = document.getElementById("prompt-label");
+const promptInput = document.getElementById("prompt-input");
+const promptCancel = document.getElementById("prompt-cancel");
+
+function askText(title, label, defaultValue = "", placeholder = "") {
+  return new Promise((resolve) => {
+    promptTitle.textContent = title;
+    promptLabel.textContent = label;
+    promptInput.value = defaultValue;
+    promptInput.placeholder = placeholder;
+    promptOverlay.classList.remove("hidden");
+    promptInput.focus();
+    promptInput.select();
+    const finish = (val) => {
+      promptOverlay.classList.add("hidden");
+      promptForm.removeEventListener("submit", onSubmit);
+      promptCancel.removeEventListener("click", onCancel);
+      window.removeEventListener("keydown", onKey, true);
+      feCanvas.focus();
+      resolve(val);
+    };
+    const onSubmit = (e) => { e.preventDefault(); finish(promptInput.value); };
+    const onCancel = () => finish(null);
+    const onKey = (e) => {
+      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); finish(null); }
+    };
+    promptForm.addEventListener("submit", onSubmit);
+    promptCancel.addEventListener("click", onCancel);
+    window.addEventListener("keydown", onKey, true);
+  });
+}
 
 const feCanvas = document.getElementById("frontend-canvas");
 const feCtx = feCanvas.getContext("2d", { alpha: true });
@@ -251,7 +285,12 @@ async function dispatchFrontAction(raw) {
     await apiJson("/api/library/rescan", { method: "POST" });
     await refreshLibrary();
   } else if (msg.action === "server_add_folder") {
-    const path = window.prompt("Server read-only ROM folder path (e.g. /home/user/Roms):");
+    const path = await askText(
+      "Add ROM Folder",
+      "Server-side read-only folder containing console subfolders (e.g. nes/, snes/, gb/).",
+      "",
+      "/home/user/Roms",
+    );
     if (path && path.trim()) {
       await apiJson("/api/server/folders", {
         method: "POST",
@@ -268,9 +307,20 @@ async function dispatchFrontAction(raw) {
     });
     await refreshLibrary();
   } else if (msg.action === "server_create_key") {
-    const name = window.prompt("Device name for this pairing key:", "Steam Deck / Phone");
+    const name = await askText(
+      "Create Pairing Key",
+      "Label for the device you want to sign in (a QR code will be shown once).",
+      "Steam Deck / Phone",
+      "Device name",
+    );
     if (name === null) return;
-    const expRaw = window.prompt("Expiry in days (leave blank for never):", "");
+    const expRaw = await askText(
+      "Key Expiry (Optional)",
+      "Days until this key expires. Leave blank for no expiration.",
+      "",
+      "e.g. 30",
+    );
+    if (expRaw === null) return;
     const expires_days = expRaw && Number(expRaw) > 0 ? Math.round(Number(expRaw)) : null;
     const res = await apiJson("/api/server/keys", {
       method: "POST",
@@ -296,7 +346,12 @@ async function dispatchFrontAction(raw) {
       navigator.clipboard.writeText(msg.text).then(() => toast("Copied pairing string")).catch(() => {});
     }
   } else if (msg.action === "server_create_profile") {
-    const name = window.prompt("New profile name (e.g. Kids, Player 2):");
+    const name = await askText(
+      "New Profile",
+      "Create an isolated household/player profile with its own saves and settings.",
+      "",
+      "e.g. Kids, Player 2",
+    );
     if (!name || !name.trim()) return;
     await apiJson("/api/server/profiles", {
       method: "POST",
@@ -330,7 +385,12 @@ async function dispatchFrontAction(raw) {
     await refreshServerInfo();
     toast("Switched profile");
   } else if (msg.action === "server_pair") {
-    const raw = window.prompt("Paste an emuserver pairing string (efk_...@host or emuforge://pair?...):");
+    const raw = await askText(
+      "Pair emuserver",
+      "Paste a sealskin-style pairing string (efk_...@host), emuforge://pair?..., or browser link.",
+      "",
+      "efk_...@http://192.168.1.50:8080",
+    );
     if (!raw || !raw.trim()) return;
     const trimmed = raw.trim();
     if (trimmed.includes("#key=") || trimmed.startsWith("emuforge://pair?") || trimmed.includes("@")) {
@@ -783,6 +843,24 @@ function pollGamepad() {
   for (let i = 0; i < state.length; i++) if (state[i]) mask |= 1 << i;
   const pressed = mask & ~lastUiPadMask;
   lastUiPadMask = mask;
+  if (ui.ef_capturing()) {
+    const capMap = [
+      [12, "up"], [13, "down"], [14, "left"], [15, "right"],
+      [0, "south"], [1, "east"], [2, "west"], [3, "north"],
+      [4, "l1"], [5, "r1"], [6, "l2"], [7, "r2"],
+      [9, "start"], [8, "select"], [10, "l3"], [11, "r3"], [16, "guide"],
+    ];
+    for (const [idx, tok] of capMap) {
+      if (b(idx)) {
+        const tb = writeUtf8(tok);
+        ui.ef_captured_pad(tb.ptr, tb.len);
+        tb.free();
+        requestDraw();
+        return;
+      }
+    }
+    return;
+  }
   if (pressed) {
     for (let i = 0; i < 14; i++) if (pressed & (1 << i)) ui.ef_press(i);
     requestDraw();
@@ -879,7 +957,7 @@ function attachInputListeners() {
   window.addEventListener("resize", resizeCanvas);
 
   window.addEventListener("keydown", (e) => {
-    if (!loginOverlay.classList.contains("hidden")) return;
+    if (!loginOverlay.classList.contains("hidden") || !promptOverlay.classList.contains("hidden")) return;
     if (activeGame && !isLoading && ui) {
       const cb = writeUtf8(e.code);
       const hkLen = ui.ef_hotkey_for_key(cb.ptr, cb.len, e.altKey ? 1 : 0);
@@ -910,6 +988,18 @@ function attachInputListeners() {
       }
     }
     if (!ui) return;
+    if (!isPaused && ui.ef_capturing()) {
+      e.preventDefault();
+      if (e.code === "Escape") {
+        ui.ef_press(BTN.East);
+      } else {
+        const kb = writeUtf8(e.code);
+        ui.ef_captured_key(kb.ptr, kb.len);
+        kb.free();
+      }
+      requestDraw();
+      return;
+    }
     if (!isPaused && ((e.ctrlKey && e.code === "KeyF") || (!ui.ef_typing() && e.key === "/"))) {
       e.preventDefault();
       ui.ef_find();

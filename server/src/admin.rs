@@ -457,10 +457,16 @@ pub fn enrich_from_meta_db(data_dir: &Path, games: &mut [crate::scan::GameRecord
                     {
                         game.box_art = Some(file.clone());
                     }
-                    frontend::meta::record::Kind::Hero if game.hero.is_none() => {
+                    frontend::meta::record::Kind::Hero
+                    | frontend::meta::record::Kind::Fanart
+                        if game.hero.is_none() =>
+                    {
                         game.hero = Some(file.clone());
                     }
-                    frontend::meta::record::Kind::Logo if game.logo.is_none() => {
+                    frontend::meta::record::Kind::Logo
+                    | frontend::meta::record::Kind::Wheel
+                        if game.logo.is_none() =>
+                    {
                         game.logo = Some(file.clone());
                     }
                     _ => {}
