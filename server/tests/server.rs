@@ -55,6 +55,7 @@ impl Server {
             .port();
         let child = Command::new(env!("CARGO_BIN_EXE_emuserver"))
             .env("EMUSERVER_BIND", format!("127.0.0.1:{port}"))
+            .env("EMUSERVER_CORE_DOWNLOADS", "off")
             .env("EMUSERVER_DATA_DIR", at("data"))
             .env("EMUSERVER_ROMS_DIR", at("library"))
             .env("EMUSERVER_CORES_DIR", at("cores"))
@@ -456,6 +457,37 @@ fn a_game_comes_into_the_apps_cache_once_and_whole() {
     assert_eq!(std::fs::read(&here).expect("a file"), std::fs::read(there).expect("a file"));
     let again = get(&mut |_| panic!("it is here already")).expect("the game");
     assert_eq!(again, here);
+}
+
+#[test]
+fn the_files_beside_a_game_are_read_in_parts_and_nothing_else_is() {
+    let server = Server::start();
+    let folder = server.home.path().join("library/nes");
+    std::fs::write(folder.join("Track 01.bin"), b"a track of a disc").expect("a file");
+    std::fs::write(server.home.path().join("library/secret.txt"), b"no").expect("a file");
+    let client = ServerClient::new(&server.url, &server.root);
+    let id = server.file("Two.nes")["id"].as_str().expect("an id").to_owned();
+    assert_eq!(client.file_size(&id, "Track 01.bin"), Ok(Some(17)));
+    assert_eq!(client.file_part(&id, "Track 01.bin", 2, 5).as_deref(), Ok(&b"track"[..]));
+    assert_eq!(client.file_size(&id, "Two.nes"), Ok(Some(4100)));
+    for name in ["none.bin", "../secret.txt", "%2e%2e/secret.txt", "/etc/passwd", "."] {
+        assert_eq!(client.file_size(&id, name), Ok(None), "{name}");
+    }
+    assert!(ServerClient::new(&server.url, "efk_none").file_size(&id, "Two.nes").is_err());
+
+    // Read as a disc's core reads it: through the path that the app's library has it by.
+    let game = std::path::Path::new("/server").join(&id).join("Two.nes");
+    let cache = tempfile::tempdir().expect("a folder");
+    let files = frontend::server_files::GameFiles::open(client, id, &game, cache.path().into());
+    let mut text = String::new();
+    forge_disc::opened::open_source(&game.with_file_name("Track 01.bin"))
+        .expect("a track")
+        .read_to_string(&mut text)
+        .expect("read");
+    assert_eq!(text, "a track of a disc");
+    assert!(forge_disc::opened::open_source(&game.with_file_name("Track 02.bin")).is_err());
+    drop(files);
+    assert!(!forge_disc::opened::has_source(&game));
 }
 
 #[test]

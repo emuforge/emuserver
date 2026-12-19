@@ -79,7 +79,8 @@ fn server_client_roundtrip_against_live_emuserver() {
     let base_url = format!("http://127.0.0.1:{port}");
     let child = Command::new(env!("CARGO_BIN_EXE_emuserver"))
         .env("EMUSERVER_BIND", format!("127.0.0.1:{port}"))
-        .env("EMUSERVER_DATA_DIR", &data_dir)
+        .env("EMUSERVER_CORE_DOWNLOADS", "off")
+            .env("EMUSERVER_DATA_DIR", &data_dir)
         .env("EMUSERVER_ROMS_DIR", &roms_dir)
         .env("EMUSERVER_CORES_DIR", &cores_dir)
         .env("EMUSERVER_WEB_DIR", &web_dir)

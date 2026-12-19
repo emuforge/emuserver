@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 
 use forge_app::standalone::Waker;
 use frontend::SYSTEMS;
+use frontend::cores::CoreUpdater;
+use frontend::identify;
 use frontend::library::{Entry, Library};
 use frontend::meta::link::GameRef;
 use frontend::meta::{Game, Version};
@@ -82,6 +84,8 @@ enum Job {
     Scan(Vec<PathBuf>, Option<oneshot::Sender<Result<usize, String>>>),
     /// A game was identified.
     Found,
+    /// A core came, which may know games that nothing else does.
+    Cores,
 }
 
 /// See the module.
@@ -93,14 +97,21 @@ pub struct Shelf {
 impl Shelf {
     /// Opens the library in `file` and starts to list the folders. `changed` is called after each
     /// new list.
-    pub fn open(file: &Path, roots: Vec<PathBuf>, changed: impl Fn() + Send + 'static) -> Result<Self, String> {
+    ///
+    /// `cores` gets the cores that the library needs to know its discs by their own ids.
+    pub fn open(
+        file: &Path,
+        roots: Vec<PathBuf>,
+        cores: Option<CoreUpdater>,
+        changed: impl Fn() + Send + 'static,
+    ) -> Result<Self, String> {
         let library = Library::open(file, &[])?;
         let list = Arc::new(RwLock::new(Arc::new(List::default())));
         let (jobs, todo) = channel();
         let (to_list, wake) = (list.clone(), jobs.clone());
         std::thread::Builder::new()
             .name("shelf".into())
-            .spawn(move || run(library, &todo, wake, &to_list, &changed))
+            .spawn(move || run(library, &todo, &wake, &to_list, cores.as_ref(), &changed))
             .map_err(|e| e.to_string())?;
         let shelf = Self { list, jobs };
         let _ = shelf.jobs.send(Job::Scan(roots, None));
@@ -140,16 +151,38 @@ fn folders(roots: &[PathBuf]) -> Vec<(usize, PathBuf)> {
     all
 }
 
+/// The emulators whose cores the library needs: those of its discs.
+fn needed(library: &Library) -> Vec<String> {
+    let mut all: Vec<String> = library
+        .games
+        .iter()
+        .filter(|game| identify::is_disc_of(SYSTEMS[game.system].folder, &game.path))
+        .filter_map(|game| SYSTEMS[game.system].emulator_id().map(str::to_owned))
+        .collect();
+    all.sort();
+    all.dedup();
+    all
+}
+
 fn run(
     mut library: Library,
     jobs: &Receiver<Job>,
-    wake: Sender<Job>,
+    wake: &Sender<Job>,
     list: &RwLock<Arc<List>>,
+    cores: Option<&CoreUpdater>,
     changed: &dyn Fn(),
 ) {
+    let found = wake.clone();
     library.set_waker(Waker::from_fn(move || {
-        let _ = wake.send(Job::Found);
+        let _ = found.send(Job::Found);
     }));
+    if let Some(cores) = cores {
+        let came = wake.clone();
+        cores.set_waker(Waker::from_fn(move || {
+            let _ = came.send(Job::Cores);
+        }));
+    }
+    let mut roots = Vec::new();
     let mut listed = Instant::now();
     let mut waiting = false;
     loop {
@@ -167,8 +200,15 @@ fn run(
         };
         let mut done = None;
         match job {
-            Some(Job::Scan(roots, tell)) => {
+            Some(Job::Scan(now, tell)) => {
+                roots = now;
                 let result = library.rescan(&folders(&roots));
+                if let Some(cores) = cores {
+                    let needed = needed(&library);
+                    if !needed.is_empty() {
+                        cores.sync_async(needed, HashMap::new());
+                    }
+                }
                 done = tell.map(|tell| (tell, result.map(|()| library.games.len())));
             }
             Some(Job::Found) => {
@@ -177,6 +217,14 @@ fn run(
                 waiting = waiting || more;
                 if more && listed.elapsed() < GATHER {
                     continue;
+                }
+            }
+            Some(Job::Cores) => {
+                if !library.waits_for_core() {
+                    continue;
+                }
+                if let Err(e) = library.rescan(&folders(&roots)) {
+                    log::error!(target: "library", "{e}");
                 }
             }
             None => {}
@@ -221,7 +269,7 @@ mod tests {
         nes(&root.join("nes"), "Another name.nes", 1);
         nes(&root.join("nes"), "Two.nes", 2);
         let file = home.path().join("library.sqlite");
-        let shelf = Shelf::open(&file, vec![root.clone()], || {}).expect("a library");
+        let shelf = Shelf::open(&file, vec![root.clone()], None, || {}).expect("a library");
         let list = known(&shelf, 3).await;
         let key = |name: &str| {
             let (id, entry) =
@@ -231,7 +279,7 @@ mod tests {
         assert_eq!(key("One.nes"), key("Another name.nes"));
         assert_ne!(key("One.nes"), key("Two.nes"));
         // The same files have the same ids after a restart.
-        let again = Shelf::open(&file, vec![root], || {}).expect("a library");
+        let again = Shelf::open(&file, vec![root], None, || {}).expect("a library");
         let ids = |list: &Arc<List>| list.games.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
         assert_eq!(ids(&known(&again, 3).await), ids(&list));
     }
@@ -243,7 +291,7 @@ mod tests {
         nes(&root.join("fds"), "Disk.nes", 3);
         nes(&root, "One.nes", 1);
         let file = home.path().join("library.sqlite");
-        let shelf = Shelf::open(&file, Vec::new(), || {}).expect("a library");
+        let shelf = Shelf::open(&file, Vec::new(), None, || {}).expect("a library");
         assert_eq!(shelf.scan(vec![root.clone()]).await, Ok(2));
         assert_eq!(shelf.scan(vec![root.clone(), root]).await, Ok(2));
         assert_eq!(shelf.scan(Vec::new()).await, Ok(0));
@@ -254,7 +302,7 @@ mod tests {
         let home = tempfile::tempdir().expect("a folder");
         nes(&home.path().join("nes"), "One.nes", 1);
         let file = home.path().join("library.sqlite");
-        let shelf = Shelf::open(&file, vec![home.path().into()], || {}).expect("a library");
+        let shelf = Shelf::open(&file, vec![home.path().into()], None, || {}).expect("a library");
         let list = known(&shelf, 1).await;
         let id = list.games[0].1.identity.clone().expect("what it is").id;
         let ask = |system: &str, ids: &[&str]| {

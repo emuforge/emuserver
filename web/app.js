@@ -82,6 +82,8 @@ let buttonsMeta = [];
 let keyHeld = new Set();
 let lastInputKey = "";
 let lastUiPadMask = 0;
+// Since when the gamepad does nothing in the menus until all of it is let go.
+let padRests = null;
 let lastGuideHeld = false;
 let imageInFlight = new Set();
 let toastTimer = null;
@@ -675,6 +677,7 @@ function drainWantedImages() {
 
 function setPaused(next) {
   isPaused = next;
+  if (next) padRests = performance.now();
   if (worker) worker.postMessage({ type: "pause", paused: next });
   if (next) {
     feCanvas.classList.remove("hidden");
@@ -869,6 +872,10 @@ function pollGamepad() {
   for (let i = 0; i < state.length; i++) if (state[i]) mask |= 1 << i;
   const pressed = mask & ~lastUiPadMask;
   lastUiPadMask = mask;
+  if (padRests !== null) {
+    if (mask === 0 && performance.now() - padRests > 250) padRests = null;
+    return;
+  }
   if (ui.ef_capturing()) {
     const capMap = [
       [12, "up"], [13, "down"], [14, "left"], [15, "right"],
@@ -1404,6 +1411,9 @@ async function startGame(req) {
 }
 
 function exitGame(errText = "") {
+  // What ended the game is no press on the screen that comes: Start would open its menu.
+  padRests = performance.now();
+  lastGuideHeld = true;
   if (worker) {
     worker.postMessage({ type: "stop" });
     setTimeout(() => {

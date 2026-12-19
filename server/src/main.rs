@@ -591,15 +591,38 @@ async fn api_game_rom(
     let Some(path) = state.shelf.list().file(&id).map(|entry| entry.path.clone()) else {
         return not_found("game not found");
     };
-    let Ok(mut file) = tokio::fs::File::open(&path).await else {
+    send_file(&path, &headers).await
+}
+
+/// `GET /api/games/{id}/files/{name}`: a file beside a game, such as a track that its cue sheet
+/// names, or the game's own.
+async fn api_game_file(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath((id, name)): AxumPath<(String, String)>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers) {
+        return resp;
+    }
+    let list = state.shelf.list();
+    let folder = list.file(&id).and_then(|entry| entry.path.parent());
+    match folder.and_then(|folder| safe_join(folder, &name)).filter(|path| path.is_file()) {
+        Some(path) => send_file(&path, &headers).await,
+        None => not_found("there is no such file beside the game"),
+    }
+}
+
+/// Sends a file of a game folder, or the part of it that is asked for.
+async fn send_file(path: &Path, headers: &HeaderMap) -> Response {
+    let Ok(mut file) = tokio::fs::File::open(path).await else {
         return not_found("game file missing");
     };
     let Ok(size) = file.metadata().await.map(|m| m.len()) else {
         return not_found("game file missing");
     };
-    let etag = file_etag(&path, size);
+    let etag = file_etag(path, size);
     let range_hdr = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
-    if range_hdr.is_none() && if_none_match(&headers, &etag) {
+    if range_hdr.is_none() && if_none_match(headers, &etag) {
         let mut resp = StatusCode::NOT_MODIFIED.into_response();
         if let Ok(v) = HeaderValue::from_str(&etag) {
             resp.headers_mut().insert(header::ETAG, v);
@@ -1297,7 +1320,11 @@ async fn main() {
     let (told, listed) = (live.clone(), live.clone());
     let desk = Desk::open(&data_dir, &library, move |to, tell| told.tell(to, &tell))
         .expect("the metadata cannot be opened");
-    let shelf = shelf::Shelf::open(&library, active_roms_dirs.clone(), move || {
+    // The native cores say what a disc is. They are the ones that the app uses, from the hub.
+    let loaded = frontend::cores::load_installed(&data_dir);
+    let online = std::env::var("EMUSERVER_CORE_DOWNLOADS").map_or(true, |v| v.trim() != "off");
+    let cores = online.then(|| frontend::cores::CoreUpdater::new(data_dir.clone()));
+    let shelf = shelf::Shelf::open(&library, active_roms_dirs.clone(), cores, move || {
         listed.library_changed();
     })
     .expect("the library cannot be opened");
@@ -1306,6 +1333,7 @@ async fn main() {
     eprintln!("  bind:      http://{bind}");
     eprintln!("  data dir:  {}", data_dir.display());
     eprintln!("  cores dir: {} ({} wasm cores)", cores_dir.display(), wasm_cores(&cores_dir).len());
+    eprintln!("  native cores: {loaded} (downloads {})", if online { "on" } else { "off" });
     eprintln!("  web dir:   {}", web_dir.display());
     eprintln!(
         "  roms dirs: {} (read-only)",
@@ -1340,6 +1368,7 @@ async fn main() {
         .route("/api/cores/{id}", get(api_core_wasm))
         .route("/api/games", get(api_games))
         .route("/api/games/{id}/rom", get(api_game_rom))
+        .route("/api/games/{id}/files/{*name}", get(api_game_file))
         .route("/api/plays/{id}", post(api_record_play))
         .route("/api/games/{id}/saves", get(api_list_saves).post(api_upload_save))
         .route("/api/games/{id}/saves/latest", get(api_save_latest))

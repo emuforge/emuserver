@@ -619,6 +619,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "forge-app",
+ "forge-disc",
  "frontend",
  "futures-core",
  "getrandom 0.3.4",
@@ -840,9 +841,9 @@ dependencies = [
 [[package]]
 name = "forge-c"
 version = "0.2.0"
-source = "git+https://github.com/emuforge/forge?rev=e2be8399845ab7cbabb05351dcfe68b58c7e99e3#e2be8399845ab7cbabb05351dcfe68b58c7e99e3"
 dependencies = [
  "forge-app",
+ "forge-disc",
  "forge-menu",
  "libloading",
  "log",
@@ -863,7 +864,6 @@ dependencies = [
 [[package]]
 name = "forge-libretro"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=e2be8399845ab7cbabb05351dcfe68b58c7e99e3#e2be8399845ab7cbabb05351dcfe68b58c7e99e3"
 dependencies = [
  "forge-app",
  "forge-disc",
