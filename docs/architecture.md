@@ -65,9 +65,12 @@ Inspect or clear caches from the console via `window.__emuserverCache.getCacheSt
 | `POST` | `/api/meta/ask?client=N` | auth | Asks the metadata worker, as that number. Only an admin may change or look up anything; the others see what is known. |
 | `GET` | `/api/games/{id}/rom` | auth | Read-only ROM bytes with `Range` (`206`), `ETag`, `304`, COOP/COEP headers. |
 | `POST` | `/api/plays/{id}` | auth | Increments per-profile play count and timestamp. |
-| `GET/POST` | `/api/games/{id}/saves` | auth | Lists or creates immutable save versions (`kind=battery|state|memcard`) scoped to profile. |
-| `GET` | `/api/games/{id}/saves/latest` | auth | Latest bytes for `kind` (`204 No Content` if none exists yet). |
-| `GET/DELETE` | `/api/games/{id}/saves/{vid}` | auth | Fetches or deletes a specific save version belonging to the profile. |
+| `GET/POST` | `/api/games/{id}/saves` | auth | A person's saves of a game, each with its device, its date and whether it is in use; or brings one (`kind`, `slot`, `device`, `session`, `core`, `build`, `at`, `use_it`). |
+| `GET` | `/api/games/{id}/saves/latest` | auth | The save in use of a `kind` (and of a memory card's `slot`), and what is known of it in the header `x-save`. `204`: there is none. |
+| `GET` | `/api/games/{id}/files/{name}` | auth | A file beside the game, or its own, whole or in parts (`Range`): what a disc's core reads. |
+| `GET` | `/api/saves` | auth | All of a person's saves, by game. |
+| `GET/DELETE` | `/api/saves/{id}` | auth | A save's bytes; or deletes it. |
+| `POST` | `/api/saves/{id}/use` | auth | Every device plays on with this save. |
 | `POST` | `/api/library/rescan` | admin | Re-scans read-only folders and computes `frontend::identify` hashes. |
 | `GET` | `/api/server/info` | auth | Live server overview, public URL, active profile, folders, profiles, keys, scraper status. |
 | `GET/POST` | `/api/server/profiles` | auth/admin | Lists or creates household profiles. |
@@ -102,12 +105,32 @@ and what it says (`frontend::meta::link`):
 | Library, search, versions | yes | yes |
 | Metadata: cached, scans, search, edits, artwork | yes | yes |
 | Pairing | key or link | a pairing key from the clipboard |
-| Playing | cores as WebAssembly | downloads the game once, then plays it |
-| Games of several files (CUE, M3U) | no | no |
-| Saves on the server | battery saves and states | no: they stay on the device |
-| Settings -> Saves, with the server's versions | no | no |
-| Discs while they are streamed | no | no (`frontend::range_reader` has no user) |
+| Playing | cores as WebAssembly | downloads a cartridge once; reads a disc as it is needed |
+| Discs | a CHD, whole in memory | CHD, CUE with its files, CCI and XISO are streamed; a ZIP is downloaded |
+| Saves: battery, PlayStation card, Xbox saved games | the first two | yes |
+| Savestates on the server | yes | no: they stay on the device |
+| The list of saves, to take another into use | yes | yes |
 | Streamed sessions | no | no |
 
-A disc without its core installed on the server is known by its first bytes and its size, and by its
-own id once there is a core. The server has no native cores yet.
+## Saves
+
+Of what a game keeps by itself, one save is **in use**: the one that was written last, unless a
+person takes another one into use. Every device plays on with it. The others are kept, each with its
+device and its date. What is written in one time of play is one save. Savestates are each their own.
+
+The app gets the save in use before a game starts, and brings what it kept after it ended
+(`frontend::server_saves`). A save that only the device had goes to the server before another one
+takes its place. A PlayStation's memory card is one for all of its games, as the core has it. An
+Xbox title's folders go as one `tar`.
+
+## Discs
+
+The app reads a disc's files from the server in blocks of 256 KiB, and some ahead
+(`frontend::server_files`). They are kept in the app's cache, of 64 GiB at most, and the games that
+were not played for longest make room. A read waits for its block, and so does the game. A core
+gets them through `emuforge_files` (`emuforge.h`, interface 0.3). With an older core, the app
+downloads the file first.
+
+The server gets the native cores of its discs' systems from the hub, as only they know what a disc
+is. `EMUSERVER_CORE_DOWNLOADS=off` turns that off. A disc without its core is known by its first
+bytes and its size until there is one.

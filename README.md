@@ -24,6 +24,7 @@ EMUSERVER_BIND="0.0.0.0:8080" \
 
 Optional environment variables:
 - `EMUSERVER_PUBLIC_URL` - explicit origin embedded in QR pairing codes (e.g. `https://emu.home.lan`). Defaults to `X-Forwarded-Proto` + `Host`.
+- `EMUSERVER_CORE_DOWNLOADS` - `off`: the native cores that say what a disc is are not downloaded.
 
 On first start, a random root key (`efr_...`) is printed and saved to `./data/root_key` (`0600`).
 Open `http://localhost:8080`, enter the root key (or a scoped `efk_...` / `efk_...@host` pairing key),
