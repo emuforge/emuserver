@@ -56,6 +56,20 @@ pub struct GameRecord {
     pub modified: i64,
     pub has_core: bool,
     pub rom_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub year: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub developer: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub genre: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub box_art: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hero: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logo: Option<String>,
 }
 
 /// Splits `"Super Mario Bros. (USA) [!].nes"` into `("Super Mario Bros.", "(USA) [!]")`.
@@ -237,6 +251,13 @@ pub fn list_games(conn: &Connection, available_cores: &HashSet<String>) -> Resul
                 modified,
                 has_core,
                 rom_url,
+                description: None,
+                year: None,
+                developer: None,
+                genre: None,
+                box_art: None,
+                hero: None,
+                logo: None,
             })
         })
         .map_err(|e| format!("query games: {e}"))?;

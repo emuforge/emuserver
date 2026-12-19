@@ -1,6 +1,6 @@
 [package]
 name = "emuserver-web"
-description = "WebAssembly wrapper around emuforge frontend Home view for emuserver."
+description = "WebAssembly wrapper around the full emuforge frontend (Front + Home + all menus) for emuserver."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,5 +13,8 @@ crate-type = ["cdylib"]
 [dependencies]
 forge-app = { path = "../../forge/crates/forge-app" }
 frontend = { path = "../../frontend" }
+image-webp = "0.2"
+png = "0.18"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+zune-jpeg = "0.4"

@@ -1,16 +1,13 @@
-// emuserver browser host: mounts the real Rust emuforge frontend (emuserver_web.wasm)
-// onto a full-viewport canvas and launches playable wasm cores inside a Web Worker.
+// emuserver browser host: mounts the FULL Rust emuforge Front view (Home + Settings + all 4
+// shells + Controllers + Touch Controls + Core Settings + Saves) onto a full-viewport canvas,
+// and launches any of the 20 forge-wasm cores inside a Web Worker with AudioWorklet, pointer/touch,
+// analog gamepad axes, live core settings, and immutable versioned battery + state saves.
 
 const loginOverlay = document.getElementById("login-overlay");
 const loginForm = document.getElementById("login-form");
 const keyInput = document.getElementById("key-input");
 const loginError = document.getElementById("login-error");
-
-const hudBar = document.getElementById("hud-bar");
-const shellSelect = document.getElementById("shell-select");
-const layoutSelect = document.getElementById("layout-select");
-const themeBtn = document.getElementById("theme-btn");
-const rescanBtn = document.getElementById("rescan-btn");
+const cornerChip = document.getElementById("corner-chip");
 const logoutBtn = document.getElementById("logout-btn");
 
 const feCanvas = document.getElementById("frontend-canvas");
@@ -19,29 +16,40 @@ const feCtx = feCanvas.getContext("2d", { alpha: false });
 const gameOverlay = document.getElementById("game-overlay");
 const gameCanvas = document.getElementById("game-canvas");
 const gameCtx = gameCanvas.getContext("2d", { alpha: false });
-const gameTitle = document.getElementById("game-title");
-const gameStatus = document.getElementById("game-status");
-const saveBtn = document.getElementById("save-btn");
-const resetBtn = document.getElementById("reset-btn");
-const exitBtn = document.getElementById("exit-btn");
+const gameMenuBtn = document.getElementById("game-menu-btn");
+const gameToast = document.getElementById("game-toast");
+
+const pauseOverlay = document.getElementById("pause-overlay");
+const pauseTitle = document.getElementById("pause-title");
+const pauseSub = document.getElementById("pause-sub");
+const pauseBody = document.getElementById("pause-body");
+const resumeBtn = document.getElementById("resume-btn");
+const pauseTabBtns = [...document.querySelectorAll(".pause-tabs button")];
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
 let ui = null;
 let uiMemory = null;
-let darkMode = true;
 let rafId = 0;
 let worker = null;
 let audioCtx = null;
 let audioNode = null;
 let activeGame = null;
+let coreHello = null;
+let coreSettings = [];
 let buttonsMeta = [];
 let keyHeld = new Set();
-let lastPadMask = 0;
+let lastInputKey = "";
 let lastUiPadMask = 0;
 let imageInFlight = new Set();
 let started = false;
+let dragging = false;
+let isPaused = false;
+let pauseTab = "main";
+let fastForward = false;
+let toastTimer = null;
+let settingsSaveTimer = null;
 
 const BTN = {
   Up: 0, Down: 1, Left: 2, Right: 3,
@@ -67,17 +75,28 @@ function writeBytes(bytes) {
   return { ptr, len: bytes.length, free: () => ui.ef_dealloc(ptr, bytes.length || 1) };
 }
 
-function readOutJson(len) {
+function readOutBytes(len) {
   if (!len) return null;
   const ptr = ui.ef_out_ptr();
-  const slice = new Uint8Array(uiMemory.buffer, ptr, len).slice();
-  return JSON.parse(decoder.decode(slice));
+  return new Uint8Array(uiMemory.buffer, ptr, len).slice();
+}
+
+function readOutJson(len) {
+  const raw = readOutBytes(len);
+  return raw ? JSON.parse(decoder.decode(raw)) : null;
 }
 
 function syncClock() {
   if (ui) {
     ui.ef_set_clock(performance.now(), BigInt(Math.floor(Date.now() / 1000)));
   }
+}
+
+function toast(text) {
+  gameToast.textContent = text;
+  gameToast.classList.remove("hidden");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => gameToast.classList.add("hidden"), 2000);
 }
 
 async function apiJson(url, opts = {}) {
@@ -92,13 +111,13 @@ async function apiJson(url, opts = {}) {
 
 function showLogin() {
   loginOverlay.classList.remove("hidden");
-  hudBar.classList.add("hidden");
+  cornerChip.classList.add("hidden");
   keyInput.focus();
 }
 
 function hideLogin() {
   loginOverlay.classList.add("hidden");
-  hudBar.classList.remove("hidden");
+  cornerChip.classList.remove("hidden");
   feCanvas.focus();
 }
 
@@ -123,6 +142,16 @@ async function bootFrontend() {
   ui.ef_init(w, h, dpr, touch ? 1 : 0);
 
   attachInputListeners();
+  try {
+    const saved = await apiJson("/api/settings");
+    if (saved && saved.text) {
+      const sb = writeUtf8(saved.text);
+      ui.ef_set_settings(sb.ptr, sb.len);
+      sb.free();
+    }
+  } catch {
+    // ignore missing settings
+  }
   await refreshLibrary();
   hideLogin();
   requestDraw();
@@ -162,15 +191,36 @@ async function refreshLibrary() {
   requestDraw();
 }
 
+function syncDirtyState() {
+  const sLen = ui.ef_take_settings();
+  if (sLen > 0) {
+    const text = decoder.decode(readOutBytes(sLen));
+    clearTimeout(settingsSaveTimer);
+    settingsSaveTimer = setTimeout(() => {
+      fetch("/api/settings", {
+        method: "PUT",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text }),
+      }).catch(() => {});
+    }, 250);
+  }
+  if (ui.ef_take_rescan()) {
+    apiJson("/api/library/rescan", { method: "POST" })
+      .then(() => refreshLibrary())
+      .catch(() => {});
+  }
+}
+
 function requestDraw() {
   if (!ui) return;
   syncClock();
   const ptr = ui.ef_draw();
   const len = ui.ef_draw_len();
   const pixels = new Uint8ClampedArray(uiMemory.buffer, ptr, len);
-  const img = new ImageData(pixels, feCanvas.width, feCanvas.height);
-  feCtx.putImageData(img, 0, 0);
+  feCtx.putImageData(new ImageData(pixels, feCanvas.width, feCanvas.height), 0, 0);
   drainWantedImages();
+  syncDirtyState();
   const launchLen = ui.ef_take_launch();
   if (launchLen > 0) {
     const req = readOutJson(launchLen);
@@ -180,14 +230,15 @@ function requestDraw() {
   }
 }
 
-async function drainWantedImages() {
+function drainWantedImages() {
   const len = ui.ef_take_wanted_images();
   if (!len) return;
   const keys = readOutJson(len) || [];
   for (const key of keys) {
     if (imageInFlight.has(key)) continue;
     imageInFlight.add(key);
-    fetch(`/api/art/${encodeURIComponent(key)}`, { credentials: "same-origin" })
+    const encKey = key.split("/").map(encodeURIComponent).join("/");
+    fetch(`/api/art/${encKey}`, { credentials: "same-origin" })
       .then((r) => (r.ok ? r.arrayBuffer() : null))
       .then((buf) => {
         if (!ui) return;
@@ -243,7 +294,7 @@ function loop() {
     if (ui.ef_changed()) {
       requestDraw();
     }
-  } else if (activeGame && worker) {
+  } else if (activeGame && worker && !isPaused) {
     sendGameInput();
   }
   rafId = requestAnimationFrame(loop);
@@ -275,14 +326,15 @@ function attachInputListeners() {
   window.addEventListener("keydown", (e) => {
     if (!loginOverlay.classList.contains("hidden")) return;
     if (activeGame) {
-      if (e.code === "Escape") {
+      if (e.code === "Escape" || e.code === "F1") {
         e.preventDefault();
-        exitGame();
+        setPaused(!isPaused);
         return;
       }
+      if (isPaused) return;
       keyHeld.add(e.code);
       sendGameInput();
-      if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Space"].includes(e.code)) {
+      if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Space", "Tab"].includes(e.code)) {
         e.preventDefault();
       }
       return;
@@ -317,7 +369,7 @@ function attachInputListeners() {
 
   window.addEventListener("keyup", (e) => {
     keyHeld.delete(e.code);
-    if (activeGame && worker) sendGameInput();
+    if (activeGame && worker && !isPaused) sendGameInput();
   });
 
   feCanvas.addEventListener("pointerdown", (e) => {
@@ -326,8 +378,29 @@ function attachInputListeners() {
     const { dpr } = viewport();
     const x = e.clientX * dpr;
     const y = e.clientY * dpr;
+    if (ui.ef_drag(0, x, y)) {
+      dragging = true;
+      feCanvas.setPointerCapture(e.pointerId);
+      requestDraw();
+      return;
+    }
     const how = e.button === 2 ? 2 : e.pointerType === "touch" ? 3 : 0;
     ui.ef_point(x, y, how);
+    requestDraw();
+  });
+
+  feCanvas.addEventListener("pointermove", (e) => {
+    if (!dragging || !ui || activeGame) return;
+    const { dpr } = viewport();
+    ui.ef_drag(1, e.clientX * dpr, e.clientY * dpr);
+    requestDraw();
+  });
+
+  feCanvas.addEventListener("pointerup", (e) => {
+    if (!dragging || !ui) return;
+    dragging = false;
+    const { dpr } = viewport();
+    ui.ef_drag(2, e.clientX * dpr, e.clientY * dpr);
     requestDraw();
   });
 
@@ -352,54 +425,46 @@ function attachInputListeners() {
     requestDraw();
   }, { passive: false });
 
-  shellSelect.addEventListener("change", () => {
-    const sb = writeUtf8(shellSelect.value);
-    ui.ef_set_shell(sb.ptr, sb.len);
-    sb.free();
-    requestDraw();
+  // Pointer / touchscreen forwarding straight to cores (DS touchscreen, light-guns, mice).
+  const sendGamePointer = (e, downLeft, downRight) => {
+    if (!activeGame || !worker || isPaused) return;
+    const r = gameCanvas.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return;
+    const x = Math.round(((e.clientX - r.left) / r.width) * gameCanvas.width);
+    const y = Math.round(((e.clientY - r.top) / r.height) * gameCanvas.height);
+    const inside = x >= 0 && y >= 0 && x < gameCanvas.width && y < gameCanvas.height;
+    worker.postMessage({
+      type: "pointer",
+      dot: inside ? [x, y] : null,
+      buttons: [Boolean(downLeft), Boolean(downRight)],
+    });
+  };
+  gameCanvas.addEventListener("pointerdown", (e) => sendGamePointer(e, e.button === 0, e.button === 2));
+  gameCanvas.addEventListener("pointermove", (e) => {
+    if (e.buttons) sendGamePointer(e, (e.buttons & 1) !== 0, (e.buttons & 2) !== 0);
   });
-
-  layoutSelect.addEventListener("change", () => {
-    const lb = writeUtf8(layoutSelect.value);
-    ui.ef_set_layout(lb.ptr, lb.len);
-    lb.free();
-    requestDraw();
-  });
-
-  themeBtn.addEventListener("click", () => {
-    darkMode = !darkMode;
-    themeBtn.textContent = darkMode ? "Light" : "Dark";
-    ui.ef_set_dark(darkMode ? 1 : 0);
-    requestDraw();
-  });
-
-  rescanBtn.addEventListener("click", async () => {
-    rescanBtn.disabled = true;
-    try {
-      await apiJson("/api/library/rescan", { method: "POST" });
-      await refreshLibrary();
-    } finally {
-      rescanBtn.disabled = false;
-    }
-  });
+  gameCanvas.addEventListener("pointerup", (e) => sendGamePointer(e, false, false));
+  gameCanvas.addEventListener("contextmenu", (e) => e.preventDefault());
 
   logoutBtn.addEventListener("click", async () => {
     await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" });
     showLogin();
   });
 
-  saveBtn.addEventListener("click", () => {
-    if (worker) worker.postMessage({ type: "request_save" });
-  });
-  resetBtn.addEventListener("click", () => {
-    if (worker) worker.postMessage({ type: "reset" });
-  });
-  exitBtn.addEventListener("click", () => exitGame());
+  gameMenuBtn.addEventListener("click", () => setPaused(!isPaused));
+  resumeBtn.addEventListener("click", () => setPaused(false));
+  for (const btn of pauseTabBtns) {
+    btn.addEventListener("click", () => {
+      pauseTab = btn.dataset.tab;
+      for (const b of pauseTabBtns) b.classList.toggle("active", b === btn);
+      renderPauseBody();
+    });
+  }
 }
 
-// --- In-browser wasm core launcher (Web Worker + AudioWorklet + versioned saves) ---
+// --- In-game input (all buttons + analog axes) ---
 
-function computeGameButtons() {
+function computeGameInput() {
   let mask = 0;
   const byPad = (name) => {
     const idx = buttonsMeta.findIndex((b) => b.pad === name);
@@ -411,6 +476,8 @@ function computeGameButtons() {
   const pb = (i) => Boolean(pad && pad.buttons[i]?.pressed);
   const ax = pad ? pad.axes[0] || 0 : 0;
   const ay = pad ? pad.axes[1] || 0 : 0;
+  const rx = pad ? pad.axes[2] || 0 : 0;
+  const ry = pad ? pad.axes[3] || 0 : 0;
 
   set(keyHeld.has("ArrowUp") || keyHeld.has("KeyW") || pb(12) || ay < -0.5, "up");
   set(keyHeld.has("ArrowDown") || keyHeld.has("KeyS") || pb(13) || ay > 0.5, "down");
@@ -418,22 +485,196 @@ function computeGameButtons() {
   set(keyHeld.has("ArrowRight") || keyHeld.has("KeyD") || pb(15) || ax > 0.5, "right");
   set(keyHeld.has("KeyZ") || keyHeld.has("KeyK") || pb(0), "south");
   set(keyHeld.has("KeyX") || keyHeld.has("KeyL") || pb(1), "east");
-  set(keyHeld.has("KeyA") || keyHeld.has("KeyJ") || pb(2), "west");
-  set(keyHeld.has("KeyS") || keyHeld.has("KeyI") || pb(3), "north");
+  set(keyHeld.has("KeyC") || keyHeld.has("KeyJ") || pb(2), "west");
+  set(keyHeld.has("KeyV") || keyHeld.has("KeyI") || pb(3), "north");
   set(keyHeld.has("KeyQ") || pb(4), "l1");
   set(keyHeld.has("KeyE") || pb(5), "r1");
   set(keyHeld.has("Digit1") || pb(6), "l2");
   set(keyHeld.has("Digit2") || pb(7), "r2");
   set(keyHeld.has("ShiftRight") || keyHeld.has("Tab") || pb(8), "select");
   set(keyHeld.has("Enter") || keyHeld.has("Space") || pb(9), "start");
-  return mask;
+
+  const axes = [
+    Math.round(Math.max(-1, Math.min(1, ax)) * 32767),
+    Math.round(Math.max(-1, Math.min(1, -ay)) * 32767),
+    Math.round(Math.max(-1, Math.min(1, rx)) * 32767),
+    Math.round(Math.max(-1, Math.min(1, -ry)) * 32767),
+  ];
+  return { mask, axes };
 }
 
 function sendGameInput() {
-  const mask = computeGameButtons();
-  if (mask !== lastPadMask && worker) {
-    lastPadMask = mask;
-    worker.postMessage({ type: "input", player: 0, buttons: mask });
+  const { mask, axes } = computeGameInput();
+  const key = `${mask}:${axes.join(",")}`;
+  if (key !== lastInputKey && worker) {
+    lastInputKey = key;
+    worker.postMessage({ type: "input", player: 0, buttons: mask, axes });
+  }
+}
+
+// --- Pause Menu (Game / Save States / Core Settings) ---
+
+function setPaused(next) {
+  isPaused = next;
+  if (worker) worker.postMessage({ type: "pause", paused: next });
+  pauseOverlay.classList.toggle("hidden", !next);
+  if (next) {
+    pauseTitle.textContent = activeGame ? activeGame.title : "Paused";
+    pauseSub.textContent = coreHello
+      ? `${coreHello.emulator.name} ${coreHello.emulator.version}`
+      : "";
+    renderPauseBody();
+  }
+}
+
+async function renderPauseBody() {
+  pauseBody.innerHTML = "";
+  if (pauseTab === "main") {
+    const grid = document.createElement("div");
+    grid.className = "action-grid";
+    const mk = (label, cls, fn) => {
+      const b = document.createElement("button");
+      b.className = `btn ${cls || ""}`;
+      b.textContent = label;
+      b.onclick = fn;
+      grid.appendChild(b);
+    };
+    mk("Save State", "primary", () => {
+      if (worker) worker.postMessage({ type: "save_state", note: new Date().toLocaleTimeString() });
+    });
+    mk("Save Battery RAM", "", () => {
+      if (worker) worker.postMessage({ type: "request_battery_save", note: "manual" });
+    });
+    mk(fastForward ? "Speed: 2x" : "Speed: 1x", "", () => {
+      fastForward = !fastForward;
+      if (worker) worker.postMessage({ type: "fast_forward", on: fastForward });
+      renderPauseBody();
+    });
+    mk("Screenshot", "", () => {
+      const a = document.createElement("a");
+      a.download = `${(activeGame?.title || "emuforge").replace(/[^\w-]+/g, "_")}.png`;
+      a.href = gameCanvas.toDataURL("image/png");
+      a.click();
+      toast("Screenshot downloaded");
+    });
+    mk("Reset Console", "", () => {
+      if (worker) worker.postMessage({ type: "reset" });
+      setPaused(false);
+    });
+    mk("Exit to Library", "danger", () => exitGame());
+    pauseBody.appendChild(grid);
+  } else if (pauseTab === "states") {
+    const topBtn = document.createElement("button");
+    topBtn.className = "btn primary";
+    topBtn.textContent = "Create New Save State";
+    topBtn.onclick = () => {
+      if (worker) worker.postMessage({ type: "save_state", note: new Date().toLocaleTimeString() });
+      setTimeout(renderPauseBody, 450);
+    };
+    pauseBody.appendChild(topBtn);
+
+    try {
+      const saves = await apiJson(`/api/games/${encodeURIComponent(activeGame.game_id)}/saves`);
+      const states = saves.filter((s) => s.kind === "state");
+      if (!states.length) {
+        const note = document.createElement("div");
+        note.className = "empty-note";
+        note.textContent = "No save states on the server for this game yet.";
+        pauseBody.appendChild(note);
+        return;
+      }
+      for (const s of states) {
+        const row = document.createElement("div");
+        row.className = "row";
+        const info = document.createElement("div");
+        const when = new Date(s.created_at * 1000).toLocaleString();
+        info.innerHTML = `<strong>State v${s.id}</strong><small>${s.note || when} - ${(s.size / 1024).toFixed(1)} KB</small>`;
+        const actions = document.createElement("div");
+        actions.style.display = "flex";
+        actions.style.gap = "6px";
+        const loadBtn = document.createElement("button");
+        loadBtn.className = "btn primary";
+        loadBtn.textContent = "Load";
+        loadBtn.onclick = async () => {
+          const r = await fetch(`/api/games/${encodeURIComponent(activeGame.game_id)}/saves/${s.id}`, {
+            credentials: "same-origin",
+          });
+          if (r.ok && worker) {
+            const buf = await r.arrayBuffer();
+            worker.postMessage({ type: "load_state", bytes: buf }, [buf]);
+            setPaused(false);
+          }
+        };
+        const delBtn = document.createElement("button");
+        delBtn.className = "btn danger";
+        delBtn.textContent = "Delete";
+        delBtn.onclick = async () => {
+          await fetch(`/api/games/${encodeURIComponent(activeGame.game_id)}/saves/${s.id}`, {
+            method: "DELETE",
+            credentials: "same-origin",
+          });
+          renderPauseBody();
+        };
+        actions.append(loadBtn, delBtn);
+        row.append(info, actions);
+        pauseBody.appendChild(row);
+      }
+    } catch (e) {
+      const note = document.createElement("div");
+      note.className = "empty-note";
+      note.textContent = `Could not load saves: ${e.message}`;
+      pauseBody.appendChild(note);
+    }
+  } else if (pauseTab === "settings") {
+    if (!coreSettings.length) {
+      const note = document.createElement("div");
+      note.className = "empty-note";
+      note.textContent = "No runtime settings reported by this core.";
+      pauseBody.appendChild(note);
+      return;
+    }
+    for (const s of coreSettings) {
+      const row = document.createElement("div");
+      row.className = "row";
+      const label = document.createElement("div");
+      label.innerHTML = `<strong>${s.name || s.id}</strong><small>${s.owner || "core"}${s.at_reset ? " - takes effect on reset" : ""}</small>`;
+      let control;
+      if (s.kind === "toggle") {
+        control = document.createElement("input");
+        control.type = "checkbox";
+        control.checked = Boolean(s.value ?? s.default);
+        control.onchange = () => {
+          worker?.postMessage({ type: "set_setting", setting: s.id, value: control.checked });
+        };
+      } else if (s.kind === "choice" && Array.isArray(s.choices)) {
+        control = document.createElement("select");
+        for (const ch of s.choices) {
+          const opt = document.createElement("option");
+          opt.value = ch;
+          opt.textContent = ch;
+          if (String(s.value ?? s.default) === ch) opt.selected = true;
+          control.appendChild(opt);
+        }
+        control.onchange = () => {
+          worker?.postMessage({ type: "set_setting", setting: s.id, value: control.value });
+        };
+      } else if (s.kind === "range") {
+        control = document.createElement("input");
+        control.type = "range";
+        control.min = String(s.min ?? 0);
+        control.max = String(s.max ?? 100);
+        control.step = String(s.step ?? 1);
+        control.value = String(s.value ?? s.default ?? 0);
+        control.oninput = () => {
+          worker?.postMessage({ type: "set_setting", setting: s.id, value: Number(control.value) });
+        };
+      } else {
+        control = document.createElement("span");
+        control.textContent = String(s.value ?? s.default ?? "");
+      }
+      row.append(label, control);
+      pauseBody.appendChild(row);
+    }
   }
 }
 
@@ -453,11 +694,11 @@ async function initAudio(sampleRate) {
   }
 }
 
-async function uploadSave(gameId, bytes, note = "auto") {
+async function uploadSave(gameId, kind, bytes, note = "auto") {
   if (!bytes || !bytes.byteLength) return;
   try {
     const res = await fetch(
-      `/api/games/${encodeURIComponent(gameId)}/saves?kind=battery&note=${encodeURIComponent(note)}`,
+      `/api/games/${encodeURIComponent(gameId)}/saves?kind=${encodeURIComponent(kind)}&note=${encodeURIComponent(note)}`,
       {
         method: "POST",
         credentials: "same-origin",
@@ -467,22 +708,26 @@ async function uploadSave(gameId, bytes, note = "auto") {
     );
     if (res.ok) {
       const meta = await res.json();
-      gameStatus.textContent = `Saved v${meta.id}`;
+      toast(`Saved ${kind} v${meta.id}`);
     }
   } catch (e) {
-    console.warn("Save upload failed:", e);
+    toast(`Save failed: ${e.message}`);
   }
 }
 
 async function startGame(req) {
   activeGame = req;
+  coreHello = null;
+  coreSettings = [];
   buttonsMeta = [];
-  lastPadMask = 0;
+  lastInputKey = "";
   keyHeld.clear();
-  gameTitle.textContent = req.title;
-  gameStatus.textContent = `Loading ${req.emulator_id}...`;
+  isPaused = false;
+  fastForward = false;
+  pauseOverlay.classList.add("hidden");
   gameOverlay.classList.remove("hidden");
-  hudBar.classList.add("hidden");
+  cornerChip.classList.add("hidden");
+  toast(`Loading ${req.emulator_id}...`);
 
   try {
     const [coreRes, romRes, saveRes] = await Promise.all([
@@ -499,24 +744,28 @@ async function startGame(req) {
     worker.onmessage = async (ev) => {
       const msg = ev.data;
       if (msg.type === "ready") {
+        coreHello = msg.hello;
+        coreSettings = msg.settings || msg.hello.settings || [];
         buttonsMeta = msg.hello.buttons || [];
-        gameStatus.textContent = `${msg.hello.emulator.name} ${msg.hello.emulator.version}`;
+        toast(`${msg.hello.emulator.name} ${msg.hello.emulator.version}`);
         await initAudio(msg.soundRate);
       } else if (msg.type === "frame") {
         if (gameCanvas.width !== msg.width || gameCanvas.height !== msg.height) {
           gameCanvas.width = msg.width;
           gameCanvas.height = msg.height;
-          if (msg.aspect > 0) {
-            gameCanvas.style.aspectRatio = String(msg.aspect);
-          }
+          if (msg.aspect > 0) gameCanvas.style.aspectRatio = String(msg.aspect);
         }
         const rgba = new Uint8ClampedArray(msg.rgba);
         gameCtx.putImageData(new ImageData(rgba, msg.width, msg.height), 0, 0);
         if (msg.pcm && audioNode) {
           audioNode.port.postMessage({ pcm: msg.pcm }, [msg.pcm]);
         }
+      } else if (msg.type === "settings") {
+        coreSettings = msg.settings || [];
       } else if (msg.type === "save") {
-        await uploadSave(req.game_id, msg.bytes, msg.note || "auto");
+        await uploadSave(req.game_id, msg.kind || "battery", msg.bytes, msg.note || "auto");
+      } else if (msg.type === "toast") {
+        toast(msg.text);
       } else if (msg.type === "error") {
         exitGame(msg.message);
       }
@@ -524,13 +773,7 @@ async function startGame(req) {
     const transfer = [coreBytes, romBytes];
     if (saveBytes) transfer.push(saveBytes);
     worker.postMessage(
-      {
-        type: "start",
-        coreBytes,
-        romBytes,
-        saveBytes,
-        name: req.title,
-      },
+      { type: "start", coreBytes, romBytes, saveBytes, name: req.title },
       transfer,
     );
   } catch (e) {
@@ -546,7 +789,7 @@ function exitGame(errText = "") {
         worker.terminate();
         worker = null;
       }
-    }, 120);
+    }, 150);
   }
   if (audioCtx) {
     audioCtx.close().catch(() => {});
@@ -554,9 +797,11 @@ function exitGame(errText = "") {
     audioNode = null;
   }
   activeGame = null;
+  isPaused = false;
   keyHeld.clear();
+  pauseOverlay.classList.add("hidden");
   gameOverlay.classList.add("hidden");
-  hudBar.classList.remove("hidden");
+  cornerChip.classList.remove("hidden");
   if (ui) {
     const eb = writeUtf8(errText);
     ui.ef_back_from_game(eb.ptr, eb.len);

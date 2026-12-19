@@ -30,7 +30,72 @@ struct AppState {
     cores_dir: PathBuf,
     saves_dir: PathBuf,
     art_dir: PathBuf,
+    extra_art_dirs: Vec<PathBuf>,
     web_dir: PathBuf,
+}
+
+#[derive(Deserialize)]
+struct CatalogFile {
+    #[serde(default)]
+    games: Vec<CatalogGame>,
+}
+
+#[derive(Deserialize)]
+struct CatalogGame {
+    system: String,
+    rom: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    year: Option<u32>,
+    #[serde(default)]
+    developer: Option<String>,
+    #[serde(default)]
+    genres: Vec<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    cover: Option<String>,
+    #[serde(default)]
+    hero: Option<String>,
+    #[serde(default)]
+    logo: Option<String>,
+}
+
+fn enrich_from_catalogs(roms_dirs: &[PathBuf], games: &mut [scan::GameRecord]) {
+    let mut by_key: std::collections::HashMap<(String, String), CatalogGame> =
+        std::collections::HashMap::new();
+    for root in roms_dirs {
+        let Some(parent) = root.parent() else { continue };
+        let cat_path = parent.join("catalog.json");
+        let Ok(raw) = std::fs::read_to_string(&cat_path) else { continue };
+        let Ok(parsed) = serde_json::from_str::<CatalogFile>(&raw) else { continue };
+        for g in parsed.games {
+            let fname = Path::new(&g.rom)
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_ascii_lowercase();
+            by_key.insert((g.system.to_ascii_lowercase(), fname), g);
+        }
+    }
+    for game in games.iter_mut() {
+        let key = (game.system.to_ascii_lowercase(), game.filename.to_ascii_lowercase());
+        if let Some(cat) = by_key.get(&key) {
+            if let Some(t) = &cat.title {
+                game.title = t.clone();
+            }
+            game.description = cat.description.clone();
+            game.year = cat.year.map(|y| y.to_string());
+            game.developer = cat.developer.clone();
+            if !cat.genres.is_empty() {
+                game.genre = Some(cat.genres.join(", "));
+            }
+            game.box_art = cat.cover.as_deref().map(|p| p.trim_start_matches("art/").to_owned());
+            game.hero = cat.hero.as_deref().map(|p| p.trim_start_matches("art/").to_owned());
+            game.logo = cat.logo.as_deref().map(|p| p.trim_start_matches("art/").to_owned());
+        }
+    }
 }
 
 fn now_secs() -> i64 {
@@ -68,7 +133,11 @@ fn init_db(path: &Path) -> Result<Connection, String> {
              sha256 TEXT NOT NULL,
              created_at INTEGER NOT NULL
          );
-         CREATE INDEX IF NOT EXISTS idx_saves_game ON saves(game_id);",
+         CREATE INDEX IF NOT EXISTS idx_saves_game ON saves(game_id);
+         CREATE TABLE IF NOT EXISTS kv (
+             key TEXT PRIMARY KEY,
+             value TEXT NOT NULL
+         );",
     )
     .map_err(|e| format!("init schema: {e}"))?;
     Ok(conn)
@@ -232,7 +301,10 @@ async fn api_games(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
         scan::list_games(&db, &cores)
     };
     match games {
-        Ok(list) => Json(list).into_response(),
+        Ok(mut list) => {
+            enrich_from_catalogs(&state.roms_dirs, &mut list);
+            Json(list).into_response()
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": e })),
@@ -489,6 +561,40 @@ fn mime_for(path: &Path) -> &'static str {
     }
 }
 
+async fn api_get_settings(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(resp) = check_auth(&state, &headers) {
+        return resp;
+    }
+    let text: String = {
+        let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        db.query_row("SELECT value FROM kv WHERE key = 'settings'", [], |r| r.get(0))
+            .unwrap_or_default()
+    };
+    Json(serde_json::json!({ "text": text })).into_response()
+}
+
+#[derive(Deserialize)]
+struct SettingsReq {
+    text: String,
+}
+
+async fn api_put_settings(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<SettingsReq>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers) {
+        return resp;
+    }
+    let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _ = db.execute(
+        "INSERT INTO kv (key, value) VALUES ('settings', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = ?1",
+        rusqlite::params![req.text],
+    );
+    Json(serde_json::json!({ "ok": true })).into_response()
+}
+
 async fn api_art(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -497,8 +603,17 @@ async fn api_art(
     if let Err(resp) = check_auth(&state, &headers) {
         return resp;
     }
-    let Some(path) = safe_join(&state.art_dir, &key) else {
-        return (StatusCode::BAD_REQUEST, "invalid art path").into_response();
+    let mut found = None;
+    for dir in std::iter::once(&state.art_dir).chain(state.extra_art_dirs.iter()) {
+        if let Some(path) = safe_join(dir, &key)
+            && path.is_file()
+        {
+            found = Some(path);
+            break;
+        }
+    }
+    let Some(path) = found else {
+        return (StatusCode::NOT_FOUND, "art not found").into_response();
     };
     let Ok(bytes) = tokio::fs::read(&path).await else {
         return (StatusCode::NOT_FOUND, "art not found").into_response();
@@ -574,6 +689,18 @@ async fn main() {
     let art_dir = data_dir.join("pictures");
     let _ = std::fs::create_dir_all(&saves_dir);
     let _ = std::fs::create_dir_all(&art_dir);
+    let mut extra_art_dirs = Vec::new();
+    if let Some(env_art) = std::env::var_os("EMUSERVER_ART_DIR") {
+        extra_art_dirs.push(PathBuf::from(env_art));
+    }
+    for root in &roms_dirs {
+        if let Some(parent) = root.parent() {
+            let sibling_art = parent.join("art");
+            if sibling_art.is_dir() {
+                extra_art_dirs.push(sibling_art);
+            }
+        }
+    }
 
     let db_path = data_dir.join("emuserver.sqlite");
     let conn = init_db(&db_path).expect("database initialization failed");
@@ -603,6 +730,7 @@ async fn main() {
         cores_dir,
         saves_dir,
         art_dir,
+        extra_art_dirs,
         web_dir,
     });
 
@@ -619,6 +747,7 @@ async fn main() {
         .route("/api/games/{id}/saves/latest", get(api_save_latest))
         .route("/api/games/{id}/saves/{version_id}", get(api_save_version).delete(api_delete_save))
         .route("/api/library/rescan", post(api_rescan))
+        .route("/api/settings", get(api_get_settings).put(api_put_settings))
         .route("/api/art/{*key}", get(api_art))
         .route("/", get(serve_index))
         .route("/{*path}", get(serve_static))

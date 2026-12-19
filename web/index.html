@@ -36,9 +36,9 @@
       align-items: center;
       justify-content: center;
       background: radial-gradient(circle at 50% 30%, #192133 0%, #0b0e14 70%);
-      z-index: 40;
+      z-index: 50;
     }
-    #login-overlay.hidden { display: none; }
+    #login-overlay.hidden, .hidden { display: none !important; }
     .login-card {
       width: min(420px, 92vw);
       padding: 28px 30px;
@@ -47,17 +47,8 @@
       border-radius: 16px;
       box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
     }
-    .login-card h1 {
-      margin: 0 0 6px;
-      font-size: 24px;
-      letter-spacing: -0.02em;
-    }
-    .login-card p {
-      margin: 0 0 20px;
-      color: #96a2b8;
-      font-size: 14px;
-      line-height: 1.45;
-    }
+    .login-card h1 { margin: 0 0 6px; font-size: 24px; letter-spacing: -0.02em; }
+    .login-card p { margin: 0 0 20px; color: #96a2b8; font-size: 14px; line-height: 1.45; }
     .login-card input {
       width: 100%;
       padding: 11px 13px;
@@ -83,39 +74,31 @@
       cursor: pointer;
     }
     .login-card button:hover { background: #4c88ff; }
-    #login-error {
-      margin-top: 10px;
-      font-size: 13px;
-      color: #ff7a7a;
-      min-height: 18px;
-    }
-    #hud-bar {
+    #login-error { margin-top: 10px; font-size: 13px; color: #ff7a7a; min-height: 18px; }
+
+    /* Minimal corner sign-out chip so the real Rust frontend owns the whole viewport. */
+    #corner-chip {
       position: fixed;
-      top: 10px;
+      bottom: 10px;
       right: 12px;
       display: flex;
-      align-items: center;
       gap: 6px;
-      padding: 4px 6px;
-      background: rgba(13, 16, 23, 0.72);
-      border: 1px solid rgba(255, 255, 255, 0.12);
-      border-radius: 999px;
-      backdrop-filter: blur(10px);
+      opacity: 0.22;
+      transition: opacity 160ms ease;
       z-index: 20;
-      font-size: 12px;
     }
-    #hud-bar.hidden { display: none; }
-    #hud-bar select, #hud-bar button {
-      background: rgba(255, 255, 255, 0.08);
+    #corner-chip:hover { opacity: 1; }
+    #corner-chip button {
+      background: rgba(13, 16, 23, 0.85);
       color: #e8edf5;
-      border: 1px solid rgba(255, 255, 255, 0.12);
+      border: 1px solid rgba(255, 255, 255, 0.16);
       border-radius: 999px;
-      padding: 4px 9px;
+      padding: 4px 10px;
       font-size: 11px;
       cursor: pointer;
-      outline: none;
+      backdrop-filter: blur(8px);
     }
-    #hud-bar button:hover, #hud-bar select:hover { background: rgba(255, 255, 255, 0.16); }
+
     #game-overlay {
       position: fixed;
       inset: 0;
@@ -125,7 +108,6 @@
       justify-content: center;
       z-index: 30;
     }
-    #game-overlay.hidden { display: none; }
     #game-canvas {
       max-width: 100vw;
       max-height: 100vh;
@@ -133,66 +115,166 @@
       height: 100vh;
       image-rendering: pixelated;
       background: #000;
+      touch-action: none;
     }
-    #game-hud {
+    #game-menu-btn {
       position: fixed;
-      top: 12px;
-      left: 50%;
-      transform: translateX(-50%);
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      padding: 6px 10px;
-      background: rgba(12, 15, 20, 0.78);
-      border: 1px solid rgba(255, 255, 255, 0.16);
-      border-radius: 999px;
-      backdrop-filter: blur(8px);
-      font-size: 12px;
-      z-index: 35;
-    }
-    #game-hud button {
-      background: rgba(255, 255, 255, 0.1);
+      top: 10px;
+      right: 12px;
+      opacity: 0.45;
+      transition: opacity 160ms ease;
+      background: rgba(13, 16, 23, 0.85);
       color: #fff;
-      border: 0;
+      border: 1px solid rgba(255, 255, 255, 0.2);
       border-radius: 999px;
-      padding: 5px 10px;
+      padding: 5px 12px;
       font-size: 12px;
       cursor: pointer;
+      z-index: 34;
     }
-    #game-hud button:hover { background: rgba(255, 255, 255, 0.22); }
-    #game-title { font-weight: 600; padding: 0 6px; }
-    #game-status { color: #9eb0cc; font-size: 11px; padding-right: 4px; }
+    #game-menu-btn:hover { opacity: 1; }
+    #game-toast {
+      position: fixed;
+      bottom: 18px;
+      left: 50%;
+      transform: translateX(-50%);
+      padding: 6px 14px;
+      border-radius: 999px;
+      background: rgba(13, 16, 23, 0.88);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      font-size: 12px;
+      color: #e8edf5;
+      z-index: 35;
+      pointer-events: none;
+    }
+
+    /* Full in-game pause menu */
+    #pause-overlay {
+      position: fixed;
+      inset: 0;
+      background: rgba(8, 10, 16, 0.78);
+      backdrop-filter: blur(12px);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      z-index: 40;
+    }
+    .pause-panel {
+      width: min(760px, 94vw);
+      max-height: 88vh;
+      display: flex;
+      flex-direction: column;
+      background: rgba(18, 22, 31, 0.96);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      border-radius: 16px;
+      overflow: hidden;
+      box-shadow: 0 28px 72px rgba(0, 0, 0, 0.6);
+    }
+    .pause-header {
+      padding: 16px 20px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+    }
+    .pause-header h2 { margin: 0; font-size: 18px; }
+    .pause-sub { color: #8fa0b8; font-size: 12px; margin-top: 2px; }
+    .pause-tabs {
+      display: flex;
+      gap: 6px;
+      padding: 10px 20px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .pause-tabs button {
+      background: transparent;
+      color: #b4c0d2;
+      border: 1px solid transparent;
+      border-radius: 999px;
+      padding: 6px 14px;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    .pause-tabs button.active {
+      background: rgba(59, 123, 255, 0.22);
+      border-color: rgba(79, 140, 255, 0.5);
+      color: #fff;
+    }
+    .pause-body {
+      padding: 18px 20px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .action-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+      gap: 10px;
+    }
+    .btn {
+      padding: 10px 14px;
+      border-radius: 10px;
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      background: rgba(255, 255, 255, 0.07);
+      color: #e8edf5;
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      text-align: center;
+    }
+    .btn:hover { background: rgba(255, 255, 255, 0.14); }
+    .btn.primary { background: #3b7bff; border-color: #3b7bff; color: #fff; }
+    .btn.danger { background: rgba(220, 64, 64, 0.2); border-color: rgba(255, 96, 96, 0.45); color: #ffb5b5; }
+    .row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      padding: 10px 12px;
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid rgba(255, 255, 255, 0.07);
+      border-radius: 10px;
+      font-size: 13px;
+    }
+    .row small { color: #8fa0b8; display: block; font-size: 11px; margin-top: 2px; }
+    .row select, .row input[type="range"] {
+      background: #0e121a;
+      color: #f3f6fb;
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      border-radius: 8px;
+      padding: 5px 8px;
+    }
+    .empty-note { color: #8fa0b8; font-size: 13px; padding: 14px 4px; text-align: center; }
   </style>
 </head>
 <body>
   <canvas id="frontend-canvas" tabindex="0"></canvas>
 
-  <div id="hud-bar" class="hidden">
-    <select id="shell-select" title="Shell style">
-      <option value="deck">DECK</option>
-      <option value="kart">KART</option>
-      <option value="folio">FOLIO</option>
-      <option value="forge01">FORGE-01</option>
-    </select>
-    <select id="layout-select" title="Layout">
-      <option value="showcase">Showcase</option>
-      <option value="tiles">Grid</option>
-      <option value="list">List</option>
-      <option value="compact">Table</option>
-    </select>
-    <button id="theme-btn" title="Toggle Dark/Light">Light</button>
-    <button id="rescan-btn" title="Rescan server ROM folders">Rescan</button>
+  <div id="corner-chip" class="hidden">
     <button id="logout-btn" title="Sign out">Sign out</button>
   </div>
 
   <div id="game-overlay" class="hidden">
     <canvas id="game-canvas"></canvas>
-    <div id="game-hud">
-      <span id="game-title"></span>
-      <span id="game-status">Loading...</span>
-      <button id="save-btn">Save</button>
-      <button id="reset-btn">Reset</button>
-      <button id="exit-btn">Exit</button>
+    <button id="game-menu-btn" title="Menu (Esc / F1)">Menu</button>
+    <div id="game-toast" class="hidden"></div>
+  </div>
+
+  <div id="pause-overlay" class="hidden">
+    <div class="pause-panel">
+      <div class="pause-header">
+        <div>
+          <h2 id="pause-title">Paused</h2>
+          <div class="pause-sub" id="pause-sub"></div>
+        </div>
+        <button class="btn primary" id="resume-btn">Resume</button>
+      </div>
+      <div class="pause-tabs">
+        <button data-tab="main" class="active">Game</button>
+        <button data-tab="states">Save States</button>
+        <button data-tab="settings">Core Settings</button>
+      </div>
+      <div class="pause-body" id="pause-body"></div>
     </div>
   </div>
 

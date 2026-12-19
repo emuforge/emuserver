@@ -1,13 +1,18 @@
-// Web Worker running any emuforge forge-wasm core via emuforge-wasm.mjs.
+// Web Worker running any of the 20 emuforge forge-wasm cores via emuforge-wasm.mjs.
 import { loadCore } from "/emuforge-wasm.mjs";
 
 let session = null;
+let coreMeta = null;
 let timer = null;
 let running = false;
+let paused = false;
+let fastForward = false;
+let frameMs = 1000 / 60;
 let lastSaveAt = 0;
 
 function stop() {
   running = false;
+  paused = false;
   if (timer !== null) {
     clearTimeout(timer);
     timer = null;
@@ -17,7 +22,7 @@ function stop() {
       const save = session.saveData();
       if (save && save.byteLength > 0) {
         const copy = save.slice();
-        self.postMessage({ type: "save", bytes: copy.buffer, note: "exit" }, [copy.buffer]);
+        self.postMessage({ type: "save", kind: "battery", bytes: copy.buffer, note: "exit" }, [copy.buffer]);
       }
       session.close();
     } catch {
@@ -25,52 +30,70 @@ function stop() {
     }
     session = null;
   }
+  coreMeta = null;
 }
 
-function stepLoop(frameMs) {
+function emitFrame() {
+  const pic = session.picture();
+  const rgbaCopy = new Uint8Array(pic.rgba).slice();
+  const snd = session.sound();
+  let pcmBuf = null;
+  const transfer = [rgbaCopy.buffer];
+  if (!fastForward && snd && snd.frames > 0) {
+    const copy = new Int16Array(snd.pcm).slice();
+    pcmBuf = copy.buffer;
+    transfer.push(pcmBuf);
+  }
+  self.postMessage(
+    {
+      type: "frame",
+      width: pic.width,
+      height: pic.height,
+      aspect: session.aspect(),
+      rgba: rgbaCopy.buffer,
+      pcm: pcmBuf,
+    },
+    transfer,
+  );
+}
+
+function stepLoop() {
   let nextAt = performance.now();
   const tick = () => {
     if (!running || !session) return;
+    if (paused) {
+      timer = setTimeout(tick, 50);
+      nextAt = performance.now();
+      return;
+    }
     try {
-      session.step();
-      const pic = session.picture();
-      const rgbaCopy = new Uint8Array(pic.rgba).slice();
-      const snd = session.sound();
-      let pcmBuf = null;
-      const transfer = [rgbaCopy.buffer];
-      if (snd && snd.frames > 0) {
-        const copy = new Int16Array(snd.pcm).slice();
-        pcmBuf = copy.buffer;
-        transfer.push(pcmBuf);
+      const steps = fastForward ? 2 : 1;
+      for (let i = 0; i < steps; i++) {
+        session.step();
       }
-      self.postMessage(
-        {
-          type: "frame",
-          width: pic.width,
-          height: pic.height,
-          aspect: session.aspect(),
-          rgba: rgbaCopy.buffer,
-          pcm: pcmBuf,
-        },
-        transfer,
-      );
+      emitFrame();
 
       const now = performance.now();
       if (now - lastSaveAt > 5000 && session.saveDataDirty()) {
         const save = session.saveData();
         if (save && save.byteLength > 0) {
           const copy = save.slice();
-          self.postMessage({ type: "save", bytes: copy.buffer, note: "auto" }, [copy.buffer]);
+          self.postMessage({ type: "save", kind: "battery", bytes: copy.buffer, note: "auto" }, [copy.buffer]);
         }
         lastSaveAt = now;
       }
 
-      nextAt += frameMs;
-      const delay = Math.max(0, nextAt - performance.now());
-      if (performance.now() - nextAt > frameMs * 4) {
+      if (fastForward) {
+        timer = setTimeout(tick, 0);
         nextAt = performance.now();
+      } else {
+        nextAt += frameMs;
+        const delay = Math.max(0, nextAt - performance.now());
+        if (performance.now() - nextAt > frameMs * 4) {
+          nextAt = performance.now();
+        }
+        timer = setTimeout(tick, delay);
       }
-      timer = setTimeout(tick, delay);
     } catch (e) {
       running = false;
       self.postMessage({ type: "error", message: String(e.message || e) });
@@ -85,6 +108,7 @@ self.onmessage = async (ev) => {
     stop();
     try {
       const core = await loadCore(msg.coreBytes);
+      coreMeta = core.hello;
       const localSec = Math.floor(Date.now() / 1000) - new Date().getTimezoneOffset() * 60;
       core.setTime(localSec);
       session = core.open(msg.romBytes, { name: msg.name || "game" });
@@ -97,35 +121,91 @@ self.onmessage = async (ev) => {
         }
       }
       const fps = session.frameRate() || 60;
+      frameMs = 1000 / fps;
       const snd = session.sound();
       running = true;
+      paused = false;
+      fastForward = false;
       lastSaveAt = performance.now();
+      let settings = [];
+      try {
+        const ans = session.call({ call: "settings" });
+        if (ans && Array.isArray(ans.settings)) settings = ans.settings;
+      } catch {
+        settings = core.hello.settings || [];
+      }
       self.postMessage({
         type: "ready",
         hello: core.hello,
+        settings,
         fps,
         soundRate: snd ? snd.rate : 48000,
       });
-      stepLoop(1000 / fps);
+      stepLoop();
     } catch (e) {
       self.postMessage({ type: "error", message: String(e.message || e) });
     }
   } else if (msg.type === "input") {
     if (session) {
-      session.setInput(msg.player || 0, msg.buttons || 0);
+      session.setInput(msg.player || 0, msg.buttons || 0, msg.axes || [0, 0, 0, 0]);
     }
-  } else if (msg.type === "request_save") {
+  } else if (msg.type === "pointer") {
+    if (session) {
+      session.setPointer(msg.dot, msg.buttons || [false, false]);
+    }
+  } else if (msg.type === "pause") {
+    paused = Boolean(msg.paused);
+  } else if (msg.type === "fast_forward") {
+    fastForward = Boolean(msg.on);
+  } else if (msg.type === "request_battery_save") {
     if (session) {
       const save = session.saveData();
       if (save && save.byteLength > 0) {
         const copy = save.slice();
-        self.postMessage({ type: "save", bytes: copy.buffer, note: "manual" }, [copy.buffer]);
+        self.postMessage({ type: "save", kind: "battery", bytes: copy.buffer, note: msg.note || "manual" }, [copy.buffer]);
+      } else {
+        self.postMessage({ type: "toast", text: "No battery RAM for this game" });
+      }
+    }
+  } else if (msg.type === "save_state") {
+    if (session) {
+      try {
+        const state = session.saveState();
+        if (state && state.byteLength > 0) {
+          const copy = state.slice();
+          self.postMessage({ type: "save", kind: "state", bytes: copy.buffer, note: msg.note || "state" }, [copy.buffer]);
+        }
+      } catch (e) {
+        self.postMessage({ type: "toast", text: `Save state failed: ${e.message || e}` });
+      }
+    }
+  } else if (msg.type === "load_state") {
+    if (session && msg.bytes) {
+      try {
+        session.loadState(msg.bytes);
+        emitFrame();
+        self.postMessage({ type: "toast", text: "State loaded" });
+      } catch (e) {
+        self.postMessage({ type: "toast", text: `Load state failed: ${e.message || e}` });
+      }
+    }
+  } else if (msg.type === "set_setting") {
+    if (session) {
+      try {
+        session.call({ call: "set", setting: msg.setting, value: msg.value });
+        const ans = session.call({ call: "settings" });
+        if (ans && Array.isArray(ans.settings)) {
+          self.postMessage({ type: "settings", settings: ans.settings });
+        }
+      } catch (e) {
+        self.postMessage({ type: "toast", text: `Setting failed: ${e.message || e}` });
       }
     }
   } else if (msg.type === "reset") {
     if (session) {
       try {
         session.call({ call: "reset" });
+        self.postMessage({ type: "toast", text: "Console reset" });
       } catch {
         // ignore if unsupported
       }
