@@ -9,4 +9,5 @@ The first one.
 - Saves and savestates are the same on every device, each with its device and its date, and an older
   save can be taken into use again.
 - Profiles for the people of a household, and a key for each device.
+- A key's QR code can be saved as a picture, to send to somebody.
 - A container for x86-64 and arm64, with HTTPS.
