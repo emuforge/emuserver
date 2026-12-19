@@ -6,8 +6,9 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
-use forge_app::shell::View;
+use forge_app::shell::{Button, View};
 use forge_app::standalone::Waker;
+use forge_app::ui_inspect::UiRecorder;
 use frontend::front::Front;
 use frontend::home::Home;
 use frontend::library::Library;
@@ -698,4 +699,29 @@ fn a_new_game_is_told_of() {
             return;
         }
     }
+}
+
+#[test]
+fn an_app_whose_server_is_not_there_can_go_to_another_library() {
+    let data = tempfile::tempdir().expect("a folder");
+    game(&data.path().join("games/nes/My own.nes"), 9, 4096);
+    let port = std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).expect("a port").port();
+    let server = format!("server = srv-1|Home|http://127.0.0.1:{port}|Admin|efr_x");
+    let settings = Settings::parse(&format!("online = off\n{server}\nactive_server = srv-1"));
+    let file = data.path().join("library.sqlite");
+    let library = Library::open(&file, &frontend::places::folders(&settings, data.path())).expect("a library");
+    let mut front = Front::new(Home::new(library, Vec::new(), false, None), settings, data.path().into(), true);
+    front.shown(Waker::none());
+    assert_eq!(front.home.source.as_ref().map(|s| (s.name.as_str(), &s.why)), Some(("Home", &None)));
+    run(&mut front, |f| f.home.source.as_ref().is_some_and(|s| s.why.is_some()));
+    assert!(front.home.library.games.is_empty(), "the own games are not the server's");
+    assert!(front.next().is_some(), "it is asked again");
+
+    front.press(Button::South);
+    let mut seen = UiRecorder::default();
+    front.inspect((1280, 720), &mut seen);
+    assert!(format!("{seen:?}").contains("Pair Server"), "the settings of servers are open");
+    front.use_library(None);
+    run(&mut front, |f| f.home.library.games.len() == 1);
+    assert_eq!(front.home.source, None);
 }
