@@ -25,6 +25,8 @@ EMUSERVER_BIND="0.0.0.0:8080" \
 Optional environment variables:
 - `EMUSERVER_PUBLIC_URL` - explicit origin embedded in QR pairing codes (e.g. `https://emu.home.lan`). Defaults to `X-Forwarded-Proto` + `Host`.
 - `EMUSERVER_ART_DIR` - optional extra artwork directory (sibling `art/` directories next to configured ROM folders are detected automatically).
+- `EMUSERVER_NATIVE_CORES_DIR` - optional folder of native emulator cores advertised via `/api/stream/capabilities` for Phase 4 `selkies` remote streaming.
+- `EMUSERVER_ICE_SERVERS` - optional STUN/TURN configuration flag advertised to remote streaming clients.
 
 On first start, a random root key (`efr_...`) is printed and saved to `./data/root_key` (`0600`).
 Open `http://localhost:8080`, enter the root key (or a scoped `efk_...` / `efk_...@host` pairing key),
