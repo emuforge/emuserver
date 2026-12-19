@@ -12,8 +12,8 @@ function canCache() {
   return typeof caches !== "undefined" && typeof caches.open === "function";
 }
 
-async function fetchStreamedBytes(url, onProgress, size) {
-  const res = await fetch(url, { credentials: "same-origin" });
+async function fetchStreamedBytes(url, onProgress, size, signal) {
+  const res = await fetch(url, { credentials: "same-origin", signal });
   if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
   // Of what is packed on its way, the length says nothing of what comes out.
   const total = size || (res.headers.get("content-encoding") ? 0 : Number(res.headers.get("content-length")) || 0);
@@ -41,7 +41,7 @@ async function fetchStreamedBytes(url, onProgress, size) {
   return { buf: out.buffer, headers: res.headers };
 }
 
-async function getCachedOrFetch(bucketName, cacheKey, url, onProgress, contentType) {
+async function getCachedOrFetch(bucketName, cacheKey, url, onProgress, contentType, signal) {
   if (canCache()) {
     try {
       const cache = await caches.open(bucketName);
@@ -51,32 +51,33 @@ async function getCachedOrFetch(bucketName, cacheKey, url, onProgress, contentTy
         if (onProgress) onProgress(buf.byteLength, buf.byteLength);
         return { buf, cached: true };
       }
-      const { buf, headers } = await fetchStreamedBytes(url, onProgress);
+      const { buf, headers } = await fetchStreamedBytes(url, onProgress, 0, signal);
       const storeHeaders = new Headers({
         "Content-Type": headers.get("content-type") || contentType,
         "Content-Length": String(buf.byteLength),
       });
       await cache.put(cacheKey, new Response(buf.slice(0), { status: 200, headers: storeHeaders }));
       return { buf, cached: false };
-    } catch {
+    } catch (e) {
+      if (signal?.aborted) throw e;
       // Fallback straight to network if cache quota is exceeded or blocked.
     }
   }
-  const { buf } = await fetchStreamedBytes(url, onProgress);
+  const { buf } = await fetchStreamedBytes(url, onProgress, 0, signal);
   return { buf, cached: false };
 }
 
 // A core's address has its version in it, so the browser's own cache keeps it, packed, for good.
-export async function fetchCore(core, onProgress) {
+export async function fetchCore(core, onProgress, signal) {
   const url = `/api/cores/${encodeURIComponent(core.id)}?v=${encodeURIComponent(core.version)}`;
-  const { buf } = await fetchStreamedBytes(url, onProgress, core.size);
+  const { buf } = await fetchStreamedBytes(url, onProgress, core.size, signal);
   return buf;
 }
 
-export function fetchRomCached(gameId, versionTag, onProgress) {
+export function fetchRomCached(gameId, versionTag, onProgress, signal) {
   const url = `/api/games/${encodeURIComponent(gameId)}/rom`;
   const key = `${url}?v=${encodeURIComponent(versionTag || "0")}`;
-  return getCachedOrFetch(ROM_CACHE, key, url, onProgress, "application/octet-stream");
+  return getCachedOrFetch(ROM_CACHE, key, url, onProgress, "application/octet-stream", signal);
 }
 
 // The games that are kept whole here. Cores, pictures and discs are in the browser's own cache.

@@ -725,3 +725,83 @@ fn an_app_whose_server_is_not_there_can_go_to_another_library() {
     run(&mut front, |f| f.home.library.games.len() == 1);
     assert_eq!(front.home.source, None);
 }
+
+#[test]
+fn a_game_is_downloaded_to_the_own_library_and_asks_before_it_overwrites() {
+    let server = Server::start();
+    let disc = server.home.path().join("library/psx/A Disc (USA)");
+    std::fs::create_dir_all(&disc).expect("a folder");
+    std::fs::write(
+        disc.join("A Disc (USA).cue"),
+        "FILE \"T1.bin\" BINARY\n  TRACK 01 MODE2/2352\n    INDEX 01 00:00:00\nFILE \"T2.bin\" BINARY\n  TRACK 02 AUDIO\n    INDEX 01 00:00:00\n",
+    )
+    .expect("a cue sheet");
+    std::fs::write(disc.join("T1.bin"), vec![1; 2352 * 300]).expect("a track");
+    std::fs::write(disc.join("T2.bin"), vec![2; 9 << 20]).expect("a track");
+    server.post(&server.root, "/api/library/rescan", &json!({}));
+
+    // The player's own folder of games has one for the PlayStation, and none for the NES.
+    let (data, roms) = (tempfile::tempdir().expect("a folder"), tempfile::tempdir().expect("a folder"));
+    std::fs::create_dir(roms.path().join("PlayStation")).expect("a folder");
+    let text = format!(
+        "online = off\nserver = srv-1|Home|{}|Admin|{}\nactive_server = srv-1\n",
+        server.url, server.root
+    );
+    let mut settings = Settings::parse(&text);
+    settings.add_rom_root(frontend::settings::Place::Path(roms.path().into()));
+    let file = data.path().join("library.sqlite");
+    let library = Library::open(&file, &frontend::places::folders(&settings, data.path())).expect("a library");
+    let mut front = Front::new(Home::new(library, Vec::new(), false, None), settings, data.path().into(), true);
+    front.shown(Waker::none());
+    run(&mut front, |f| f.home.library.games.len() == 4);
+    let path = |front: &Front, name: &str| {
+        front.home.library.games.iter().find(|g| g.name() == name).expect("a game").path.clone()
+    };
+    let said = |f: &mut Front, what: &str| f.home.said.as_ref().is_some_and(|(s, _)| s.contains(what));
+
+    // All files of a disc, in a folder of its own, once all of them are there.
+    front.home.wants_download = Some(path(&front, "A Disc"));
+    run(&mut front, |f| said(f, "A Disc is in"));
+    let here = roms.path().join("PlayStation/A Disc (USA)");
+    for name in ["A Disc (USA).cue", "T1.bin", "T2.bin"] {
+        assert_eq!(std::fs::read(here.join(name)).ok(), std::fs::read(disc.join(name)).ok(), "{name}");
+    }
+    assert_eq!(std::fs::read_dir(&here).expect("a folder").count(), 3, "nothing else is left");
+
+    // It is there now: the player is asked, and keeps theirs.
+    std::fs::write(here.join("T1.bin"), b"mine").expect("a track");
+    front.home.said = None;
+    front.home.wants_download = Some(path(&front, "A Disc"));
+    run(&mut front, |f| f.home.asks());
+    front.press(Button::East);
+    run(&mut front, |f| !f.home.downloading && !f.home.asks());
+    assert_eq!(std::fs::read(here.join("T1.bin")).expect("a track"), b"mine");
+    // Or takes the server's.
+    front.home.wants_download = Some(path(&front, "A Disc"));
+    run(&mut front, |f| f.home.asks());
+    front.press(Button::Right);
+    front.press(Button::South);
+    run(&mut front, |f| said(f, "A Disc is in"));
+    assert_eq!(std::fs::read(here.join("T1.bin")).expect("a track").len(), 2352 * 300);
+
+    // A system without a folder gets one, and the game is in the own library.
+    front.home.wants_download = Some(path(&front, "Two"));
+    run(&mut front, |f| said(f, "Two is in"));
+    assert!(roms.path().join("nes/Two.nes").is_file());
+    front.use_library(None);
+    run(&mut front, |f| f.home.library.games.len() == 2);
+
+    // One that is stopped leaves nothing.
+    front.use_library(Some("srv-1".into()));
+    run(&mut front, |f| f.server_mode && f.home.library.games.len() == 4);
+    std::fs::remove_dir_all(&here).expect("the folder that the test made");
+    front.home.wants_download = Some(path(&front, "A Disc"));
+    run(&mut front, |f| f.home.downloading);
+    front.home.wants_cancel = true;
+    run(&mut front, |f| !f.home.downloading);
+    let end = Instant::now() + Duration::from_secs(5);
+    while (here.exists() || data.path().join("downloading.txt").exists()) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!here.exists(), "nothing is left of it");
+}

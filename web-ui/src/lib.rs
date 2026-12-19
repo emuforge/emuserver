@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use forge_app::clock::Instant;
 use forge_app::hotkeys::{HotkeyAction, HotkeyTracker, Hotkeys};
 use forge_app::standalone::Waker;
-use forge_app::shell::{Button, DisplayMetrics, DragPhase, Ended, PadSnapshot, Point, View};
+use forge_app::shell::{Button, DisplayMetrics, DragPhase, Ended, Held, PadSnapshot, Point, View};
 use frontend::draw::Text;
 use frontend::front::Front;
 use frontend::home::{Home, Layout};
@@ -27,6 +27,7 @@ use overlay::{CoreSetting, LoadingState, PauseMenu, StateItem};
 use serde::{Deserialize, Serialize};
 
 struct WebState {
+    held: Held,
     front: Front,
     loading: Option<LoadingState>,
     pause: PauseMenu,
@@ -44,6 +45,13 @@ struct WebState {
     asks: Vec<Ask>,
     /// Set when something arrived that the view has to look at.
     woken: Arc<AtomicBool>,
+}
+
+impl WebState {
+    /// The player does not want the game that is loading.
+    fn cancel_loading(&mut self) {
+        self.front.pending_actions.push(r#"{"action":"cancel_loading"}"#.into());
+    }
 }
 
 thread_local! {
@@ -156,6 +164,7 @@ pub extern "C" fn ef_init(width: u32, height: u32, scale: f32, touch: u32) {
     STATE.with(|cell| {
         *cell.borrow_mut() = Some(WebState {
             front,
+            held: Held::default(),
             loading: None,
             pause,
             hotkeys,
@@ -686,6 +695,25 @@ pub extern "C" fn ef_set_dark(dark: u32) {
     });
 }
 
+/// A QR code as a picture (PNG) to send to somebody, from `{"text", "name", "browser"}`: its length,
+/// or 0.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_qr_png(ptr: *const u8, len: usize) -> usize {
+    #[derive(Deserialize)]
+    struct Wanted {
+        text: String,
+        name: String,
+        browser: bool,
+    }
+    let Ok(wanted) = serde_json::from_str::<Wanted>(read_str(ptr, len)) else { return 0 };
+    let what = if wanted.browser { "Scan to open the games in a browser" } else { "Scan with the emuforge app: Pair with a Server" };
+    let png = frontend::qr::picture(&wanted.text, [what, &wanted.name]);
+    with_state(|st| {
+        st.out_buf = png.unwrap_or_default();
+        st.out_buf.len()
+    })
+}
+
 /// Shows or updates the in-canvas ROM/core download loading screen.
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_set_loading(ptr: *const u8, len: usize) {
@@ -822,6 +850,33 @@ pub extern "C" fn ef_draw_len() -> usize {
     with_state(|st| st.rgba.len())
 }
 
+/// What the gamepads hold (a bit for each button, `0..14`): a press, and again while a direction or
+/// a trigger is held, as in the app. `1` when something was pressed.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_pad_held(codes: u32) -> u32 {
+    let held = (0..14)
+        .filter(|code| codes & (1 << code) != 0)
+        .filter_map(btn_from_code)
+        .fold(0, |held, button| held | button.bit());
+    let pressed = with_state(|st| {
+        let pressed = st.held.update(held, Instant::now());
+        let locked = !st.pause.open && (st.front.capturing_input() || st.front.lock_gamepad_nav());
+        if locked { Vec::new() } else { pressed }
+    });
+    for button in &pressed {
+        if let Some(code) = (0..14).find(|&code| btn_from_code(code) == Some(*button)) {
+            ef_press(code);
+        }
+    }
+    u32::from(!pressed.is_empty())
+}
+
+/// What is held now ended a game: it is no press here.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_pad_rest() {
+    with_state(|st| st.held.rest(Instant::now()));
+}
+
 /// Delivers a standard gamepad/keyboard navigation button press (`0..14`).
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_press(code: u32) {
@@ -829,6 +884,11 @@ pub extern "C" fn ef_press(code: u32) {
     with_state(|st| {
         if st.pause.open {
             st.pause.press(btn);
+        } else if st.loading.is_some() {
+            // Nothing under it hears of a press.
+            if btn == Button::East {
+                st.cancel_loading();
+            }
         } else {
             let _ = st.front.press(btn);
         }
@@ -847,6 +907,10 @@ pub extern "C" fn ef_point(x: f64, y: f64, how: u32) {
     with_state(|st| {
         if st.pause.open {
             st.pause.point((x, y));
+        } else if st.loading.is_some() {
+            if overlay::loading_cancel(st.size).contains((x as f32, y as f32)) {
+                st.cancel_loading();
+            }
         } else {
             let _ = st.front.point((x, y), p);
         }

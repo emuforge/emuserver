@@ -18,6 +18,21 @@ pub struct LoadingState {
     pub detail: String,
 }
 
+/// The card of the loading screen, and how large its parts are.
+fn loading_card(size: (u32, u32)) -> (Rect, f32) {
+    let (w, h) = (size.0 as f32, size.1 as f32);
+    let u = (h / 720.0).clamp(0.75, 1.8);
+    let cw = (w * 0.62).clamp(320.0 * u, 680.0 * u).min(w - 16.0);
+    let ch = 220.0 * u;
+    (Rect::new((w - cw) * 0.5, (h - ch) * 0.5, cw, ch), u)
+}
+
+/// Where its Cancel button is.
+pub fn loading_cancel(size: (u32, u32)) -> Rect {
+    let (card, u) = loading_card(size);
+    Rect::new(card.x + (card.w - 160.0 * u) * 0.5, card.y + card.h + 34.0 * u, 160.0 * u, 46.0 * u)
+}
+
 /// Renders the themed ROM/core download loading screen directly onto the full-viewport canvas.
 pub fn draw_loading(
     rgba: &mut [u8],
@@ -30,15 +45,13 @@ pub fn draw_loading(
     let c = &theme.colours;
     let w = size.0 as f32;
     let h = size.1 as f32;
-    let u = (h / 720.0).clamp(0.75, 1.8);
+    let (card, u) = loading_card(size);
+    let (cw, ch) = (card.w, card.h);
 
     // Rich themed background matching the active shell.
     canvas.fill(Rect::new(0.0, 0.0, w, h), c.background);
     let mut glow = c.accent;
     glow.3 = 38;
-    let cw = (w * 0.62).clamp(320.0 * u, 680.0 * u);
-    let ch = 220.0 * u;
-    let card = Rect::new((w - cw) * 0.5, (h - ch) * 0.5, cw, ch);
     canvas.rounded(
         Rect::new(card.x - 18.0 * u, card.y - 18.0 * u, card.w + 36.0 * u, card.h + 36.0 * u),
         28.0 * u,
@@ -46,6 +59,12 @@ pub fn draw_loading(
     );
     canvas.rounded(card, 16.0 * u, c.panel);
     canvas.outline(card, 16.0 * u, (1.5 * u).max(1.0), c.high);
+
+    let cancel = loading_cancel(size);
+    canvas.rounded(cancel, 12.0 * u, c.raised);
+    canvas.outline(cancel, 12.0 * u, (1.5 * u).max(1.0), c.high);
+    let at = (cancel.x + cancel.w * 0.5, cancel.y + cancel.h * 0.5 + 5.5 * u);
+    text.draw_centred(&mut canvas, at, "Cancel", 15.0 * u, Face::Bold, c.text);
 
     let pad = 28.0 * u;
     let badge_txt = format!("{}  /  {}", state.system.to_ascii_uppercase(), state.emulator_id);

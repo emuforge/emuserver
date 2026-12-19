@@ -59,6 +59,7 @@ let dragging = false;
 let activeGame = null;
 let discComing = null;
 let isLoading = false;
+let stopLoading = null;
 let isPaused = false;
 let fastForward = false;
 let ffHoldPad = false;
@@ -83,9 +84,8 @@ let buttonsMeta = [];
 let keyHeld = new Set();
 let lastInputKey = "";
 let playSession = "";
-let lastUiPadMask = 0;
 // Since when the gamepad does nothing in the menus until all of it is let go.
-let padRests = null;
+let padRests = false;
 let lastGuideHeld = false;
 let imageInFlight = new Set();
 let toastTimer = null;
@@ -419,6 +419,20 @@ async function dispatchFrontAction(raw) {
     await clearAllCaches();
     await refreshServerInfo();
     toast("Cleared local browser cache");
+  } else if (msg.action === "cancel_loading") {
+    if (activeGame && isLoading) exitGame();
+  } else if (msg.action === "server_save_qr") {
+    const asked = writeUtf8(JSON.stringify(msg));
+    const length = ui.ef_qr_png(asked.ptr, asked.len);
+    asked.free();
+    if (!length) return toast("There is no picture of it");
+    const name = (msg.name || "key").replace(/[^\p{L}\p{N} _-]/gu, "").trim() || "key";
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(new Blob([readOutBytes(length).slice()], { type: "image/png" }));
+    link.download = `emuforge ${name}.png`;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+    toast("Whoever has this picture can sign in with it");
   } else if (msg.action === "server_copy") {
     if (msg.text && navigator.clipboard) {
       navigator.clipboard.writeText(msg.text).then(() => toast("Copied pairing string")).catch(() => {});
@@ -833,7 +847,7 @@ function showPictures() {
 
 function setPaused(next) {
   isPaused = next;
-  if (next) padRests = performance.now();
+  if (next) padRests = true;
   if (worker) worker.postMessage({ type: "pause", paused: next });
   if (next) {
     feCanvas.classList.remove("hidden");
@@ -973,7 +987,6 @@ function pollGamepad() {
   const pad = connected[0];
   if (!pad) {
     lastGuideHeld = false;
-    lastUiPadMask = 0;
     blockGameInput = false;
     if (ffHoldPad) {
       ffHoldPad = false;
@@ -1028,12 +1041,12 @@ function pollGamepad() {
   ];
   let mask = 0;
   for (let i = 0; i < state.length; i++) if (state[i]) mask |= 1 << i;
-  const pressed = mask & ~lastUiPadMask;
-  lastUiPadMask = mask;
-  if (padRests !== null) {
-    if (mask === 0 && performance.now() - padRests > 250) padRests = null;
-    return;
+  if (padRests) {
+    padRests = false;
+    ui.ef_pad_rest();
   }
+  // The same repeats, locks and rests as in the app.
+  if (ui.ef_pad_held(mask)) requestDraw();
   if (ui.ef_capturing()) {
     const capMap = [
       [12, "up"], [13, "down"], [14, "left"], [15, "right"],
@@ -1051,10 +1064,6 @@ function pollGamepad() {
       }
     }
     return;
-  }
-  if (pressed) {
-    for (let i = 0; i < 14; i++) if (pressed & (1 << i)) ui.ef_press(i);
-    requestDraw();
   }
 }
 
@@ -1257,7 +1266,7 @@ function attachInputListeners() {
   });
 
   feCanvas.addEventListener("pointermove", (e) => {
-    if (!ui || (activeGame && !isPaused)) return;
+    if (!ui || (activeGame && !isPaused && !isLoading)) return;
     const { dpr } = viewport();
     const x = e.clientX * dpr;
     const y = e.clientY * dpr;
@@ -1279,7 +1288,7 @@ function attachInputListeners() {
   });
 
   feCanvas.addEventListener("pointerdown", (e) => {
-    if (!ui || (activeGame && !isPaused)) return;
+    if (!ui || (activeGame && !isPaused && !isLoading)) return;
     feCanvas.focus();
     const { dpr } = viewport();
     const x = e.clientX * dpr;
@@ -1317,7 +1326,7 @@ function attachInputListeners() {
   });
 
   feCanvas.addEventListener("dblclick", (e) => {
-    if (!ui || (activeGame && !isPaused)) return;
+    if (!ui || (activeGame && !isPaused && !isLoading)) return;
     const { dpr } = viewport();
     ui.ef_point(e.clientX * dpr, e.clientY * dpr, 1);
     requestDraw();
@@ -1326,7 +1335,7 @@ function attachInputListeners() {
   feCanvas.addEventListener("contextmenu", (e) => e.preventDefault());
 
   feCanvas.addEventListener("wheel", (e) => {
-    if (!ui || (activeGame && !isPaused)) return;
+    if (!ui || (activeGame && !isPaused && !isLoading)) return;
     e.preventDefault();
     const { dpr } = viewport();
     if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
@@ -1481,7 +1490,7 @@ const DISC_SYSTEMS = new Set(["psx", "md", "pcengine", "neogeo"]);
 const isStreamed = (game) => DISC_SYSTEMS.has(game?.system) && /\.(chd|cue|iso|m3u)$/i.test(game.file);
 
 // What the worker opens a game from: its files, with where they are read, or its bytes.
-async function gameSource(game, id, onProgress) {
+async function gameSource(game, id, onProgress, signal) {
   if (isStreamed(game)) {
     const at = `/api/games/${encodeURIComponent(id)}/files`;
     const files = await apiJson(at);
@@ -1495,17 +1504,17 @@ async function gameSource(game, id, onProgress) {
       })),
     };
   }
-  const { buf } = await fetchRomCached(id, game ? `${game.size}-${game.modified}` : "0", onProgress);
+  const { buf } = await fetchRomCached(id, game ? `${game.size}-${game.modified}` : "0", onProgress, signal);
   return { name: game?.file, bytes: buf, isDisc: DISC_SYSTEMS.has(game?.system) && /\.zip$/i.test(game.file) };
 }
 
 // The arcade sets of the same parent: a clone's ZIP often has only the chips that differ.
-async function setsBeside(game) {
+async function setsBeside(game, signal) {
   if (game?.system !== "arcade" || !game.game) return undefined;
   const files = {};
   for (const other of gamesById.values()) {
     if (other.system !== "arcade" || other.file === game.file || other.game?.id !== game.game.id) continue;
-    const { buf } = await fetchRomCached(other.id, `${other.size}-${other.modified}`);
+    const { buf } = await fetchRomCached(other.id, `${other.size}-${other.modified}`, undefined, signal);
     files[other.file] = new Uint8Array(buf);
   }
   return files;
@@ -1561,15 +1570,20 @@ async function startGame(req) {
     });
   };
   tell("core", 0, 0);
+  const told = gamesById.get(req.game_id);
+  if (told && !isStreamed(told)) tell("game", 0, told.size);
+  const coming = new AbortController();
+  stopLoading = () => coming.abort();
+  const { signal } = coming;
 
   try {
     const core = await coreOf(req);
     if (!core) return;
     const gMeta = gamesById.get(req.game_id);
     const [coreBytes, source, files, saveBytes, kept] = await Promise.all([
-      fetchCore(core, (loaded, total) => tell("core", loaded, total)),
-      gameSource(gMeta, req.game_id, (loaded, total) => tell("game", loaded, total)),
-      setsBeside(gMeta),
+      fetchCore(core, (loaded, total) => tell("core", loaded, total), signal),
+      gameSource(gMeta, req.game_id, (loaded, total) => tell("game", loaded, total), signal),
+      setsBeside(gMeta, signal),
       fetch(`/api/games/${encodeURIComponent(req.game_id)}/saves/latest?kind=battery`, {
         credentials: "same-origin",
       }).then((res) => (res.status === 200 ? res.arrayBuffer() : null)),
@@ -1647,22 +1661,24 @@ async function startGame(req) {
       transfer,
     );
   } catch (e) {
+    // The player left while it came.
+    if (activeGame !== req) return;
     exitGame(String(e.message || e));
   }
 }
 
 function exitGame(errText = "") {
   // What ended the game is no press on the screen that comes: Start would open its menu.
-  padRests = performance.now();
+  padRests = true;
   lastGuideHeld = true;
+  stopLoading?.();
+  stopLoading = null;
   if (worker) {
-    worker.postMessage({ type: "stop" });
-    setTimeout(() => {
-      if (worker) {
-        worker.terminate();
-        worker = null;
-      }
-    }, 150);
+    // Another game may have a worker by then.
+    const old = worker;
+    worker = null;
+    old.postMessage({ type: "stop" });
+    setTimeout(() => old.terminate(), 150);
   }
   if (audioCtx) {
     audioCtx.close().catch(() => {});
