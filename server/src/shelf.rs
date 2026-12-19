@@ -156,12 +156,15 @@ fn folders(roots: &[PathBuf]) -> Vec<(usize, PathBuf)> {
     all
 }
 
-/// The emulators whose cores the library needs: those of its discs.
+/// The emulators whose cores the library needs to know its games: those of its discs, and the
+/// arcade's, which knows the sets.
 fn needed(library: &Library) -> Vec<String> {
     let mut all: Vec<String> = library
         .games
         .iter()
-        .filter(|game| identify::is_disc_of(SYSTEMS[game.system].folder, &game.path))
+        .filter(|game| {
+            game.is_arcade() || identify::is_disc_of(SYSTEMS[game.system].folder, &game.path)
+        })
         .filter_map(|game| SYSTEMS[game.system].emulator_id().map(str::to_owned))
         .collect();
     all.sort();

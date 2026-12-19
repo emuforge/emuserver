@@ -606,7 +606,12 @@ async fn api_game_file(
     }
     let list = state.shelf.list();
     let folder = list.file(&id).and_then(|entry| entry.path.parent());
-    match folder.and_then(|folder| safe_join(folder, &name)).filter(|path| path.is_file()) {
+    let beside = |path: PathBuf| match (path.parent(), path.file_name().and_then(|n| n.to_str())) {
+        (Some(folder), Some(name)) => forge_disc::opened::beside(folder, name),
+        _ => path,
+    };
+    let path = folder.and_then(|folder| safe_join(folder, &name)).map(beside);
+    match path.filter(|path| path.is_file()) {
         Some(path) => send_file(&path, &headers).await,
         None => not_found("there is no such file beside the game"),
     }

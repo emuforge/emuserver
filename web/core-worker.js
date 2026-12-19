@@ -111,7 +111,7 @@ self.onmessage = async (ev) => {
       coreMeta = core.hello;
       const localSec = Math.floor(Date.now() / 1000) - new Date().getTimezoneOffset() * 60;
       core.setTime(localSec);
-      session = core.open(msg.romBytes, { name: msg.name || "game" });
+      session = core.open(msg.romBytes, { name: msg.name || "game", files: msg.files });
       session.plug(1);
       if (msg.coreSettings && typeof msg.coreSettings === "object") {
         for (const [setting, value] of Object.entries(msg.coreSettings)) {

@@ -135,6 +135,9 @@ were not played for longest make room. A read waits for its block, and so does t
 gets them through `emuforge_files` (`emuforge.h`, interface 0.3). With an older core, the app
 downloads the file first.
 
+An arcade set comes with those of the same parent, as a clone's ZIP often has only the chips that
+differ. ROMs that are only in a device's or another game's ZIP do not come yet.
+
 The discs of a game are the files whose names differ only by "Disc 1". The menu over the game puts
 another one in: a streamed one at once, a ZIP once it is downloaded. The session is of that disc from
 then on, as its savestates are, and the game starts with it the next time.

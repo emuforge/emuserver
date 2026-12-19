@@ -73,7 +73,7 @@ let audioNode = null;
 let gainNode = null;
 let coreAspect = 0;
 let appSettings = {
-  aspect: "4:3",
+  aspect: "Console",
   integer_scale: false,
   volume: 100,
   show_fps: false,
@@ -1332,10 +1332,12 @@ function applyAppSetting(id, value) {
       document.exitFullscreen?.().catch(() => {});
     }
   } else if (id === "aspect") {
-    if (value === "4:3") gameCanvas.style.aspectRatio = "4 / 3";
-    else if (value === "16:9") gameCanvas.style.aspectRatio = "16 / 9";
-    else if (value === "Stretch") gameCanvas.style.aspectRatio = "auto";
-    else if (coreAspect > 0) gameCanvas.style.aspectRatio = String(coreAspect);
+    // The game's own shape, as large as the window has room for, unless the player chose another.
+    const shape = { "4:3": 4 / 3, "16:9": 16 / 9 }[value] || (coreAspect > 0 ? coreAspect : 4 / 3);
+    const stretch = value === "Stretch";
+    gameCanvas.style.aspectRatio = stretch ? "auto" : String(shape);
+    gameCanvas.style.width = stretch ? "100vw" : `min(100vw, calc(100vh * ${shape}))`;
+    gameCanvas.style.height = stretch ? "100vh" : "auto";
   } else if (id === "integer_scale") {
     gameCanvas.style.imageRendering = value ? "pixelated" : "auto";
   } else if (id === "volume" && gainNode) {
@@ -1394,10 +1396,23 @@ async function uploadSave(gameId, kind, bytes, note = "auto") {
   }
 }
 
+// The arcade sets of the same parent: a clone's ZIP often has only the chips that differ.
+async function setsBeside(game) {
+  if (game?.system !== "arcade" || !game.game) return undefined;
+  const files = {};
+  for (const other of gamesById.values()) {
+    if (other.system !== "arcade" || other.file === game.file || other.game?.id !== game.game.id) continue;
+    const { buf } = await fetchRomCached(other.id, `${other.size}-${other.modified}`);
+    files[other.file] = new Uint8Array(buf);
+  }
+  return files;
+}
+
 async function startGame(req) {
   // What is saved from here on is one save, however often it is written.
   playSession = Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, "0")).join("");
   activeGame = req;
+  coreAspect = 0;
   coreHello = null;
   buttonsMeta = [];
   lastInputKey = "";
@@ -1447,6 +1462,7 @@ async function startGame(req) {
         });
       },
     );
+    const files = await setsBeside(gMeta);
     if (romCached) console.info(`[emuserver] cache hit: rom ${req.game_id}`);
     // Record play count & timestamp for this profile on emuserver (fire-and-forget).
     fetch(`/api/plays/${encodeURIComponent(req.game_id)}`, {
@@ -1498,10 +1514,10 @@ async function startGame(req) {
         if (gameCanvas.width !== msg.width || gameCanvas.height !== msg.height) {
           gameCanvas.width = msg.width;
           gameCanvas.height = msg.height;
-          if (msg.aspect > 0) {
-            coreAspect = msg.aspect;
-            applyAppSetting("aspect", appSettings.aspect);
-          }
+        }
+        if (msg.aspect > 0 && msg.aspect !== coreAspect) {
+          coreAspect = msg.aspect;
+          applyAppSetting("aspect", appSettings.aspect);
         }
         const rgba = new Uint8ClampedArray(msg.rgba);
         gameCtx.putImageData(new ImageData(rgba, msg.width, msg.height), 0, 0);
@@ -1537,7 +1553,7 @@ async function startGame(req) {
     const transfer = [coreBytes, romBytes];
     if (saveBytes) transfer.push(saveBytes);
     worker.postMessage(
-      { type: "start", coreBytes, romBytes, saveBytes, coreSettings: coreSettingsCache, name: req.title },
+      { type: "start", coreBytes, romBytes, saveBytes, coreSettings: coreSettingsCache, name: gMeta?.file || req.title, files },
       transfer,
     );
   } catch (e) {
