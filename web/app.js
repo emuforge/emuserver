@@ -1740,7 +1740,6 @@ async function startGame(req) {
         setLoading(null);
         gameCanvas.classList.remove("hidden");
         feCanvas.classList.add("hidden");
-        toast(`${coreHello.emulator.name} ${coreHello.emulator.version} - Press Guide / Esc for menu`);
         await initAudio(msg.soundRate);
       } else if (msg.type === "frame") {
         if (msg.aspect > 0) coreAspect = msg.aspect;
