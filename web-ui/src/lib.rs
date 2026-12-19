@@ -19,7 +19,7 @@ use frontend::home::{Home, Layout};
 use frontend::library::Library;
 use frontend::meta::Meta;
 use frontend::meta::link::{Ask, Remote, Tell};
-use frontend::remote::{self, RemoteGame};
+use frontend::remote::{self, RemoteGame, Save, SavedGame};
 use frontend::settings::Settings;
 use frontend::setup::{ServerInfo, ServerKeyInfo, ServerProfileSummary};
 use frontend::theme::{ThemeMode, UiStyle};
@@ -596,6 +596,39 @@ pub extern "C" fn ef_own_art(ptr: *const u8, len: usize) {
     with_state(|st| {
         st.front.home.own_art(bytes);
         st.front.mark_changed();
+    });
+}
+
+/// What the screens of saves ask of the server, as a JSON list, or nothing.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_take_save_asks() -> usize {
+    with_state(|st| {
+        let asks = st.front.take_save_asks();
+        if asks.is_empty() {
+            return 0;
+        }
+        st.out_buf = serde_json::to_vec(&asks).unwrap_or_default();
+        st.out_buf.len()
+    })
+}
+
+/// What the server answered: `{file, saves}` for one game, `{all}` for all, or `{error}` with
+/// either.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_saves_came(ptr: *const u8, len: usize) {
+    #[derive(Deserialize)]
+    struct Came {
+        file: Option<String>,
+        #[serde(default)]
+        saves: Vec<Save>,
+        #[serde(default)]
+        all: Vec<SavedGame>,
+        error: Option<String>,
+    }
+    let Ok(came) = serde_json::from_str::<Came>(read_str(ptr, len)) else { return };
+    with_state(|st| match came.file {
+        Some(file) => st.front.saves_came(&file, came.error.map_or(Ok(came.saves), Err)),
+        None => st.front.all_saves_came(came.error.map_or(Ok(came.all), Err)),
     });
 }
 

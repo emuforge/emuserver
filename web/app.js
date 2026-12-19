@@ -81,6 +81,7 @@ let coreHello = null;
 let buttonsMeta = [];
 let keyHeld = new Set();
 let lastInputKey = "";
+let playSession = "";
 let lastUiPadMask = 0;
 // Since when the gamepad does nothing in the menus until all of it is let go.
 let padRests = null;
@@ -499,6 +500,43 @@ async function dispatchFrontAction(raw) {
   }
 }
 
+// --- Saves: one of a game's own is in use, and savestates are each their own ---
+
+const tellSaves = (came) => {
+  const sb = writeUtf8(JSON.stringify(came));
+  ui.ef_saves_came(sb.ptr, sb.len);
+  sb.free();
+  requestDraw();
+};
+
+async function askSaves(ask) {
+  const all = async () => {
+    try {
+      tellSaves({ all: await apiJson("/api/saves") });
+    } catch (e) {
+      tellSaves({ error: e.message });
+    }
+  };
+  if (ask.ask === "all") return all();
+  try {
+    if (ask.ask === "use") await apiJson(`/api/saves/${ask.id}/use`, { method: "POST" });
+    if (ask.ask === "delete") await apiJson(`/api/saves/${ask.id}`, { method: "DELETE" });
+    tellSaves({ file: ask.file, saves: await apiJson(`/api/games/${encodeURIComponent(ask.file)}/saves`) });
+  } catch (e) {
+    tellSaves({ file: ask.file, error: e.message });
+  }
+  if (ask.ask !== "of") await all();
+}
+
+// This browser, as a person knows it.
+function deviceName() {
+  const ua = navigator.userAgent;
+  const of = (names) => names.find(([key]) => ua.includes(key))?.[1];
+  const browser = of([["Edg/", "Edge"], ["Firefox/", "Firefox"], ["Chrome/", "Chrome"], ["Safari/", "Safari"]]);
+  const system = of([["Android", "Android"], ["iPhone", "iPhone"], ["iPad", "iPad"], ["CrOS", "ChromeOS"], ["Windows", "Windows"], ["Mac OS", "Mac"], ["Linux", "Linux"]]);
+  return [browser || "Browser", system].filter(Boolean).join(" on ");
+}
+
 async function refreshPauseStates() {
   if (!activeGame) return;
   try {
@@ -532,7 +570,7 @@ async function dispatchPauseAction(raw) {
       setTimeout(refreshPauseStates, 450);
       break;
     case "load_state": {
-      const r = await fetch(`/api/games/${encodeURIComponent(activeGame.game_id)}/saves/${msg.id}`, {
+      const r = await fetch(`/api/saves/${msg.id}`, {
         credentials: "same-origin",
       });
       if (r.ok && worker) {
@@ -543,7 +581,7 @@ async function dispatchPauseAction(raw) {
       break;
     }
     case "delete_state":
-      await fetch(`/api/games/${encodeURIComponent(activeGame.game_id)}/saves/${msg.id}`, {
+      await fetch(`/api/saves/${msg.id}`, {
         method: "DELETE",
         credentials: "same-origin",
       });
@@ -622,6 +660,8 @@ async function syncDirtyState() {
     apiJson("/api/library/rescan", { method: "POST" }).then(refreshLibrary).catch(() => {});
   }
   sendAsks();
+  const savesLen = ui.ef_take_save_asks();
+  if (savesLen) for (const ask of readOutJson(savesLen)) askSaves(ask);
   if (ui.ef_take_wants_art_file()) pickOwnArt();
   const whole = ui.ef_take_fullscreen();
   if (whole) applyAppSetting("fullscreen", whole === 2);
@@ -735,13 +775,13 @@ async function executeHotkey(action) {
           return;
         }
         const r = await fetch(
-          `/api/games/${encodeURIComponent(activeGame.game_id)}/saves/${slotMatch.id}`,
+          `/api/saves/${slotMatch.id}`,
           { credentials: "same-origin" },
         );
         if (r.ok && worker) {
           const buf = await r.arrayBuffer();
           worker.postMessage({ type: "load_state", bytes: buf }, [buf]);
-          toast(`Loaded state v${slotMatch.id}`);
+          
           if (isPaused) setPaused(false);
         }
       } catch (e) {
@@ -1239,7 +1279,7 @@ async function uploadSave(gameId, kind, bytes, note = "auto") {
   if (!bytes || !bytes.byteLength) return;
   try {
     const res = await fetch(
-      `/api/games/${encodeURIComponent(gameId)}/saves?kind=${encodeURIComponent(kind)}&note=${encodeURIComponent(note)}&core=${encodeURIComponent(coreHello?.emulator?.id || activeGame?.emulator_id || "")}&build=${encodeURIComponent(coreHello?.emulator?.commit || coreHello?.emulator?.version || "")}`,
+      `/api/games/${encodeURIComponent(gameId)}/saves?kind=${encodeURIComponent(kind)}&note=${encodeURIComponent(note)}&core=${encodeURIComponent(coreHello?.emulator?.id || activeGame?.emulator_id || "")}&build=${encodeURIComponent(coreHello?.emulator?.commit || coreHello?.emulator?.version || "")}&device=${encodeURIComponent(deviceName())}&session=${playSession}`,
       {
         method: "POST",
         credentials: "same-origin",
@@ -1249,8 +1289,8 @@ async function uploadSave(gameId, kind, bytes, note = "auto") {
     );
     if (res.ok) {
       const meta = await res.json();
-      const msg = `Saved ${kind} v${meta.id}`;
-      toast(msg);
+      const msg = kind === "state" ? "State saved" : "Game saved";
+      if (note !== "auto") toast(msg);
       if (isPaused && ui) {
         const tb = writeUtf8(msg);
         ui.ef_pause_toast(tb.ptr, tb.len);
@@ -1264,6 +1304,8 @@ async function uploadSave(gameId, kind, bytes, note = "auto") {
 }
 
 async function startGame(req) {
+  // What is saved from here on is one save, however often it is written.
+  playSession = Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, "0")).join("");
   activeGame = req;
   coreHello = null;
   buttonsMeta = [];
