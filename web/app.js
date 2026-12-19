@@ -26,6 +26,11 @@ let activeGame = null;
 let isLoading = false;
 let isPaused = false;
 let fastForward = false;
+let ffHoldPad = false;
+let ffHoldKey = false;
+let activeStateSlot = 0;
+let hotkeysSaveTimer = null;
+let blockGameInput = false;
 let worker = null;
 let audioCtx = null;
 let audioNode = null;
@@ -308,11 +313,19 @@ async function dispatchFrontAction(raw) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ id: msg.id }),
     });
-    const saved = await apiJson("/api/settings").catch(() => null);
+    const [saved, hk] = await Promise.all([
+      apiJson("/api/settings").catch(() => null),
+      apiJson("/api/hotkeys").catch(() => null),
+    ]);
     if (saved && saved.text) {
       const sb = writeUtf8(saved.text);
       ui.ef_set_settings(sb.ptr, sb.len);
       sb.free();
+    }
+    if (hk && hk.text) {
+      const hb = writeUtf8(hk.text);
+      ui.ef_set_hotkeys(hb.ptr, hb.len);
+      hb.free();
     }
     await refreshServerInfo();
     toast("Switched profile");
@@ -494,13 +507,26 @@ async function dispatchPauseAction(raw) {
   }
 }
 
-function syncDirtyState() {
+async function syncDirtyState() {
   const sLen = ui.ef_take_settings();
   if (sLen > 0) {
     const text = decoder.decode(readOutBytes(sLen));
     clearTimeout(settingsSaveTimer);
     settingsSaveTimer = setTimeout(() => {
       fetch("/api/settings", {
+        method: "PUT",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text }),
+      }).catch(() => {});
+    }, 250);
+  }
+  const hLen = ui.ef_take_hotkeys();
+  if (hLen > 0) {
+    const text = decoder.decode(readOutBytes(hLen));
+    clearTimeout(hotkeysSaveTimer);
+    hotkeysSaveTimer = setTimeout(() => {
+      fetch("/api/hotkeys", {
         method: "PUT",
         credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
@@ -584,28 +610,111 @@ function setPaused(next) {
   }
 }
 
+function syncFastForward() {
+  worker?.postMessage({ type: "fast_forward", on: fastForward || ffHoldPad || ffHoldKey });
+}
+
+async function executeHotkey(action) {
+  if (!activeGame) {
+    if (action === "menu" && ui) {
+      ui.ef_toggle_settings();
+      requestDraw();
+    } else if (action === "fullscreen") {
+      applyAppSetting("fullscreen", !document.fullscreenElement);
+    }
+    return;
+  }
+  switch (action) {
+    case "menu":
+      setPaused(!isPaused);
+      break;
+    case "quit":
+      exitGame();
+      break;
+    case "save_state":
+      worker?.postMessage({ type: "save_state", note: `slot-${activeStateSlot}` });
+      toast(`Saving state slot ${activeStateSlot}...`);
+      if (isPaused) setTimeout(refreshPauseStates, 450);
+      break;
+    case "load_state": {
+      try {
+        const saves = await apiJson(`/api/games/${encodeURIComponent(activeGame.game_id)}/saves`);
+        const states = saves.filter((s) => s.kind === "state");
+        const slotMatch = states.find((s) => s.note === `slot-${activeStateSlot}`) || states[0];
+        if (!slotMatch) {
+          toast(`No save state in slot ${activeStateSlot}`);
+          return;
+        }
+        const r = await fetch(
+          `/api/games/${encodeURIComponent(activeGame.game_id)}/saves/${slotMatch.id}`,
+          { credentials: "same-origin" },
+        );
+        if (r.ok && worker) {
+          const buf = await r.arrayBuffer();
+          worker.postMessage({ type: "load_state", bytes: buf }, [buf]);
+          toast(`Loaded state v${slotMatch.id}`);
+          if (isPaused) setPaused(false);
+        }
+      } catch (e) {
+        toast(`Load failed: ${e.message}`);
+      }
+      break;
+    }
+    case "slot_prev":
+      activeStateSlot = (activeStateSlot + 9) % 10;
+      toast(`State slot ${activeStateSlot}`);
+      break;
+    case "slot_next":
+      activeStateSlot = (activeStateSlot + 1) % 10;
+      toast(`State slot ${activeStateSlot}`);
+      break;
+    case "reset":
+      worker?.postMessage({ type: "reset" });
+      if (isPaused) setPaused(false);
+      break;
+    case "screenshot": {
+      const a = document.createElement("a");
+      a.download = `${(activeGame?.title || "emuforge").replace(/[^\w-]+/g, "_")}.png`;
+      a.href = gameCanvas.toDataURL("image/png");
+      a.click();
+      toast("Screenshot saved");
+      break;
+    }
+    case "fast_forward_toggle":
+      fastForward = !fastForward;
+      syncFastForward();
+      toast(fastForward ? "Fast forward: ON" : "Fast forward: OFF");
+      break;
+    case "fullscreen":
+      applyAppSetting("fullscreen", !document.fullscreenElement);
+      break;
+  }
+}
+
+function buildPadMask(p) {
+  const btn = (i) => Boolean(p.buttons[i]?.pressed);
+  let mask = 0;
+  const map = [
+    [12, 0], [13, 1], [14, 2], [15, 3],
+    [0, 4], [1, 5], [2, 6], [3, 7],
+    [4, 8], [5, 9], [6, 10], [7, 11],
+    [9, 12], [8, 13], [10, 14], [11, 15], [16, 16],
+  ];
+  for (const [src, dst] of map) if (btn(src)) mask |= 1 << dst;
+  return mask;
+}
+
 function pollGamepad() {
   const pads = navigator.getGamepads ? navigator.getGamepads() : [];
   const connected = pads.filter((p) => p && p.connected);
   // Forward full live PadSnapshot state into Front::pads() (Settings -> Controllers tester & remapping).
   if (ui && (!activeGame || isPaused)) {
-    const snaps = connected.map((p) => {
-      const btn = (i) => Boolean(p.buttons[i]?.pressed);
-      let mask = 0;
-      const map = [
-        [12, 0], [13, 1], [14, 2], [15, 3],
-        [0, 4], [1, 5], [2, 6], [3, 7],
-        [4, 8], [5, 9], [6, 10], [7, 11],
-        [9, 12], [8, 13], [10, 14], [11, 15], [16, 16],
-      ];
-      for (const [src, dst] of map) if (btn(src)) mask |= 1 << dst;
-      return {
-        name: p.id || "Gamepad",
-        buttons: mask,
-        sticks: [p.axes[0] || 0, p.axes[1] || 0, p.axes[2] || 0, p.axes[3] || 0],
-        triggers: [p.buttons[6]?.value ?? 0, p.buttons[7]?.value ?? 0],
-      };
-    });
+    const snaps = connected.map((p) => ({
+      name: p.id || "Gamepad",
+      buttons: buildPadMask(p),
+      sticks: [p.axes[0] || 0, p.axes[1] || 0, p.axes[2] || 0, p.axes[3] || 0],
+      triggers: [p.buttons[6]?.value ?? 0, p.buttons[7]?.value ?? 0],
+    }));
     const sig = JSON.stringify(snaps);
     if (sig !== lastPadSig) {
       lastPadSig = sig;
@@ -618,26 +727,52 @@ function pollGamepad() {
   if (!pad) {
     lastGuideHeld = false;
     lastUiPadMask = 0;
+    blockGameInput = false;
+    if (ffHoldPad) {
+      ffHoldPad = false;
+      syncFastForward();
+    }
+    if (ui) ui.ef_poll_game_hotkeys(0, 0);
     return;
   }
-  const b = (i) => Boolean(pad.buttons[i]?.pressed);
-  // Xbox / PlayStation Guide button (buttons[16]) OR Select+Start OR L3+R3 toggles menu!
-  const guide = b(16) || (b(8) && b(9)) || (b(10) && b(11));
-  if (guide && !lastGuideHeld) {
-    if (activeGame && !isLoading) {
-      setPaused(!isPaused);
-    } else if (!activeGame && ui) {
+
+  // Evaluate the real shared forge_app::hotkeys::HotkeyTracker (respects user's Settings -> Controllers -> Hotkeys!).
+  if (ui && activeGame && !isLoading) {
+    let unionMask = 0;
+    for (const p of connected) unionMask |= buildPadMask(p);
+    const hLen = ui.ef_poll_game_hotkeys(unionMask, connected.length);
+    if (hLen > 0) {
+      const poll = readOutJson(hLen) || {};
+      blockGameInput = Boolean(poll.block_game);
+      if (Boolean(poll.fast_forward_held) !== ffHoldPad) {
+        ffHoldPad = Boolean(poll.fast_forward_held);
+        syncFastForward();
+      }
+      if (Array.isArray(poll.triggered)) {
+        for (const act of poll.triggered) executeHotkey(act);
+      }
+    }
+    if (!isPaused) {
+      sendGameInput();
+      return;
+    }
+  } else {
+    blockGameInput = false;
+    if (ffHoldPad) {
+      ffHoldPad = false;
+      syncFastForward();
+    }
+    const b = (i) => Boolean(pad.buttons[i]?.pressed);
+    const guide = b(16) || (b(10) && b(11));
+    if (guide && !lastGuideHeld && !activeGame && ui) {
       ui.ef_toggle_settings();
       requestDraw();
     }
+    lastGuideHeld = guide;
   }
-  lastGuideHeld = guide;
 
   if (!ui) return;
-  if (activeGame && !isPaused && !isLoading) {
-    sendGameInput();
-    return;
-  }
+  const b = (i) => Boolean(pad.buttons[i]?.pressed);
   const ax = pad.axes[0] || 0;
   const ay = pad.axes[1] || 0;
   const state = [
@@ -725,6 +860,13 @@ function computeGameInput() {
 }
 
 function sendGameInput() {
+  if (blockGameInput) {
+    if (lastInputKey !== "blocked" && worker) {
+      lastInputKey = "blocked";
+      worker.postMessage({ type: "input", player: 0, buttons: 0, axes: [0, 0, 0, 0] });
+    }
+    return;
+  }
   const { mask, axes } = computeGameInput();
   const key = `${mask}:${axes.join(",")}`;
   if (key !== lastInputKey && worker) {
@@ -738,11 +880,25 @@ function attachInputListeners() {
 
   window.addEventListener("keydown", (e) => {
     if (!loginOverlay.classList.contains("hidden")) return;
-    if (activeGame && !isLoading) {
-      if (e.code === "Escape" || e.code === "F1") {
-        e.preventDefault();
-        setPaused(!isPaused);
-        return;
+    if (activeGame && !isLoading && ui) {
+      const cb = writeUtf8(e.code);
+      const hkLen = ui.ef_hotkey_for_key(cb.ptr, cb.len, e.altKey ? 1 : 0);
+      cb.free();
+      if (hkLen > 0) {
+        const act = decoder.decode(readOutBytes(hkLen));
+        if (act === "fast_forward_hold") {
+          e.preventDefault();
+          if (!ffHoldKey) {
+            ffHoldKey = true;
+            syncFastForward();
+          }
+          return;
+        }
+        if (act === "menu" || !e.repeat) {
+          e.preventDefault();
+          executeHotkey(act);
+          return;
+        }
       }
       if (!isPaused) {
         keyHeld.add(e.code);
@@ -783,6 +939,15 @@ function attachInputListeners() {
 
   window.addEventListener("keyup", (e) => {
     keyHeld.delete(e.code);
+    if (ui && ffHoldKey) {
+      const cb = writeUtf8(e.code);
+      const hkLen = ui.ef_hotkey_for_key(cb.ptr, cb.len, 0);
+      cb.free();
+      if (hkLen > 0 && decoder.decode(readOutBytes(hkLen)) === "fast_forward_hold") {
+        ffHoldKey = false;
+        syncFastForward();
+      }
+    }
     if (activeGame && worker && !isPaused) sendGameInput();
   });
 
@@ -1112,6 +1277,10 @@ function exitGame(errText = "") {
   activeGame = null;
   isPaused = false;
   isLoading = false;
+  fastForward = false;
+  ffHoldPad = false;
+  ffHoldKey = false;
+  blockGameInput = false;
   keyHeld.clear();
   gameCanvas.classList.add("hidden");
   feCanvas.classList.remove("hidden");
@@ -1147,11 +1316,19 @@ async function bootFrontend() {
 
   attachInputListeners();
   try {
-    const saved = await apiJson("/api/settings");
+    const [saved, hk] = await Promise.all([
+      apiJson("/api/settings").catch(() => null),
+      apiJson("/api/hotkeys").catch(() => null),
+    ]);
     if (saved && saved.text) {
       const sb = writeUtf8(saved.text);
       ui.ef_set_settings(sb.ptr, sb.len);
       sb.free();
+    }
+    if (hk && hk.text) {
+      const hb = writeUtf8(hk.text);
+      ui.ef_set_hotkeys(hb.ptr, hb.len);
+      hb.free();
     }
   } catch {
     // ignore missing settings

@@ -1233,6 +1233,47 @@ async fn api_meta_status(State(state): State<Arc<AppState>>, headers: HeaderMap)
     .into_response()
 }
 
+fn hotkeys_kv_key(profile_id: &str) -> String {
+    if profile_id == "admin" || profile_id.is_empty() {
+        "hotkeys".into()
+    } else {
+        format!("hotkeys:{profile_id}")
+    }
+}
+
+async fn api_get_hotkeys(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let ident = match check_auth(&state, &headers) {
+        Ok(i) => i,
+        Err(resp) => return resp,
+    };
+    let kv_key = hotkeys_kv_key(&ident.profile_id);
+    let text: String = {
+        let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        db.query_row("SELECT value FROM kv WHERE key = ?1", rusqlite::params![kv_key], |r| r.get(0))
+            .unwrap_or_default()
+    };
+    Json(serde_json::json!({ "text": text })).into_response()
+}
+
+async fn api_put_hotkeys(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<SettingsReq>,
+) -> Response {
+    let ident = match check_auth(&state, &headers) {
+        Ok(i) => i,
+        Err(resp) => return resp,
+    };
+    let kv_key = hotkeys_kv_key(&ident.profile_id);
+    let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _ = db.execute(
+        "INSERT INTO kv (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = ?2",
+        rusqlite::params![kv_key, req.text],
+    );
+    Json(serde_json::json!({ "ok": true })).into_response()
+}
+
 async fn api_get_settings(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let ident = match check_auth(&state, &headers) {
         Ok(i) => i,
@@ -1505,6 +1546,7 @@ async fn main() {
         .route("/api/meta/scrape", post(api_meta_scrape))
         .route("/api/meta/status", get(api_meta_status))
         .route("/api/settings", get(api_get_settings).put(api_put_settings))
+        .route("/api/hotkeys", get(api_get_hotkeys).put(api_put_hotkeys))
         .route("/api/art/{*key}", get(api_art))
         .route("/", get(serve_index))
         .route("/{*path}", get(serve_static))

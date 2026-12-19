@@ -13,6 +13,7 @@ Every browser input is forwarded directly to `Front` and running cores:
 - Full keyboard navigation, search (`/` or `Ctrl+F`), and text entry (`ef_typing` / `ef_text`).
 - Live connected gamepad snapshots (`ef_pads`) mapped into `forge_app::shell::PadSnapshot` (including L3, R3, Guide/Xbox button, analog sticks, and triggers) for `Settings -> Controllers` and gameplay.
 - Guide / Xbox button (`buttons[16]`), `Select+Start`, and `L3+R3` toggle `PauseMenu` in-game and `Settings` in the frontend.
+- Shared `forge_app::hotkeys::HotkeyTracker` runs live in-game against connected gamepads (`ef_poll_game_hotkeys`), honoring `enable`, `block_delay`, `menu_combo`, `quit_combo`, `guide_opens_menu`, and all 11 chord + keyboard actions (`ef_hotkey_for_key`). Edits made inside `Settings -> Controllers -> Hotkeys & Combos` persist per profile via `GET/PUT /api/hotkeys`, and `PauseMenu` displays the live shortcut summary.
 - Direct pointer/touch forwarding into running cores (`DS` touchscreen, light guns, mice).
 
 ## Server Storage (`$EMUSERVER_DATA_DIR`)
@@ -80,6 +81,7 @@ Inspect or clear caches from the console via `window.__emuserverCache.getCacheSt
 | `POST` | `/api/meta/scrape` | admin | Queues scrape using real `frontend::identify` hashes and configured provider. |
 | `GET` | `/api/meta/status` | auth | Live scraper progress and REG-Vault daily call usage. |
 | `GET/PUT` | `/api/settings` | auth | Per-profile persisted `settings.txt`. |
+| `GET/PUT` | `/api/hotkeys` | auth | Per-profile persisted `hotkeys.txt` (shared with `Settings -> Controllers -> Hotkeys & Combos` and live in-game tracker). |
 | `GET` | `/api/art/{*key}` | auth | Serves cached or sibling artwork with `ETag`, `304`, and `Cache-Control`. |
 
 ## Next Phases

@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::PathBuf;
 
+use forge_app::hotkeys::{HotkeyAction, HotkeyTracker, Hotkeys};
 use forge_app::shell::{Button, DisplayMetrics, DragPhase, Ended, PadSnapshot, Point, View};
 use frontend::draw::{Image, Text};
 use frontend::front::Front;
@@ -27,6 +28,8 @@ struct WebState {
     front: Front,
     loading: Option<LoadingState>,
     pause: PauseMenu,
+    hotkeys: Hotkeys,
+    hotkey_tracker: HotkeyTracker,
     ui_text: Text,
     size: (u32, u32),
     scale: f32,
@@ -186,11 +189,16 @@ pub extern "C" fn ef_init(width: u32, height: u32, scale: f32, touch: u32) {
     });
     let size = (width.max(320), height.max(240));
     let rgba = vec![0u8; size.0 as usize * size.1 as usize * 4];
+    let hotkeys = Hotkeys::default();
+    let mut pause = PauseMenu::default();
+    pause.shortcuts_footer = format_shortcut_footer(&hotkeys);
     STATE.with(|cell| {
         *cell.borrow_mut() = Some(WebState {
             front,
             loading: None,
-            pause: PauseMenu::default(),
+            pause,
+            hotkeys,
+            hotkey_tracker: HotkeyTracker::default(),
             ui_text: Text::new(),
             size,
             scale: scale.max(1.0),
@@ -370,6 +378,92 @@ pub extern "C" fn ef_set_settings(ptr: *const u8, len: usize) {
         st.front.home.ports = parsed.port_tunings();
         st.front.mark_changed();
     });
+}
+
+fn format_shortcut_footer(hk: &Hotkeys) -> String {
+    frontend::controllers::live_shortcut_summary(hk)
+        .into_iter()
+        .map(|(lbl, combo)| format!("{lbl}: {combo}"))
+        .collect::<Vec<_>>()
+        .join("   |   ")
+}
+
+/// Loads persisted `hotkeys.txt` text from `emuserver` into both `Front` and the live in-game tracker.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_set_hotkeys(ptr: *const u8, len: usize) {
+    let raw = read_str(ptr, len);
+    if raw.trim().is_empty() {
+        return;
+    }
+    let parsed = Hotkeys::parse(raw);
+    with_state(|st| {
+        st.hotkeys = parsed.clone();
+        st.pause.shortcuts_footer = format_shortcut_footer(&parsed);
+        st.front.set_hotkeys_text(raw);
+        st.pause.dirty = true;
+    });
+}
+
+/// Returns updated `hotkeys.txt` bytes if any shortcut changed in Settings -> Controllers -> Hotkeys.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_take_hotkeys() -> usize {
+    with_state(|st| {
+        let Some(text) = st.front.take_hotkeys_text() else {
+            return 0;
+        };
+        let parsed = Hotkeys::parse(&text);
+        st.hotkeys = parsed.clone();
+        st.pause.shortcuts_footer = format_shortcut_footer(&parsed);
+        st.pause.dirty = true;
+        st.out_buf = text.into_bytes();
+        st.out_buf.len()
+    })
+}
+
+/// Evaluates the shared `forge_app::hotkeys::HotkeyTracker` against connected gamepad bitmasks
+/// (`0..=16`, matching `PadSnapshot` / `PadInput::is_pressed_mask`). Returns JSON
+/// `{ triggered: [...], fast_forward_held, block_game }`.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_poll_game_hotkeys(mask: u32, connected: u32) -> usize {
+    with_state(|st| {
+        let masks: &[u32] = if connected != 0 { &[mask] } else { &[] };
+        let poll = st.hotkey_tracker.poll_masks(&st.hotkeys, masks, forge_app::clock::Instant::now());
+        let triggered: Vec<&'static str> = poll.triggered.iter().map(|a| a.key()).collect();
+        let val = serde_json::json!({
+            "triggered": triggered,
+            "fast_forward_held": poll.fast_forward_held,
+            "block_game": poll.block_game,
+        });
+        st.out_buf = val.to_string().into_bytes();
+        st.out_buf.len()
+    })
+}
+
+/// Resolves a browser `KeyboardEvent.code` against the user's configured `hotkeys.keys`.
+/// Returns action key string bytes (`"menu"`, `"save_state"`, etc.) or `0` if unbound.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_hotkey_for_key(code_ptr: *const u8, code_len: usize, alt: u32) -> usize {
+    let code = read_str(code_ptr, code_len);
+    with_state(|st| {
+        let action: Option<&'static str> = if alt != 0 && (code == "Enter" || code == "NumpadEnter") {
+            Some("fullscreen")
+        } else if code == "Escape" {
+            Some("menu")
+        } else {
+            let mut found = None;
+            for (i, act) in HotkeyAction::ALL.into_iter().enumerate() {
+                let bound = st.hotkeys.keys[i].trim();
+                if !bound.is_empty() && bound.eq_ignore_ascii_case(code) {
+                    found = Some(act.key());
+                    break;
+                }
+            }
+            found
+        };
+        let Some(name) = action else { return 0 };
+        st.out_buf = name.as_bytes().to_vec();
+        st.out_buf.len()
+    })
 }
 
 /// Returns updated `settings.txt` bytes if any setting changed since the last call.

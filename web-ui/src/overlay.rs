@@ -165,6 +165,7 @@ pub struct PauseMenu {
     pub hits: Vec<(Rect, PauseHit)>,
     pub actions: Vec<String>,
     pub toast: Option<String>,
+    pub shortcuts_footer: String,
     pub dirty: bool,
 }
 
@@ -185,6 +186,7 @@ impl Default for PauseMenu {
             hits: Vec::new(),
             actions: Vec::new(),
             toast: None,
+            shortcuts_footer: String::new(),
             dirty: false,
         }
     }
@@ -672,10 +674,14 @@ impl PauseMenu {
             }
         }
 
-        // Footer prompt strip
+        // Footer prompt strip (live shortcuts from Hotkeys)
         let fy = panel.y + panel.h - 22.0 * u;
-        let msg = self.toast.as_deref().unwrap_or("D-Pad / Arrows Navigate   |   A / Enter Select   |   LB / RB Tab   |   Guide / Esc Resume");
-        text.draw(&mut canvas, (panel.x + pad, fy), msg, 11.5 * u, Face::Regular, if self.toast.is_some() { c.accent } else { c.dim });
+        let fallback = "Guide / Esc Menu  |  Select+R1 Save  |  Select+L1 Load  |  Select+Start Quit";
+        let msg = self.toast.as_deref().unwrap_or_else(|| {
+            if self.shortcuts_footer.is_empty() { fallback } else { &self.shortcuts_footer }
+        });
+        let mfit = text.fit(msg, 11.0 * u, Face::Regular, panel.w - pad * 2.0);
+        text.draw(&mut canvas, (panel.x + pad, fy), &mfit, 11.0 * u, Face::Regular, if self.toast.is_some() { c.accent } else { c.dim });
         self.dirty = false;
     }
 }
