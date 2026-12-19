@@ -28,8 +28,8 @@ EMUSERVER_ROMS_DIR="$HOME/Roms" ./target/release/emuserver
 |---|---|---|
 | `EMUSERVER_BIND` | `0.0.0.0:8000` | Plain HTTP. |
 | `EMUSERVER_HTTPS_BIND` | none | HTTPS, with the next two. |
-| `EMUSERVER_CERT`, `EMUSERVER_KEY` | `./cert.pem`, `./cert.key` | Read again when they change. |
-| `EMUSERVER_DATA_DIR` | `./data` | Everything that it keeps. |
+| `EMUSERVER_CERT`, `EMUSERVER_KEY` | `ssl/cert.pem`, `ssl/cert.key` in the data folder | Read again when they change. |
+| `EMUSERVER_DATA_DIR` | `~/.local/share/emuserver` | Everything that it keeps, with the root key and other secrets: never a folder of a repository. |
 | `EMUSERVER_ROMS_DIR` | `./roms` | Game folders, with `:` between them. |
 | `EMUSERVER_CORES_DIR` | `./cores` | Cores of your own (`<id>.wasm`), in place of the hub's. |
 | `EMUSERVER_WEB_DIR` | `./web` | The page. |

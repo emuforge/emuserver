@@ -1459,6 +1459,16 @@ fn parse_roms_dirs() -> Vec<PathBuf> {
     vec![PathBuf::from("./roms")]
 }
 
+/// Where everything is kept: keys, people and saves. By default that is the person's own folder for
+/// the data of programs, and never the one that it was started in, which may be shared or published.
+fn data_dir() -> PathBuf {
+    let set = |name| std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from);
+    set("EMUSERVER_DATA_DIR")
+        .or_else(|| Some(set("XDG_DATA_HOME").or_else(|| set("LOCALAPPDATA"))?.join("emuserver")))
+        .or_else(|| Some(set("HOME")?.join(".local/share/emuserver")))
+        .expect("set EMUSERVER_DATA_DIR to the folder for its data")
+}
+
 #[tokio::main]
 async fn main() {
     let _ = log::set_logger(&LOGGER);
@@ -1467,12 +1477,15 @@ async fn main() {
         .unwrap_or_else(|_| "0.0.0.0:8000".into())
         .parse()
         .expect("invalid EMUSERVER_BIND");
+    let data_dir = data_dir();
     let secure = std::env::var("EMUSERVER_HTTPS_BIND").ok().filter(|bind| !bind.is_empty()).map(|bind| {
         let bind: SocketAddr = bind.parse().expect("invalid EMUSERVER_HTTPS_BIND");
-        let cert = env_path("EMUSERVER_CERT", "./cert.pem");
-        (bind, cert, env_path("EMUSERVER_KEY", "./cert.key"))
+        let file = |set: &str, name: &str| {
+            let own = std::env::var_os(set).filter(|path| !path.is_empty());
+            own.map_or_else(|| data_dir.join("ssl").join(name), PathBuf::from)
+        };
+        (bind, file("EMUSERVER_CERT", "cert.pem"), file("EMUSERVER_KEY", "cert.key"))
     });
-    let data_dir = env_path("EMUSERVER_DATA_DIR", "./data");
     let cores_dir = env_path("EMUSERVER_CORES_DIR", "./cores");
     let web_dir = env_path("EMUSERVER_WEB_DIR", "./web");
     let roms_dirs = parse_roms_dirs();
