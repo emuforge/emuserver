@@ -131,6 +131,25 @@ fn server_client_roundtrip_against_live_emuserver() {
     let slice = admin.fetch_rom_range(&game.id, 65530, 128).expect("fetch_rom_range");
     assert_eq!(slice.as_slice(), &rom_bytes[65530..65530 + 128]);
 
+    // 3b. RangeReader<HttpRangeSource> streams & caches exact bytes over HTTP 206.
+    {
+        use std::io::{Read, Seek, SeekFrom};
+        use frontend::range_reader::{HttpRangeSource, RangeReader};
+        let src = HttpRangeSource::new(admin.clone(), &game.id, game.size);
+        let mut rr = RangeReader::with_config(src, 32 * 1024, 3, 1);
+        rr.seek(SeekFrom::Start(128 * 1024 - 17)).unwrap();
+        let mut win = vec![0u8; 4096];
+        rr.read_exact(&mut win).unwrap();
+        assert_eq!(win.as_slice(), &rom_bytes[128 * 1024 - 17..128 * 1024 - 17 + 4096]);
+        rr.seek(SeekFrom::Start(0)).unwrap();
+        let mut head = [0u8; 4];
+        rr.read_exact(&mut head).unwrap();
+        assert_eq!(&head, b"NES\x1a");
+        let stats = rr.stats();
+        assert!(stats.cache_misses >= 2);
+        assert!(stats.cached_blocks <= 3);
+    }
+
     // 4. Settings + hotkeys roundtrip.
     admin.put_settings("volume = 72\n").expect("put_settings");
     assert_eq!(admin.get_settings().expect("get_settings"), "volume = 72\n");
