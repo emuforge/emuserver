@@ -158,6 +158,19 @@ The browser's Back goes back in here: out of a page of the settings or a menu, f
 game, and from a game to the library. Only from the library does it leave the page. For that the page
 keeps one entry of its own in the history while there is something to go back from.
 
+## How the interface is drawn
+
+With a GPU, the wasm paints nothing: it records a list of what to draw (`forge_app::ui_gpu`), as the
+app does, and `web/interface-picture.js` draws the list with WebGL 2 and the app's own shader. The
+animations are the app's too. Nothing is drawn while nothing changes.
+
+Without one, the app paints the pixels on the CPU, with no animations. A browser may offer a WebGL that
+the CPU runs (llvmpipe, SwiftShader), which costs more than that: the page knows them by their names,
+from the same list as the app, and uses WebGL neither for the interface nor for a game's picture then.
+When a GPU goes away and does not come back, the CPU goes on.
+
+`?draw=cpu` or `?draw=gpu` in the address chooses by hand.
+
 ## The game's picture
 
 The page draws it with the app's own shader (`forge_app::picture`, `web/game-picture.js`), where the app

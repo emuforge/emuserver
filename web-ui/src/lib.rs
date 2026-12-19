@@ -9,15 +9,17 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use forge_app::clock::Instant;
 use forge_app::hotkeys::{HotkeyAction, HotkeyTracker, Hotkeys};
 use forge_app::standalone::Waker;
+use forge_app::ui_gpu::{UiBatches, UiFrame};
 use forge_app::control::Control;
 use forge_app::mirror::Game;
 use forge_app::shell::{GameMenu, InputSource, MenuFlow, Button, DisplayMetrics, DragPhase, Ended, Held, PadSnapshot, Point, View};
 use frontend::core_settings::resolve_launch_controls;
-use frontend::draw::Text;
+use frontend::draw::{Canvas, Text};
 use frontend::front::Front;
 use frontend::game_menu::InGame;
 use frontend::home::{Home, Layout};
@@ -51,6 +53,11 @@ struct WebState {
     scale: f32,
     touch: bool,
     rgba: Vec<u8>,
+    frame: UiFrame,
+    batches: UiBatches,
+    /// Which of the page's GPUs the textures are on.
+    epoch: u64,
+    loading_changed: bool,
     out_buf: Vec<u8>,
     /// The metadata's other end, which the host carries to the server and back.
     remote: Remote,
@@ -213,7 +220,6 @@ pub extern "C" fn ef_init(width: u32, height: u32, scale: f32, touch: u32) {
         dark_mode: Some(true),
     });
     let size = (width.max(320), height.max(240));
-    let rgba = vec![0u8; size.0 as usize * size.1 as usize * 4];
     let hotkeys = Hotkeys::default();
     STATE.with(|cell| {
         *cell.borrow_mut() = Some(WebState {
@@ -229,7 +235,11 @@ pub extern "C" fn ef_init(width: u32, height: u32, scale: f32, touch: u32) {
             size,
             scale: scale.max(1.0),
             touch: is_touch,
-            rgba,
+            rgba: Vec::new(),
+            frame: UiFrame::default(),
+            batches: UiBatches::default(),
+            epoch: 0,
+            loading_changed: false,
             out_buf: Vec::new(),
             remote,
             asks: Vec::new(),
@@ -245,10 +255,6 @@ pub extern "C" fn ef_resize(width: u32, height: u32, scale: f32, touch: u32) {
         st.size = (width.max(320), height.max(240));
         st.scale = scale.max(1.0);
         st.touch = touch != 0;
-        let needed = st.size.0 as usize * st.size.1 as usize * 4;
-        if st.rgba.len() != needed {
-            st.rgba.resize(needed, 0);
-        }
         let dark = st.front.home.theme_spec().mode != Some(ThemeMode::Light);
         let metrics = DisplayMetrics {
             scale: st.scale,
@@ -258,6 +264,7 @@ pub extern "C" fn ef_resize(width: u32, height: u32, scale: f32, touch: u32) {
         };
         st.front.display_metrics(metrics);
         st.front.mark_changed();
+        st.loading_changed = true;
         st.menu(|menu, _| menu.display_metrics(metrics));
     });
 }
@@ -803,6 +810,7 @@ pub extern "C" fn ef_set_loading(ptr: *const u8, len: usize) {
     if let Ok(state) = serde_json::from_str::<LoadingState>(read_str(ptr, len)) {
         with_state(|st| {
             st.loading = Some(state);
+            st.loading_changed = true;
         });
     }
 }
@@ -1006,17 +1014,21 @@ pub extern "C" fn ef_take_files() -> usize {
     })
 }
 
-/// Returns `1` if the active canvas view (the loading screen, the menu over a game, or `Front`) needs redraw.
+/// How long before its time a frame of an animation is drawn: the browser says when it draws, and
+/// one that comes a little early is not to be missed.
+const EARLY: Duration = Duration::from_millis(12);
+
+/// Whether what is on the screen (the loading screen, the menu over a game, or `Front`) is another now.
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_changed() -> u32 {
     with_state(|st| {
         if st.loading.is_some() {
-            1
+            u32::from(st.loading_changed)
         } else if st.menu_open {
             st.menu_hears(|menu, game| menu.turn(game));
             u32::from(st.menu(|menu, _| menu.tick() | menu.changed()).unwrap_or_default())
         } else {
-            let due = st.front.next().is_some_and(|at| at <= Instant::now());
+            let due = st.front.next().is_some_and(|at| at <= Instant::now() + EARLY);
             if st.woken.swap(false, Ordering::Relaxed) || due {
                 let _ = st.front.woken();
             }
@@ -1025,13 +1037,75 @@ pub extern "C" fn ef_changed() -> u32 {
     })
 }
 
-/// Renders whichever view is active (the loading screen, the menu over a game, or `Front`) into RGBA.
+/// Whether the page has a GPU to draw on. With one, the interface is animated and comes as a list of
+/// what to draw ([`ef_frame`]); without, as pixels ([`ef_draw`]). Each call is a new GPU, which has
+/// no textures yet.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_set_gpu(on: u32) {
+    with_state(|st| {
+        st.epoch += 1;
+        st.loading_changed = true;
+        st.front.set_gpu_accelerated(on != 0);
+        st.front.mark_changed();
+        st.rgba = Vec::new();
+    });
+}
+
+/// Whether this name of a renderer is one that only pretends to be a GPU, as the app sees it.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_is_software(ptr: *const u8, len: usize) -> u32 {
+    u32::from(forge_app::ui_gpu::is_software_renderer(read_str(ptr, len)))
+}
+
+/// The app's shaders for the interface: the vertex one (0) and the fragment one (1).
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_ui_shader(which: u32) -> usize {
+    with_state(|st| {
+        st.out_buf = forge_app::ui_gpu::shaders()[usize::from(which != 0)].clone().into_bytes();
+        st.out_buf.len()
+    })
+}
+
+/// What is on the screen now, as a list for the page's GPU ([`UiBatches::for_page`]). Every list has
+/// to be drawn: what it uploads does not come again.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_frame() -> *const i32 {
+    with_state(|st| {
+        let mut frame = std::mem::take(&mut st.frame);
+        frame.begin(st.size, st.epoch);
+        if let Some(loading) = &st.loading {
+            let theme = st.front.home.active_theme();
+            let mut canvas = Canvas::recording(&mut frame);
+            overlay::draw_loading(&mut canvas, st.size, &mut st.ui_text, &theme, loading);
+            st.loading_changed = false;
+        } else if st.menu_open {
+            // The game is seen through it, on the canvas under this one.
+            frame.clear = [0; 4];
+            st.menu(|menu, game| menu.draw_gpu(&mut frame, game));
+        } else {
+            st.front.draw_gpu(&mut frame);
+        }
+        st.frame = frame;
+        st.batches.for_page(&st.frame).as_ptr()
+    })
+}
+
+/// The page drew the list: its pixels are on the GPU, and are not kept here too.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_frame_drawn() {
+    with_state(|st| st.frame.uploads = Vec::new());
+}
+
+/// What is on the screen now, as pixels, drawn by the CPU.
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_draw() -> *const u8 {
     with_state(|st| {
-        let theme = st.front.home.active_theme();
+        st.rgba.resize(st.size.0 as usize * st.size.1 as usize * 4, 0);
         if let Some(loading) = &st.loading {
-            overlay::draw_loading(&mut st.rgba, st.size, &mut st.ui_text, &theme, loading);
+            let theme = st.front.home.active_theme();
+            let mut canvas = Canvas::new(&mut st.rgba, st.size);
+            overlay::draw_loading(&mut canvas, st.size, &mut st.ui_text, &theme, loading);
+            st.loading_changed = false;
         } else if st.menu_open {
             // The game is seen through it, on the canvas under this one.
             let (mut rgba, size) = (std::mem::take(&mut st.rgba), st.size);

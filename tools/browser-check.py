@@ -26,7 +26,10 @@ def main():
     args.add_argument("--roms", required=True, help="a folder with a folder for each system")
     args.add_argument("--game", help="a word of the name of the game to play (default: the first)")
     args.add_argument("--chromium", default=shutil.which("chromium") or shutil.which("google-chrome"))
+    args.add_argument("--draw", choices=["gpu", "cpu"],
+                      help="draw the interface this way (default: as the page decides)")
     args = args.parse_args()
+    Page.draw = f"?draw={args.draw}" if args.draw else ""
     data = tempfile.TemporaryDirectory(prefix="emuserver-check-")
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -55,13 +58,15 @@ def main():
 
 
 class Page:
+    draw = ""
+
     def __init__(self, browser, url, key):
         self.page = browser.new_context(viewport={"width": 1280, "height": 800}).new_page()
         # A gamepad that somebody holds on this machine is not for the check.
         self.page.add_init_script("navigator.getGamepads = () => []")
         self.errors = []
         self.page.on("pageerror", lambda e: self.errors.append(str(e)))
-        self.page.goto(f"{url}/#key={key}")
+        self.page.goto(f"{url}/{self.draw}#key={key}")
         self.page.wait_for_function("window.__emuserver?.connected()")
 
     def see(self):

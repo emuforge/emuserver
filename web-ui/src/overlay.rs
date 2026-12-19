@@ -33,13 +33,12 @@ pub fn loading_cancel(size: (u32, u32)) -> Rect {
 
 /// Renders the themed ROM/core download loading screen directly onto the full-viewport canvas.
 pub fn draw_loading(
-    rgba: &mut [u8],
+    canvas: &mut Canvas<'_>,
     size: (u32, u32),
     text: &mut Text,
     theme: &Theme,
     state: &LoadingState,
 ) {
-    let mut canvas = Canvas::new(rgba, size);
     let c = &theme.colours;
     let w = size.0 as f32;
     let h = size.1 as f32;
@@ -62,7 +61,7 @@ pub fn draw_loading(
     canvas.rounded(cancel, 12.0 * u, c.raised);
     canvas.outline(cancel, 12.0 * u, (1.5 * u).max(1.0), c.high);
     let at = (cancel.x + cancel.w * 0.5, cancel.y + cancel.h * 0.5 + 5.5 * u);
-    text.draw_centred(&mut canvas, at, "Cancel", 15.0 * u, Face::Bold, c.text);
+    text.draw_centred(canvas, at, "Cancel", 15.0 * u, Face::Bold, c.text);
 
     let pad = 28.0 * u;
     let badge_txt = format!("{}  /  {}", state.system.to_ascii_uppercase(), state.emulator_id);
@@ -72,7 +71,7 @@ pub fn draw_loading(
     bbg.3 = 48;
     canvas.rounded(badge, 6.0 * u, bbg);
     text.draw_centred(
-        &mut canvas,
+        canvas,
         (badge.x + badge.w * 0.5, badge.y + badge.h * 0.5 + 4.0 * u),
         &badge_txt,
         11.5 * u,
@@ -81,15 +80,15 @@ pub fn draw_loading(
     );
 
     let tfit = text.fit(&state.title, 26.0 * u, Face::Bold, cw - pad * 2.0);
-    text.draw(&mut canvas, (card.x + pad, card.y + pad + 62.0 * u), &tfit, 26.0 * u, Face::Bold, c.text);
+    text.draw(canvas, (card.x + pad, card.y + pad + 62.0 * u), &tfit, 26.0 * u, Face::Bold, c.text);
 
     let pfit = text.fit(&state.phase, 14.0 * u, Face::Regular, cw - pad * 2.0 - 90.0 * u);
-    text.draw(&mut canvas, (card.x + pad, card.y + ch - 68.0 * u), &pfit, 14.0 * u, Face::Regular, c.dim);
+    text.draw(canvas, (card.x + pad, card.y + ch - 68.0 * u), &pfit, 14.0 * u, Face::Regular, c.dim);
     let pct = (state.progress.clamp(0.0, 1.0) * 100.0).round() as u32;
     let pct_str = format!("{pct}%");
     let pw = text.width(&pct_str, 13.5 * u, Face::Mono);
     text.draw(
-        &mut canvas,
+        canvas,
         (card.x + cw - pad - pw, card.y + ch - 68.0 * u),
         &pct_str,
         13.5 * u,
@@ -104,6 +103,6 @@ pub fn draw_loading(
 
     if !state.detail.is_empty() {
         let dfit = text.fit(&state.detail, 12.0 * u, Face::Mono, cw - pad * 2.0);
-        text.draw(&mut canvas, (card.x + pad, card.y + ch - 20.0 * u), &dfit, 12.0 * u, Face::Mono, c.dim);
+        text.draw(canvas, (card.x + pad, card.y + ch - 20.0 * u), &dfit, 12.0 * u, Face::Mono, c.dim);
     }
 }

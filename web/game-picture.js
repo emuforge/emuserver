@@ -4,13 +4,13 @@
 
 export class GamePicture {
   // `shaders` are the app's. `placeOf(window, size)` says where the picture is: its left and bottom
-  // edges, and its size.
+  // edges, and its size. Without shaders there is no GPU, and the CPU draws it.
   constructor(canvas, shaders, placeOf) {
     this.canvas = canvas;
     this.shaders = shaders;
     this.placeOf = placeOf;
     this.last = null;
-    this.gl = canvas.getContext("webgl2", { alpha: false, antialias: false, depth: false, stencil: false });
+    this.gl = shaders && canvas.getContext("webgl2", { alpha: false, antialias: false, depth: false, stencil: false });
     if (this.gl) this.#start();
     else this.plain = canvas.getContext("2d", { alpha: false });
     canvas.addEventListener("webglcontextlost", (e) => e.preventDefault());
@@ -90,10 +90,7 @@ export class GamePicture {
     const [x, y, w, h] = this.placeOf([canvas.width, canvas.height], [last.width, last.height]);
     this.at = { x, y: canvas.height - y - h, w, h };
     if (!gl) {
-      const { plain } = this;
-      plain.fillRect(0, 0, canvas.width, canvas.height);
-      plain.imageSmoothingEnabled = false;
-      plain.drawImage(this.alone(), this.at.x, this.at.y, w, h);
+      this.#drawPlain();
       return;
     }
     gl.viewport(0, 0, canvas.width, canvas.height);
@@ -105,9 +102,26 @@ export class GamePicture {
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
 
+  // On the CPU: the dots are made whole pixels first, a little more of them than there is room for, and
+  // then fitted. So all are equally large, and only their edges are soft, as with the shader.
+  #drawPlain() {
+    const { plain, canvas, last, at } = this;
+    const times = Math.max(1, Math.ceil(Math.max(at.w / last.width, at.h / last.height) - 0.001));
+    const large = (this.large ??= document.createElement("canvas"));
+    const [width, height] = [last.width * times, last.height * times];
+    if (large.width !== width || large.height !== height) [large.width, large.height] = [width, height];
+    const on = large.getContext("2d", { alpha: false });
+    on.imageSmoothingEnabled = false;
+    on.drawImage(this.alone(), 0, 0, width, height);
+    plain.fillRect(0, 0, canvas.width, canvas.height);
+    plain.imageSmoothingEnabled = width !== at.w || height !== at.h;
+    plain.drawImage(large, at.x, at.y, at.w, at.h);
+  }
+
   // Nothing is shown any more.
   clear() {
     this.last = null;
+    this.plain?.fillRect(0, 0, this.canvas.width, this.canvas.height);
     if (!this.gl) return;
     this.gl.clearColor(0, 0, 0, 1);
     this.gl.clear(this.gl.COLOR_BUFFER_BIT);

@@ -41,6 +41,17 @@
       background: transparent;
       z-index: 35;
     }
+    /* Where the CPU draws when the GPU went away. */
+    #cpu-canvas {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+      z-index: 36;
+    }
+    #frontend-canvas.hidden + #cpu-canvas { display: none; }
+    #frontend-canvas:has(+ #cpu-canvas) { opacity: 0; }
     #game-canvas {
       position: fixed;
       inset: 0;

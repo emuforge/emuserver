@@ -3,6 +3,7 @@
 // Home, Settings (including Server admin, Profiles, QR Pairing & Metadata), LoadingScreen, and PauseMenu.
 
 import { GamePicture } from "/game-picture.js";
+import { InterfacePicture, realGpu } from "/interface-picture.js";
 import { fetchCore, fetchRomCached, getCacheStats, clearAllCaches } from "/cache.js";
 
 const loginOverlay = document.getElementById("login-overlay");
@@ -45,7 +46,9 @@ function askText(title, label, defaultValue = "", placeholder = "") {
 }
 
 const feCanvas = document.getElementById("frontend-canvas");
-const feCtx = feCanvas.getContext("2d", { alpha: true });
+// The interface is drawn on the GPU where there is a real one, and else by the app on the CPU.
+let onGpu = null;
+let onCpu = null;
 const gameCanvas = document.getElementById("game-canvas");
 let gamePicture = null;
 const gameToast = document.getElementById("game-toast");
@@ -55,6 +58,56 @@ const decoder = new TextDecoder();
 
 let ui = null;
 let uiMemory = null;
+// `?draw=cpu` and `?draw=gpu` in the page's address choose by hand.
+function chooseDrawing() {
+  const asked = new URLSearchParams(window.location.search).get("draw");
+  const isSoftware = (name) => {
+    const text = writeUtf8(name);
+    const is = ui.ef_is_software(text.ptr, text.len);
+    text.free();
+    return Boolean(is);
+  };
+  const gpu = asked === "cpu" ? null : asked === "gpu" ? "chosen by hand" : realGpu(isSoftware);
+  if (gpu) {
+    try {
+      const shaders = [0, 1].map((which) => decoder.decode(readOutBytes(ui.ef_ui_shader(which))));
+      onGpu = new InterfacePicture(feCanvas, shaders, {
+        onBack() {
+          ui.ef_set_gpu(1);
+          requestDraw();
+        },
+        onGone() {
+          console.warn("emuforge: the GPU went away, so the CPU draws the interface");
+          onGpu = null;
+          drawOnCpu();
+          resizeCanvas();
+        },
+      });
+      ui.ef_set_gpu(1);
+      console.info(`emuforge: the interface is drawn on the GPU (${gpu})`);
+      return gpu;
+    } catch (e) {
+      console.warn(`emuforge: ${e.message}`);
+    }
+  }
+  console.info("emuforge: there is no GPU, so the CPU draws the interface");
+  drawOnCpu();
+  return null;
+}
+
+function drawOnCpu() {
+  let canvas = feCanvas;
+  onCpu = canvas.getContext("2d");
+  if (!onCpu) {
+    // It was a GPU's, and stays that: another one is over it, which hears nothing.
+    canvas = document.createElement("canvas");
+    canvas.id = "cpu-canvas";
+    feCanvas.after(canvas);
+    onCpu = canvas.getContext("2d");
+  }
+  ui.ef_set_gpu(0);
+}
+
 let started = false;
 let dragging = false;
 let activeGame = null;
@@ -175,7 +228,8 @@ function hideLogin() {
 }
 
 function viewport() {
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  // The CPU has to paint each pixel, and beyond this nobody sees the difference for the cost.
+  const dpr = onGpu ? window.devicePixelRatio || 1 : Math.min(window.devicePixelRatio || 1, 2);
   const w = Math.max(320, Math.round(window.innerWidth * dpr));
   const h = Math.max(240, Math.round(window.innerHeight * dpr));
   const touch = window.matchMedia("(pointer: coarse)").matches;
@@ -185,8 +239,9 @@ function viewport() {
 function resizeCanvas() {
   if (!ui) return;
   const { w, h, dpr, touch } = viewport();
-  feCanvas.width = w;
-  feCanvas.height = h;
+  const canvas = onCpu?.canvas ?? feCanvas;
+  canvas.width = w;
+  canvas.height = h;
   ui.ef_resize(w, h, dpr, touch ? 1 : 0);
   requestDraw();
 }
@@ -826,14 +881,28 @@ function keepFiles(changed) {
   }, 250);
 }
 
+// It is drawn once for each picture of the screen, however much happens meanwhile.
+let drawWanted = false;
+
 function requestDraw() {
-  if (!ui) return;
+  drawWanted = true;
+}
+
+function drawInterface() {
+  drawWanted = false;
   if (activeGame && !isLoading && !isPaused) return;
-  syncClock();
-  const ptr = ui.ef_draw();
-  const len = ui.ef_draw_len();
-  const pixels = new Uint8ClampedArray(uiMemory.buffer, ptr, len);
-  feCtx.putImageData(new ImageData(pixels, feCanvas.width, feCanvas.height), 0, 0);
+  if (onGpu) {
+    // A GPU that went away may come back, and then everything is drawn again.
+    if (onGpu.lost) return;
+    const list = ui.ef_frame();
+    onGpu.draw(uiMemory.buffer, list >>> 0);
+    ui.ef_frame_drawn();
+  } else {
+    const at = ui.ef_draw();
+    const pixels = new Uint8ClampedArray(uiMemory.buffer, at, ui.ef_draw_len());
+    const { width, height } = onCpu.canvas;
+    onCpu.putImageData(new ImageData(pixels, width, height), 0, 0);
+  }
   drainWantedImages();
   syncDirtyState();
   const launchLen = ui.ef_take_launch();
@@ -1128,9 +1197,7 @@ function loop() {
     syncClock();
     pollGamepad();
     if (!activeGame || isPaused) showPictures();
-    if ((!activeGame || isPaused || isLoading) && ui.ef_changed()) {
-      requestDraw();
-    }
+    if (((!activeGame || isPaused || isLoading) && ui.ef_changed()) || drawWanted) drawInterface();
   }
   requestAnimationFrame(loop);
 }
@@ -1779,12 +1846,12 @@ async function bootFrontend() {
 
   syncClock();
   const { w, h, dpr, touch } = viewport();
-  feCanvas.width = w;
-  feCanvas.height = h;
   ui.ef_init(w, h, dpr, touch ? 1 : 0);
+  const gpu = chooseDrawing();
+  resizeCanvas();
 
   const shaders = [0, 1].map((which) => decoder.decode(readOutBytes(ui.ef_picture_shader(which))));
-  gamePicture = new GamePicture(gameCanvas, shaders, ([width, height], [dots, lines]) => {
+  gamePicture = new GamePicture(gameCanvas, gpu && shaders, ([width, height], [dots, lines]) => {
     const square = squareAspect || dots / lines;
     const length = ui.ef_game_place(width, height, dots, lines, coreAspect || 4 / 3, square);
     return length ? new Int32Array(readOutBytes(length).buffer) : [0, 0, width, height];
