@@ -46,11 +46,16 @@ pub struct WebCore {
 
 type Known = Arc<RwLock<BTreeMap<String, WebCore>>>;
 
+/// The emulators whose core is being fetched or packed, or may be there when the hub answered.
+type Coming = Arc<RwLock<BTreeSet<String>>>;
+
 /// See the module.
 pub struct WebCores {
     own: PathBuf,
     kept: PathBuf,
     known: Known,
+    coming: Coming,
+    online: bool,
     jobs: Sender<BTreeSet<String>>,
 }
 
@@ -71,11 +76,14 @@ impl WebCores {
             }
         }
         let known: Known = Arc::new(RwLock::new(all));
+        let coming: Coming =
+            Arc::new(RwLock::new(own_cores(own).into_iter().map(|(id, ..)| id).collect()));
         let (jobs, todo) = channel();
         let keeper = Keeper {
             own: own.to_owned(),
             kept: kept.clone(),
             known: known.clone(),
+            coming: coming.clone(),
             url: std::env::var("EMUFORGE_MANIFEST_URL")
                 .ok()
                 .filter(|url| !url.is_empty())
@@ -89,7 +97,7 @@ impl WebCores {
             log::error!(target: "core", "no cores for browsers: {e}");
         }
         let _ = jobs.send(BTreeSet::new());
-        Self { own: own.to_owned(), kept, known, jobs }
+        Self { own: own.to_owned(), kept, known, coming, online, jobs }
     }
 
     /// Those that are ready. When the admin's own folder changed, it is looked at again.
@@ -105,8 +113,18 @@ impl WebCores {
         all
     }
 
+    /// The emulators that have no core yet, and whose first one is on its way.
+    pub fn coming(&self) -> Vec<String> {
+        let coming = self.coming.read().unwrap_or_else(PoisonError::into_inner);
+        coming.iter().filter(|id| !self.read().contains_key(*id)).cloned().collect()
+    }
+
     /// The library has games that these emulators play.
     pub fn want(&self, ids: BTreeSet<String>) {
+        if self.online {
+            let mut coming = self.coming.write().unwrap_or_else(PoisonError::into_inner);
+            coming.extend(ids.iter().cloned());
+        }
         let _ = self.jobs.send(ids);
     }
 
@@ -146,6 +164,7 @@ struct Keeper {
     own: PathBuf,
     kept: PathBuf,
     known: Known,
+    coming: Coming,
     url: String,
     online: bool,
 }
@@ -165,9 +184,7 @@ impl Keeper {
                 Err(RecvTimeoutError::Timeout) => true,
                 Err(RecvTimeoutError::Disconnected) => return,
             };
-            if self.take_own() {
-                changed();
-            }
+            self.take_own(changed);
             if self.online && (due || wanted != asked) {
                 match self.update(&wanted, changed) {
                     Ok(()) => {
@@ -180,6 +197,18 @@ impl Keeper {
                     }
                 }
             }
+            // What was asked for meanwhile is in the next round.
+            let own: BTreeSet<String> =
+                own_cores(&self.own).into_iter().map(|(id, ..)| id).collect();
+            let some = {
+                let mut coming = self.coming.write().unwrap_or_else(PoisonError::into_inner);
+                let before = coming.len();
+                coming.retain(|id| !wanted.contains(id) && !own.contains(id));
+                before != coming.len()
+            };
+            if some {
+                changed();
+            }
         }
     }
 
@@ -188,8 +217,7 @@ impl Keeper {
         known.get(id).is_some_and(|core| core.from == from)
     }
 
-    fn take_own(&self) -> bool {
-        let mut new = false;
+    fn take_own(&self, changed: &dyn Fn()) {
         for (id, from, path) in own_cores(&self.own) {
             if self.knows(&id, &from) {
                 continue;
@@ -198,11 +226,10 @@ impl Keeper {
                 .map_err(|e| e.to_string())
                 .and_then(|wasm| self.keep(&id, "", &from, &wasm));
             match kept {
-                Ok(()) => new = true,
+                Ok(()) => changed(),
                 Err(why) => log::warn!(target: "core", "{}: {why}", path.display()),
             }
         }
-        new
     }
 
     fn update(&self, wanted: &BTreeSet<String>, changed: &dyn Fn()) -> Result<(), String> {
@@ -375,8 +402,13 @@ mod tests {
         let cores = WebCores::open(home.path(), &own, false, move || {
             let _ = tell.send(());
         });
-        let wait = || told.recv_timeout(Duration::from_secs(10)).expect("a change");
-        wait();
+        let wait = |done: &dyn Fn() -> bool| {
+            while !done() {
+                told.recv_timeout(Duration::from_secs(10)).expect("a change");
+            }
+        };
+        // One that cannot be used is not waited for either.
+        wait(&|| cores.coming().is_empty());
         let list = cores.list();
         assert_eq!(list.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["a"]);
         let (first, file) = cores.get("a").expect("it");
@@ -385,7 +417,7 @@ mod tests {
 
         std::fs::write(own.join("a.wasm"), module(&[(1, b"another")])).expect("a core");
         cores.list();
-        wait();
+        wait(&|| cores.get("a").is_some_and(|(core, _)| core.version != first.version));
         let (second, _) = cores.get("a").expect("it");
         assert_ne!(first.version, second.version);
         assert!(!file.exists(), "the one before is gone");

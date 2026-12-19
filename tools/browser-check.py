@@ -87,7 +87,10 @@ class Page:
     def wait(self, what, done, seconds=10):
         end = time.time() + seconds
         while not (found := done()):
-            assert time.time() < end, f"it did not happen: {what}"
+            if time.time() >= end:
+                self.page.screenshot(path=str(pathlib.Path(tempfile.gettempdir(), "emuserver-check.png")))
+                told = self.see()["state"].get("toast")
+                raise AssertionError(f"it did not happen: {what} (the page says {told!r}, {self.errors})")
             self.page.wait_for_timeout(100)
         print("ok  ", what)
         return found

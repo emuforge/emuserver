@@ -312,6 +312,14 @@ async fn api_cores(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
     Json(state.web_cores.list()).into_response()
 }
 
+/// The emulators whose core the server is still getting.
+async fn api_cores_coming(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(resp) = check_auth(&state, &headers) {
+        return resp;
+    }
+    Json(state.web_cores.coming()).into_response()
+}
+
 fn file_etag(path: &Path, size: u64) -> String {
     let mtime = std::fs::metadata(path)
         .ok()
@@ -1541,6 +1549,7 @@ async fn main() {
         .route("/api/status", get(api_status))
         .route("/api/cache/manifest", get(api_cache_manifest))
         .route("/api/cores", get(api_cores))
+        .route("/api/cores/coming", get(api_cores_coming))
         .route("/api/cores/{id}", get(api_core_wasm))
         .route("/api/games", get(api_games))
         .route("/api/games/{id}/rom", get(api_game_rom))

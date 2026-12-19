@@ -251,10 +251,13 @@ async function refreshServerInfo() {
 }
 
 async function refreshLibrary() {
-  const [cores, games] = await Promise.all([apiJson("/api/cores"), apiJson("/api/games")]);
+  // What is coming is asked first: what came meanwhile is in the list.
+  const coming = await apiJson("/api/cores/coming");
+  const [ready, games] = await Promise.all([apiJson("/api/cores"), apiJson("/api/games")]);
+  const cores = [...coming.map((id) => ({ id, coming: true })), ...ready];
   coresById = new Map(cores.map((c) => [c.id, c]));
   gamesById = new Map(games.map((g) => [g.id, g]));
-  const cBuf = writeUtf8(JSON.stringify(cores.map((c) => c.id)));
+  const cBuf = writeUtf8(JSON.stringify([...coresById.keys()]));
   ui.ef_set_available_cores(cBuf.ptr, cBuf.len);
   cBuf.free();
   const gBuf = writeUtf8(JSON.stringify(games));
@@ -1508,6 +1511,27 @@ async function setsBeside(game) {
   return files;
 }
 
+// The core of a game that starts. One that the server is still getting is waited for, as long as the
+// player does.
+async function coreOf(req) {
+  while (activeGame === req) {
+    const core = coresById.get(req.emulator_id);
+    if (!core) throw new Error(`the server has no ${req.emulator_id} for browsers yet`);
+    if (!core.coming) return core;
+    setLoading({
+      title: req.title,
+      system: req.system,
+      emulator_id: req.emulator_id,
+      phase: "The server gets the emulator...",
+      progress: 0,
+      detail: "",
+    });
+    await new Promise((done) => setTimeout(done, 1000));
+    await refreshLibrary();
+  }
+  return null;
+}
+
 async function startGame(req) {
   // What is saved from here on is one save, however often it is written.
   playSession = Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, "0")).join("");
@@ -1539,8 +1563,8 @@ async function startGame(req) {
   tell("core", 0, 0);
 
   try {
-    const core = coresById.get(req.emulator_id);
-    if (!core) throw new Error(`the server has no ${req.emulator_id} for browsers yet`);
+    const core = await coreOf(req);
+    if (!core) return;
     const gMeta = gamesById.get(req.game_id);
     const [coreBytes, source, files, saveBytes, kept] = await Promise.all([
       fetchCore(core, (loaded, total) => tell("core", loaded, total)),
