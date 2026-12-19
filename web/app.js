@@ -541,11 +541,37 @@ function deviceName() {
   return [browser || "Browser", system].filter(Boolean).join(" on ");
 }
 
+// The savestates of the game that is played, by their slots, as the apps have them too.
+async function stateSlots() {
+  const saves = await apiJson(`/api/games/${encodeURIComponent(activeGame.game_id)}/saves`);
+  return new Map(saves.filter((s) => s.kind === "state").map((s) => [s.note, s]));
+}
+
+// Saves in the first free slot. When there is none, the state is kept beside them.
+async function saveNewState() {
+  const slots = await stateSlots().catch(() => new Map());
+  const free = [...Array(10).keys()].find((n) => !slots.has(`slot-${n}`));
+  worker?.postMessage({ type: "save_state", note: free === undefined ? "" : `slot-${free}` });
+}
+
+// What the game shows now, for the list of its states.
+async function bringPicture(id) {
+  const scale = Math.min(1, 480 / gameCanvas.width);
+  const small = document.createElement("canvas");
+  small.width = Math.max(1, Math.round(gameCanvas.width * scale));
+  small.height = Math.max(1, Math.round(small.width / (coreAspect || gameCanvas.width / gameCanvas.height)));
+  small.getContext("2d").drawImage(gameCanvas, 0, 0, small.width, small.height);
+  const picture = await new Promise((done) => small.toBlob(done, "image/png"));
+  if (picture) await fetch(`/api/saves/${id}/picture`, { method: "PUT", credentials: "same-origin", body: picture });
+}
+
 async function refreshPauseStates() {
   if (!activeGame) return;
   try {
     const saves = await apiJson(`/api/games/${encodeURIComponent(activeGame.game_id)}/saves`);
     const states = saves.filter((s) => s.kind === "state");
+    const slotted = (s) => /^slot-\d$/.test(s.note);
+    states.sort((a, b) => slotted(b) - slotted(a) || (slotted(a) ? a.note.localeCompare(b.note) : b.at - a.at));
     const sb = writeUtf8(JSON.stringify(states));
     ui.ef_pause_set_states(sb.ptr, sb.len);
     sb.free();
@@ -570,8 +596,7 @@ async function dispatchPauseAction(raw) {
       await refreshPauseStates();
       break;
     case "save_state":
-      worker?.postMessage({ type: "save_state", note: new Date().toLocaleTimeString() });
-      setTimeout(refreshPauseStates, 450);
+      await saveNewState();
       break;
     case "load_state": {
       const r = await fetch(`/api/saves/${msg.id}`, {
@@ -828,7 +853,7 @@ async function executeHotkey(action) {
       try {
         const saves = await apiJson(`/api/games/${encodeURIComponent(activeGame.game_id)}/saves`);
         const states = saves.filter((s) => s.kind === "state");
-        const slotMatch = states.find((s) => s.note === `slot-${activeStateSlot}`) || states[0];
+        const slotMatch = states.find((s) => s.note === `slot-${activeStateSlot}`);
         if (!slotMatch) {
           toast(`No save state in slot ${activeStateSlot}`);
           return;
@@ -1337,8 +1362,10 @@ async function initAudio(sampleRate) {
 async function uploadSave(gameId, kind, bytes, note = "auto") {
   if (!bytes || !bytes.byteLength) return;
   try {
+    // A slot's state is written over, by whoever had it.
+    const old = kind === "state" && note.startsWith("slot-") ? (await stateSlots()).get(note)?.id : undefined;
     const res = await fetch(
-      `/api/games/${encodeURIComponent(gameId)}/saves?kind=${encodeURIComponent(kind)}&note=${encodeURIComponent(note)}&core=${encodeURIComponent(coreHello?.emulator?.id || activeGame?.emulator_id || "")}&build=${encodeURIComponent(coreHello?.emulator?.commit || coreHello?.emulator?.version || "")}&device=${encodeURIComponent(deviceName())}&session=${playSession}`,
+      `/api/games/${encodeURIComponent(gameId)}/saves?kind=${encodeURIComponent(kind)}&note=${encodeURIComponent(note)}&core=${encodeURIComponent(coreHello?.emulator?.id || activeGame?.emulator_id || "")}&build=${encodeURIComponent(coreHello?.emulator?.commit || coreHello?.emulator?.version || "")}&device=${encodeURIComponent(deviceName())}&session=${playSession}&replaces=${old || 0}`,
       {
         method: "POST",
         credentials: "same-origin",
@@ -1348,7 +1375,12 @@ async function uploadSave(gameId, kind, bytes, note = "auto") {
     );
     if (res.ok) {
       const meta = await res.json();
-      const msg = kind === "state" ? "State saved" : "Game saved";
+      const slot = /^slot-(\d)$/.exec(note)?.[1];
+      const msg = kind === "state" ? (slot ? `State saved in slot ${slot}` : "State saved beside the slots") : "Game saved";
+      if (kind === "state") {
+        await bringPicture(meta.id).catch(() => {});
+        if (isPaused) refreshPauseStates();
+      }
       if (note !== "auto") toast(msg);
       if (isPaused && ui) {
         const tb = writeUtf8(msg);

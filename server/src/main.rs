@@ -687,6 +687,8 @@ struct SaveQuery {
     at: Option<i64>,
     /// `false`: it is kept, and the one in use stays.
     use_it: Option<bool>,
+    /// The savestate that this one is written over.
+    replaces: Option<i64>,
 }
 
 impl SaveQuery {
@@ -888,9 +890,63 @@ async fn api_upload_save(
         // A device whose clock is ahead does not have the last word for ever.
         at: q.at.unwrap_or(now).min(now),
         use_it: q.use_it.unwrap_or(true),
+        replaces: q.replaces,
     };
     match saves::keep(&db, &state.saves_dir, &new, &body) {
         Ok(save) => (StatusCode::CREATED, Json(save)).into_response(),
+        Err(e) => failed(e),
+    }
+}
+
+/// The largest picture of a savestate, in bytes.
+const MOST_PICTURE: usize = 8 << 20;
+
+/// `GET /api/saves/{id}/picture`: what the game showed when it was saved.
+async fn api_save_picture(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<i64>,
+) -> Response {
+    let ident = match check_auth(&state, &headers) {
+        Ok(i) => i,
+        Err(resp) => return resp,
+    };
+    let Some(picture) = saves::picture(&state.db(), &state.saves_dir, &ident.profile_id, id) else {
+        return not_found("it has no picture");
+    };
+    let kind = picture_kind(&picture).unwrap_or("application/octet-stream");
+    ([(header::CONTENT_TYPE, kind), (header::X_CONTENT_TYPE_OPTIONS, "nosniff")], picture)
+        .into_response()
+}
+
+/// What a picture is, by its first bytes.
+fn picture_kind(bytes: &[u8]) -> Option<&'static str> {
+    match bytes {
+        [0x89, b'P', b'N', b'G', ..] => Some("image/png"),
+        [0xff, 0xd8, 0xff, ..] => Some("image/jpeg"),
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => Some("image/webp"),
+        _ => None,
+    }
+}
+
+/// `PUT /api/saves/{id}/picture`: a PNG, a JPEG or a WebP.
+async fn api_give_save_picture(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<i64>,
+    body: Bytes,
+) -> Response {
+    let ident = match check_auth(&state, &headers) {
+        Ok(i) => i,
+        Err(resp) => return resp,
+    };
+    if body.len() > MOST_PICTURE || picture_kind(&body).is_none() {
+        let error = serde_json::json!({ "error": "this is no picture that is taken" });
+        return (StatusCode::BAD_REQUEST, Json(error)).into_response();
+    }
+    match saves::give_picture(&state.db(), &state.saves_dir, &ident.profile_id, id, &body) {
+        Ok(true) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Ok(false) => not_found("there is no such save"),
         Err(e) => failed(e),
     }
 }
@@ -1459,6 +1515,7 @@ async fn main() {
         .route("/api/saves", get(api_all_saves))
         .route("/api/saves/{id}", get(api_save_version).delete(api_delete_save))
         .route("/api/saves/{id}/use", post(api_use_save))
+        .route("/api/saves/{id}/picture", get(api_save_picture).put(api_give_save_picture))
         .route("/api/library/rescan", post(api_rescan))
         .route("/api/server/info", get(api_server_info))
         .route("/api/server/profiles", get(api_server_list_profiles).post(api_server_create_profile))

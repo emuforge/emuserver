@@ -34,10 +34,12 @@ pub struct NewSave<'a> {
     pub at: i64,
     /// Whether it is in use from now on, unless it is a state.
     pub use_it: bool,
+    /// The state that this one is written over. Another one in its slot is kept beside the slots.
+    pub replaces: Option<i64>,
 }
 
 const COLUMNS: &str =
-    "id, kind, note, size, sha256, created_at, device, core, build, in_use";
+    "id, kind, note, size, sha256, created_at, device, core, build, in_use, picture";
 
 fn read(row: &Row<'_>) -> rusqlite::Result<Save> {
     Ok(Save {
@@ -51,6 +53,7 @@ fn read(row: &Row<'_>) -> rusqlite::Result<Save> {
         core: row.get(7)?,
         build: row.get(8)?,
         in_use: row.get(9)?,
+        picture: row.get(10)?,
     })
 }
 
@@ -63,6 +66,7 @@ pub fn init(conn: &Connection) -> rusqlite::Result<()> {
         "device TEXT NOT NULL DEFAULT ''",
         "session TEXT NOT NULL DEFAULT ''",
         "in_use INTEGER NOT NULL DEFAULT 0",
+        "picture INTEGER NOT NULL DEFAULT 0",
     ] {
         let _ = conn.execute(&format!("ALTER TABLE saves ADD COLUMN {column}"), []);
     }
@@ -91,6 +95,25 @@ pub fn keep(conn: &Connection, dir: &Path, new: &NewSave<'_>, bytes: &[u8]) -> R
             .map_err(says)?;
         change.commit().map_err(says)?;
         return Ok(Save { at: now.at.max(new.at), ..now });
+    }
+    let mut gone = None;
+    if state && frontend::remote::slot_of(new.note).is_some() {
+        for old in in_slot(&change, new).map_err(says)? {
+            if old.sha256 == sha256 {
+                change
+                    .execute("UPDATE saves SET created_at = MAX(created_at, ?2) WHERE id = ?1", params![old.id, new.at])
+                    .map_err(says)?;
+                change.commit().map_err(says)?;
+                return Ok(Save { at: old.at.max(new.at), ..old });
+            }
+            if new.replaces == Some(old.id) {
+                gone = file_of(&change, new.profile, old.id);
+                change.execute("DELETE FROM saves WHERE id = ?1", params![old.id])
+            } else {
+                change.execute("UPDATE saves SET note = '' WHERE id = ?1", params![old.id])
+            }
+            .map_err(says)?;
+        }
     }
     let folder = format!("{}/{}", new.profile, new.game);
     std::fs::create_dir_all(dir.join(&folder)).map_err(|e| format!("{folder}: {e}"))?;
@@ -141,10 +164,39 @@ pub fn keep(conn: &Connection, dir: &Path, new: &NewSave<'_>, bytes: &[u8]) -> R
         take(&change, new.profile, new.game, new.kind, id).map_err(says)?;
     }
     change.commit().map_err(says)?;
-    if let Some((_, old)) = before {
-        let _ = std::fs::remove_file(dir.join(old));
+    if let Some(old) = before.map(|(_, old)| old).or(gone) {
+        remove(dir, &old);
     }
     find(conn, new.profile, id).map(|(_, save)| save).ok_or_else(|| "the save is not there".into())
+}
+
+/// The states that are in the slot of a new one. There is one at most, but on an older server.
+fn in_slot(conn: &Connection, new: &NewSave<'_>) -> rusqlite::Result<Vec<Save>> {
+    let sql = format!(
+        "SELECT {COLUMNS} FROM saves WHERE profile_id = ?1 AND game_id = ?2 AND kind = 'state'
+         AND note = ?3 ORDER BY created_at DESC, id DESC"
+    );
+    conn.prepare(&sql)?.query_map(params![new.profile, new.game, new.note], read)?.collect()
+}
+
+/// Deletes a save's file and its picture.
+fn remove(dir: &Path, file: &str) {
+    let _ = std::fs::remove_file(dir.join(file));
+    let _ = std::fs::remove_file(dir.join(format!("{file}.picture")));
+}
+
+/// Gives a save its picture, and says whether the save is there.
+pub fn give_picture(conn: &Connection, dir: &Path, profile: &str, id: i64, picture: &[u8]) -> Result<bool, String> {
+    let Some(file) = file_of(conn, profile, id) else { return Ok(false) };
+    std::fs::write(dir.join(format!("{file}.picture")), picture).map_err(|e| e.to_string())?;
+    conn.execute("UPDATE saves SET picture = 1 WHERE id = ?1", params![id]).map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+/// A save's picture, if it has one.
+pub fn picture(conn: &Connection, dir: &Path, profile: &str, id: i64) -> Option<Vec<u8>> {
+    let file = file_of(conn, profile, id)?;
+    std::fs::read(dir.join(format!("{file}.picture"))).ok()
 }
 
 fn take(conn: &Connection, profile: &str, game: &str, kind: &str, id: i64) -> rusqlite::Result<()> {
@@ -182,7 +234,7 @@ pub fn all(conn: &Connection, profile: &str) -> Result<BTreeMap<String, Vec<Save
     );
     let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
     let rows = stmt
-        .query_map(params![profile], |row| Ok((row.get::<_, String>(10)?, read(row)?)))
+        .query_map(params![profile], |row| Ok((row.get::<_, String>(11)?, read(row)?)))
         .map_err(|e| e.to_string())?;
     let mut all: BTreeMap<String, Vec<Save>> = BTreeMap::new();
     for row in rows {
@@ -204,7 +256,7 @@ pub fn in_use(conn: &Connection, profile: &str, game: &str, kind: &str) -> Optio
 /// One of a person's saves, with the key of its game.
 fn find(conn: &Connection, profile: &str, id: i64) -> Option<(String, Save)> {
     let sql = format!("SELECT {COLUMNS}, game_id FROM saves WHERE profile_id = ?1 AND id = ?2");
-    conn.query_row(&sql, params![profile, id], |row| Ok((row.get(10)?, read(row)?))).ok()
+    conn.query_row(&sql, params![profile, id], |row| Ok((row.get(11)?, read(row)?))).ok()
 }
 
 /// A save's bytes.
@@ -230,7 +282,7 @@ pub fn delete(conn: &Connection, dir: &Path, profile: &str, id: i64) -> bool {
     if conn.execute("DELETE FROM saves WHERE id = ?1", params![id]).is_err() {
         return false;
     }
-    let _ = std::fs::remove_file(dir.join(file));
+    remove(dir, &file);
     if save.in_use {
         let next = list(conn, profile, &game).unwrap_or_default();
         if let Some(next) = next.iter().find(|s| s.kind == save.kind) {
@@ -273,6 +325,7 @@ mod tests {
             session,
             at,
             use_it: true,
+            replaces: None,
         }
     }
 

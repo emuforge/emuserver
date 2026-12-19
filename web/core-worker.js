@@ -188,7 +188,7 @@ self.onmessage = async (ev) => {
         const state = session.saveState();
         if (state && state.byteLength > 0) {
           const copy = state.slice();
-          self.postMessage({ type: "save", kind: "state", bytes: copy.buffer, note: msg.note || "state" }, [copy.buffer]);
+          self.postMessage({ type: "save", kind: "state", bytes: copy.buffer, note: msg.note || "" }, [copy.buffer]);
         }
       } catch (e) {
         self.postMessage({ type: "toast", text: `Save state failed: ${e.message || e}` });

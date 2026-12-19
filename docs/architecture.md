@@ -109,7 +109,7 @@ and what it says (`frontend::meta::link`):
 | Discs | a CHD, whole in memory | CHD, CUE with its files, CCI and XISO are streamed; a ZIP is downloaded |
 | Changing the disc of a running game | yes | yes |
 | Saves: battery, PlayStation card, Xbox saved games | the first two | yes |
-| Savestates on the server | yes | no: they stay on the device |
+| Savestates on the server | yes | yes, but the Xbox's, which stay on the device |
 | The list of saves, to take another into use | yes | yes |
 | Streamed sessions | no | no |
 
@@ -121,7 +121,10 @@ device and its date. What is written in one time of play is one save. Savestates
 
 The app gets the save in use before a game starts, and brings what it kept after it ended
 (`frontend::server_saves`). A save that only the device had goes to the server before another one
-takes its place. A PlayStation's memory card is one for all of its games, as the core has it. An
+takes its place. The ten slots of savestates are the same everywhere: the last state that was saved
+in a slot is in it, and one that another device saved there in the meantime is kept beside the
+slots. They come and go while the game runs, so that it does not wait for them, and each has its
+picture (`PUT /api/saves/{id}/picture`). A PlayStation's memory card is one for all of its games, as the core has it. An
 Xbox title's folders go as one `tar`.
 
 ## Discs

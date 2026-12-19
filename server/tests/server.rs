@@ -14,6 +14,7 @@ use frontend::library::Library;
 use frontend::meta::Meta;
 use frontend::meta::link::{Ask, GameRef, Tell};
 use frontend::server_client::{NewSave, ServerClient};
+use forge_app::slots::Slots;
 use frontend::server_saves::GameSaves;
 use frontend::server_sync;
 use frontend::settings::Settings;
@@ -230,6 +231,7 @@ fn saves_are_of_a_game_and_not_of_its_file() {
         session: "one",
         at: 100,
         use_it: true,
+        replaces: None,
     };
     let first = client.bring_save(&one, &new, b"1").expect("kept");
     let second =
@@ -309,6 +311,85 @@ fn a_save_goes_from_device_to_device() {
         assert!(kept.iter().any(|k| k == save), "{save:?} is lost");
     }
     assert_eq!(kept.len(), 7);
+}
+
+#[test]
+fn savestates_are_in_the_same_slots_on_every_device() {
+    let server = Server::start();
+    let client = ServerClient::new(&server.url, &server.root);
+    let file = server.file("Two.nes");
+    let game = file["game"]["id"].as_str().expect("what it is").to_owned();
+    let id = file["id"].as_str().expect("an id").to_owned();
+    let home = tempfile::tempdir().expect("a folder");
+    let device = |name: &str| {
+        let core = home.path().join(name).join("nesemu");
+        let saves = GameSaves::new(
+            client.clone(),
+            home.path().join(name),
+            "srv-1".into(),
+            (id.clone(), "nes".into(), game.clone()),
+            ("nesemu".into(), "1".into(), core.clone()),
+        );
+        (saves, Slots::new(&core, "nesemu", &game))
+    };
+    let (pc, deck) = (device("pc"), device("deck"));
+    let same = |d: &(GameSaves, Slots)| d.0.states().expect("the states are the same");
+    let ago = |d: &(GameSaves, Slots), slot, seconds| {
+        let at = std::time::SystemTime::now() - Duration::from_secs(seconds);
+        let file = std::fs::File::options().write(true).open(d.1.state_path(slot));
+        file.expect("a file").set_modified(at).expect("a time");
+    };
+    let picture = [9, 8, 7, 255, 1, 2, 3, 255];
+    pc.1.save(3, b"three", (2, 1), &picture).expect("saved");
+    ago(&pc, 3, 100);
+    same(&pc);
+    same(&deck);
+    assert_eq!(deck.1.load(3).expect("it came"), b"three");
+    assert_eq!(deck.1.picture(3), Some(((2, 1), picture.to_vec())));
+    assert_eq!(deck.1.state_path(3).metadata().unwrap().modified().unwrap().elapsed().unwrap().as_secs() / 10, 10);
+
+    // Written over, there is one in the slot, and none beside it.
+    deck.1.save(3, b"three b", (2, 1), &picture).expect("saved");
+    ago(&deck, 3, 90);
+    same(&deck);
+    same(&deck);
+    let there = || client.saves(&id).expect("saves");
+    assert_eq!(there().len(), 1);
+    // Saved on both since: the last one is in the slot, and the other is kept.
+    pc.1.save(3, b"away", (1, 1), &[0; 4]).expect("saved");
+    ago(&pc, 3, 95);
+    same(&pc);
+    assert_eq!(pc.1.load(3).expect("the last one"), b"three b");
+    let notes = |all: Vec<frontend::remote::Save>| -> Vec<(String, Vec<u8>)> {
+        all.iter().map(|s| (s.note.clone(), client.save_bytes(s.id).expect("bytes"))).collect()
+    };
+    let slot = "slot-3".to_owned();
+    assert_eq!(notes(there()), [(slot.clone(), b"three b".to_vec()), (String::new(), b"away".to_vec())]);
+    pc.1.save(3, b"last", (1, 1), &[0; 4]).expect("saved");
+    ago(&pc, 3, 50);
+    deck.1.save(3, b"before", (1, 1), &[0; 4]).expect("saved");
+    ago(&deck, 3, 60);
+    same(&deck);
+    same(&pc);
+    same(&deck);
+    assert_eq!((pc.1.load(3), deck.1.load(3)), (Ok(b"last".to_vec()), Ok(b"last".to_vec())));
+    assert!(notes(there()).contains(&(String::new(), b"before".to_vec())), "it is kept");
+
+    // Deleted on one device, it is gone from the server. The other device keeps its own.
+    pc.1.delete(3).expect("deleted");
+    same(&pc);
+    assert!(!pc.1.is_used(3) && !there().iter().any(|s| s.note == slot));
+    same(&deck);
+    same(&pc);
+    assert!(deck.1.is_used(3) && !pc.1.is_used(3));
+
+    // Nobody else has them, and a picture has to be one.
+    let state = there()[0].id;
+    let (_, kid, _) = server.player("Kid");
+    let path = format!("/api/saves/{state}/picture");
+    assert_eq!(server.send(&server.root, "PUT", &path, b"<script>").0, 400);
+    assert_eq!(server.send(&kid, "PUT", &path, b"\x89PNG").0, 404);
+    assert_eq!(server.get(&kid, &path).0, 404);
 }
 
 #[test]
@@ -513,7 +594,7 @@ fn a_game_comes_into_the_apps_cache_once_and_whole() {
     let games = client.list_games().expect("games");
     let one = games.iter().find(|g| g.file == "One (USA).nes").expect("a game");
     let mut calls = 0;
-    let mut get = |told: &mut dyn FnMut(u64) -> bool| {
+    let get = |told: &mut dyn FnMut(u64) -> bool| {
         server_sync::ensure_cached_rom(&client, data.path(), "srv-1", one, told)
     };
     // One that is stopped leaves nothing that is taken for the game.

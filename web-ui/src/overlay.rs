@@ -125,6 +125,10 @@ pub struct StateItem {
     pub note: String,
     #[serde(default)]
     pub size: u64,
+    #[serde(default)]
+    pub at: i64,
+    #[serde(default)]
+    pub device: String,
 }
 
 /// One of the discs of the game that is played.
@@ -520,7 +524,7 @@ impl PauseMenu {
             PauseTab::Main => {
                 let actions = [
                     (PauseHit::Resume, "Resume Game", "Return immediately to gameplay", false),
-                    (PauseHit::SaveState, "Save State", "Store a new immutable state version on emuserver", false),
+                    (PauseHit::SaveState, "Save State", "In the next free slot, for every device", false),
                     (PauseHit::SaveBattery, "Save Battery RAM", "Upload current SRAM / EEPROM / Flash save", false),
                     (
                         PauseHit::FastForward,
@@ -585,7 +589,7 @@ impl PauseMenu {
                 text.draw_centred(
                     &mut canvas,
                     (create.x + create.w * 0.5, create.y + create.h * 0.5 + 5.0 * u),
-                    "+ Create New Save State Version",
+                    "+ New Save State",
                     14.0 * u,
                     Face::Bold,
                     c.on_accent,
@@ -597,7 +601,7 @@ impl PauseMenu {
                     text.draw(
                         &mut canvas,
                         (pane.x + 8.0 * u, y + 26.0 * u),
-                        "No save states stored on emuserver for this game yet.",
+                        "There is no save state of this game yet.",
                         13.0 * u,
                         Face::Regular,
                         c.dim,
@@ -607,10 +611,12 @@ impl PauseMenu {
                         let r = Rect::new(pane.x, y, pane.w, row_h);
                         let sel = self.selected == i + 1;
                         canvas.rounded(r, 10.0 * u, if sel { c.high } else { c.raised });
-                        let label = format!("State v{}  ({:.1} KB)", st.id, st.size as f64 / 1024.0);
+                        let slot = frontend::remote::slot_of(&st.note);
+                        let label = slot.map_or_else(|| "Beside the slots".into(), |n| format!("Slot {n}"));
                         text.draw(&mut canvas, (r.x + 16.0 * u, r.y + 23.0 * u), &label, 14.0 * u, Face::Bold, c.text);
-                        let note = if st.note.is_empty() { "Server snapshot" } else { &st.note };
-                        text.draw(&mut canvas, (r.x + 16.0 * u, r.y + 41.0 * u), note, 11.5 * u, Face::Regular, c.dim);
+                        let now = forge_app::clock::unix_secs() as i64;
+                        let note = format!("{} \u{b7} {}", frontend::save_picker::when(st.at, now), st.device);
+                        text.draw(&mut canvas, (r.x + 16.0 * u, r.y + 41.0 * u), &note, 11.5 * u, Face::Regular, c.dim);
                         let del = Rect::new(r.x + r.w - 86.0 * u, r.y + 9.0 * u, 74.0 * u, r.h - 18.0 * u);
                         canvas.rounded(del, 7.0 * u, c.panel);
                         text.draw_centred(
