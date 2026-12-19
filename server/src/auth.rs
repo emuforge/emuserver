@@ -76,6 +76,7 @@ pub struct AuthIdentity {
     pub profile_id: String,
     pub profile_name: String,
     pub is_admin: bool,
+    #[allow(dead_code)]
     pub key_id: Option<String>,
     pub session_token: Option<String>,
 }

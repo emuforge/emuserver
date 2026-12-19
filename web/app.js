@@ -1,6 +1,8 @@
 // emuserver browser host: single pane of glass.
 // The real Rust emuforge frontend (emuserver_web.wasm) owns ALL screens:
-// Home, Settings (including Server admin & Metadata), LoadingScreen, and PauseMenu.
+// Home, Settings (including Server admin, Profiles, QR Pairing & Metadata), LoadingScreen, and PauseMenu.
+
+import { fetchArtCached, fetchCoreCached, fetchRomCached, getCacheStats, clearAllCaches } from "/cache.js";
 
 const loginOverlay = document.getElementById("login-overlay");
 const loginForm = document.getElementById("login-form");
@@ -50,6 +52,9 @@ let lastCreatedQr = null;
 let lastCreatedBrowserUrl = null;
 let lastCreatedKeyName = null;
 let lastCreatedKeyProfile = null;
+let coreSizesById = new Map();
+let gamesById = new Map();
+let lastPadSig = "";
 
 const BTN = {
   Up: 0, Down: 1, Left: 2, Right: 3,
@@ -200,6 +205,8 @@ async function refreshServerInfo() {
 
 async function refreshLibrary() {
   const [cores, games] = await Promise.all([apiJson("/api/cores"), apiJson("/api/games")]);
+  coreSizesById = new Map(cores.map((c) => [c.id, c.size]));
+  gamesById = new Map(games.map((g) => [g.id, g]));
   const cBuf = writeUtf8(JSON.stringify(cores.map((c) => c.id)));
   ui.ef_set_available_cores(cBuf.ptr, cBuf.len);
   cBuf.free();
@@ -540,9 +547,7 @@ function drainWantedImages() {
   for (const key of keys) {
     if (imageInFlight.has(key)) continue;
     imageInFlight.add(key);
-    const encKey = key.split("/").map(encodeURIComponent).join("/");
-    fetch(`/api/art/${encKey}`, { credentials: "same-origin" })
-      .then((r) => (r.ok ? r.arrayBuffer() : null))
+    fetchArtCached(key)
       .then((buf) => {
         if (!ui) return;
         const kb = writeUtf8(key);
@@ -581,7 +586,35 @@ function setPaused(next) {
 
 function pollGamepad() {
   const pads = navigator.getGamepads ? navigator.getGamepads() : [];
-  const pad = pads.find((p) => p && p.connected);
+  const connected = pads.filter((p) => p && p.connected);
+  // Forward full live PadSnapshot state into Front::pads() (Settings -> Controllers tester & remapping).
+  if (ui && (!activeGame || isPaused)) {
+    const snaps = connected.map((p) => {
+      const btn = (i) => Boolean(p.buttons[i]?.pressed);
+      let mask = 0;
+      const map = [
+        [12, 0], [13, 1], [14, 2], [15, 3],
+        [0, 4], [1, 5], [2, 6], [3, 7],
+        [4, 8], [5, 9], [6, 10], [7, 11],
+        [9, 12], [8, 13], [10, 14], [11, 15], [16, 16],
+      ];
+      for (const [src, dst] of map) if (btn(src)) mask |= 1 << dst;
+      return {
+        name: p.id || "Gamepad",
+        buttons: mask,
+        sticks: [p.axes[0] || 0, p.axes[1] || 0, p.axes[2] || 0, p.axes[3] || 0],
+        triggers: [p.buttons[6]?.value ?? 0, p.buttons[7]?.value ?? 0],
+      };
+    });
+    const sig = JSON.stringify(snaps);
+    if (sig !== lastPadSig) {
+      lastPadSig = sig;
+      const pb = writeUtf8(sig);
+      ui.ef_pads(pb.ptr, pb.len);
+      pb.free();
+    }
+  }
+  const pad = connected[0];
   if (!pad) {
     lastGuideHeld = false;
     lastUiPadMask = 0;
@@ -793,10 +826,23 @@ function attachInputListeners() {
   });
 
   feCanvas.addEventListener("pointerup", (e) => {
-    if (!dragging || !ui) return;
+    if (!ui) return;
+    if (dragging) {
+      dragging = false;
+      const { dpr } = viewport();
+      ui.ef_drag(2, e.clientX * dpr, e.clientY * dpr);
+      requestDraw();
+    }
+    if (e.pointerType === "touch") {
+      ui.ef_scroll_end();
+      requestDraw();
+    }
+  });
+
+  feCanvas.addEventListener("pointercancel", () => {
+    if (!ui) return;
     dragging = false;
-    const { dpr } = viewport();
-    ui.ef_drag(2, e.clientX * dpr, e.clientY * dpr);
+    ui.ef_scroll_end();
     requestDraw();
   });
 
@@ -925,32 +971,44 @@ async function startGame(req) {
   });
 
   try {
-    const coreBytes = await fetchWithProgress(
-      `/api/cores/${encodeURIComponent(req.emulator_id)}`,
+    const coreVer = coreSizesById.get(req.emulator_id) || "0";
+    const { buf: coreBytes, cached: coreCached } = await fetchCoreCached(
+      req.emulator_id,
+      coreVer,
       (loaded, total) => {
         setLoading({
           title: req.title,
           system: req.system,
           emulator_id: req.emulator_id,
-          phase: `Downloading ${req.emulator_id} core...`,
+          phase: `Loading ${req.emulator_id} core...`,
           progress: total ? 0.05 + 0.4 * (loaded / total) : 0.25,
           detail: total ? `${fmtBytes(loaded)} / ${fmtBytes(total)}` : fmtBytes(loaded),
         });
       },
     );
-    const romBytes = await fetchWithProgress(
-      `/api/games/${encodeURIComponent(req.game_id)}/rom`,
+    if (coreCached) console.info(`[emuserver] cache hit: core ${req.emulator_id}`);
+    const gMeta = gamesById.get(req.game_id);
+    const romVer = gMeta ? `${gMeta.size}-${gMeta.modified}` : "0";
+    const { buf: romBytes, cached: romCached } = await fetchRomCached(
+      req.game_id,
+      romVer,
       (loaded, total) => {
         setLoading({
           title: req.title,
           system: req.system,
           emulator_id: req.emulator_id,
-          phase: "Downloading game...",
+          phase: "Loading game...",
           progress: total ? 0.45 + 0.4 * (loaded / total) : 0.65,
           detail: total ? `${fmtBytes(loaded)} / ${fmtBytes(total)}` : fmtBytes(loaded),
         });
       },
     );
+    if (romCached) console.info(`[emuserver] cache hit: rom ${req.game_id}`);
+    // Record play count & timestamp for this profile on emuserver (fire-and-forget).
+    fetch(`/api/plays/${encodeURIComponent(req.game_id)}`, {
+      method: "POST",
+      credentials: "same-origin",
+    }).catch(() => {});
     setLoading({
       title: req.title,
       system: req.system,
@@ -963,7 +1021,7 @@ async function startGame(req) {
       `/api/games/${encodeURIComponent(req.game_id)}/saves/latest?kind=battery`,
       { credentials: "same-origin" },
     );
-    const saveBytes = saveRes.ok ? await saveRes.arrayBuffer() : null;
+    const saveBytes = saveRes.status === 200 ? await saveRes.arrayBuffer() : null;
 
     setLoading({
       title: req.title,
@@ -1124,6 +1182,8 @@ loginForm.addEventListener("submit", async (e) => {
     loginError.textContent = String(err.message || err);
   }
 });
+
+window.__emuserverCache = { getCacheStats, clearAllCaches };
 
 (async () => {
   try {

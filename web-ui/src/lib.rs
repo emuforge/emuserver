@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::PathBuf;
 
-use forge_app::shell::{Button, DisplayMetrics, DragPhase, Ended, Point, View};
+use forge_app::shell::{Button, DisplayMetrics, DragPhase, Ended, PadSnapshot, Point, View};
 use frontend::draw::{Image, Text};
 use frontend::front::Front;
 use frontend::home::{Home, Layout};
@@ -440,6 +440,35 @@ pub extern "C" fn ef_hover(x: f64, y: f64) -> u32 {
     })
 }
 
+/// Forwards live connected gamepad snapshots (name, buttons bitmask, sticks, triggers) into
+/// `Front::pads()` so Settings -> Controllers live tester & remapping match native behavior.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_pads(ptr: *const u8, len: usize) {
+    #[derive(Deserialize)]
+    struct PadJson {
+        name: String,
+        #[serde(default)]
+        buttons: u32,
+        #[serde(default)]
+        sticks: [f32; 4],
+        #[serde(default)]
+        triggers: [f32; 2],
+    }
+    let Ok(raw) = serde_json::from_str::<Vec<PadJson>>(read_str(ptr, len)) else {
+        return;
+    };
+    let snaps: Vec<PadSnapshot> = raw
+        .into_iter()
+        .map(|p| PadSnapshot {
+            name: p.name,
+            buttons: p.buttons,
+            sticks: p.sticks,
+            triggers: p.triggers,
+        })
+        .collect();
+    with_state(|st| st.front.pads(&snaps));
+}
+
 /// Clears hover highlight when the pointer leaves the canvas.
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_hover_leave() {
@@ -483,6 +512,10 @@ struct ApiGame {
     hero: Option<String>,
     #[serde(default)]
     logo: Option<String>,
+    #[serde(default)]
+    plays: u32,
+    #[serde(default)]
+    played: Option<i64>,
 }
 
 /// Replaces library entries and cached metadata/artwork keys from `/api/games`.
@@ -558,8 +591,8 @@ pub extern "C" fn ef_set_games(ptr: *const u8, len: usize) {
                 }),
                 failed: None,
                 title: None,
-                plays: 0,
-                played: None,
+                plays: g.plays,
+                played: g.played,
             });
         }
         if let Some(meta) = st.front.home.meta_mut() {
@@ -710,6 +743,8 @@ pub extern "C" fn ef_draw() -> *const u8 {
         if let Some(loading) = &st.loading {
             overlay::draw_loading(&mut st.rgba, st.size, &mut st.ui_text, &theme, loading);
         } else if st.pause.open {
+            // Clear to transparent so the paused `#game-canvas` shows through the dimmed backdrop.
+            st.rgba.fill(0);
             st.pause.draw(&mut st.rgba, st.size, &mut st.ui_text, &theme);
         } else {
             st.front.draw(&mut st.rgba, st.size);

@@ -342,6 +342,40 @@ async fn api_cores(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
     Json(list).into_response()
 }
 
+fn file_etag(path: &Path, size: u64) -> String {
+    let mtime = std::fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs());
+    format!("\"{size:x}-{mtime:x}\"")
+}
+
+fn if_none_match(headers: &HeaderMap, etag: &str) -> bool {
+    headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|raw| raw.split(',').any(|p| p.trim() == etag || p.trim() == "*"))
+}
+
+fn dir_size(dir: &Path) -> (usize, u64) {
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    let Ok(entries) = std::fs::read_dir(dir) else { return (0, 0) };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            let (f, b) = dir_size(&p);
+            files += f;
+            bytes += b;
+        } else if let Ok(m) = entry.metadata() {
+            files += 1;
+            bytes += m.len();
+        }
+    }
+    (files, bytes)
+}
+
 async fn api_core_wasm(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -356,12 +390,24 @@ async fn api_core_wasm(
     let Some((_, path, size)) = found else {
         return (StatusCode::NOT_FOUND, "core not found").into_response();
     };
+    let etag = file_etag(&path, size);
+    if if_none_match(&headers, &etag) {
+        let mut resp = StatusCode::NOT_MODIFIED.into_response();
+        if let Ok(v) = HeaderValue::from_str(&etag) {
+            resp.headers_mut().insert(header::ETAG, v);
+        }
+        return with_isolation_headers(resp);
+    }
     let Ok(bytes) = tokio::fs::read(&path).await else {
         return (StatusCode::NOT_FOUND, "core unreadable").into_response();
     };
     let mut resp = (StatusCode::OK, bytes).into_response();
     let h = resp.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/wasm"));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=604800"));
+    if let Ok(v) = HeaderValue::from_str(&etag) {
+        h.insert(header::ETAG, v);
+    }
     if let Ok(len) = HeaderValue::from_str(&size.to_string()) {
         h.insert(header::CONTENT_LENGTH, len);
     }
@@ -369,9 +415,10 @@ async fn api_core_wasm(
 }
 
 async fn api_games(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if let Err(resp) = check_auth(&state, &headers) {
-        return resp;
-    }
+    let ident = match check_auth(&state, &headers) {
+        Ok(i) => i,
+        Err(resp) => return resp,
+    };
     let cores = core_ids(&state.cores_dir);
     let games = {
         let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -381,6 +428,7 @@ async fn api_games(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
         Ok(mut list) => {
             let roms_dirs = {
                 let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                admin::enrich_play_history(&db, &ident.profile_id, &mut list);
                 admin::list_folders(&db)
             };
             admin::enrich_from_meta_db(&state.data_dir, &mut list);
@@ -393,6 +441,73 @@ async fn api_games(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
         )
             .into_response(),
     }
+}
+
+async fn api_game_meta(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers) {
+        return resp;
+    }
+    let cores = core_ids(&state.cores_dir);
+    let game = {
+        let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        scan::list_games(&db, &cores).ok().and_then(|l| l.into_iter().find(|g| g.id == id))
+    };
+    let Some(g) = game else {
+        return (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "game not found" })))
+            .into_response();
+    };
+    let records = admin::load_game_meta_records(&state.data_dir, &g.system, &g.meta_id);
+    Json(serde_json::json!({
+        "id": g.id,
+        "meta_id": g.meta_id,
+        "system": g.system,
+        "title": g.title,
+        "records": records,
+    }))
+    .into_response()
+}
+
+async fn api_record_play(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let ident = match check_auth(&state, &headers) {
+        Ok(i) => i,
+        Err(resp) => return resp,
+    };
+    let (plays, last_played) = {
+        let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        admin::record_play(&db, &ident.profile_id, &id, now_secs())
+    };
+    Json(serde_json::json!({ "ok": true, "plays": plays, "played": last_played })).into_response()
+}
+
+async fn api_cache_manifest(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(resp) = check_auth(&state, &headers) {
+        return resp;
+    }
+    let (core_files, core_bytes) = dir_size(&state.cores_dir);
+    let (art_files, art_bytes) = dir_size(&state.art_dir);
+    let (save_files, save_bytes) = dir_size(&state.saves_dir);
+    let games = {
+        let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        db.query_row("SELECT COUNT(*) FROM games", [], |r| r.get::<_, i64>(0)).unwrap_or(0)
+    };
+    let meta_db_bytes = std::fs::metadata(state.data_dir.join("library.sqlite"))
+        .map_or(0, |m| m.len());
+    Json(serde_json::json!({
+        "cores": { "files": core_files, "bytes": core_bytes },
+        "art": { "files": art_files, "bytes": art_bytes },
+        "saves": { "files": save_files, "bytes": save_bytes },
+        "meta_db_bytes": meta_db_bytes,
+        "games": games,
+    }))
+    .into_response()
 }
 
 async fn api_rescan(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -450,10 +565,18 @@ async fn api_game_rom(
     let Some((path, size)) = entry else {
         return (StatusCode::NOT_FOUND, "game not found").into_response();
     };
+    let etag = file_etag(&path, size);
+    let range_hdr = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    if range_hdr.is_none() && if_none_match(&headers, &etag) {
+        let mut resp = StatusCode::NOT_MODIFIED.into_response();
+        if let Ok(v) = HeaderValue::from_str(&etag) {
+            resp.headers_mut().insert(header::ETAG, v);
+        }
+        return with_isolation_headers(resp);
+    }
     let Ok(mut file) = tokio::fs::File::open(&path).await else {
         return (StatusCode::NOT_FOUND, "game file missing").into_response();
     };
-    let range_hdr = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
     if let Some(raw_range) = range_hdr {
         let Some((start, end)) = parse_byte_range(raw_range, size) else {
             let mut resp = (StatusCode::RANGE_NOT_SATISFIABLE, "invalid range").into_response();
@@ -489,8 +612,13 @@ async fn api_game_rom(
     }
     let mut resp = (StatusCode::OK, buf).into_response();
     let h = resp.headers_mut();
+    let etag = file_etag(&path, size);
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
     h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=604800"));
+    if let Ok(v) = HeaderValue::from_str(&etag) {
+        h.insert(header::ETAG, v);
+    }
     if let Ok(v) = HeaderValue::from_str(&size.to_string()) {
         h.insert(header::CONTENT_LENGTH, v);
     }
@@ -542,7 +670,7 @@ async fn api_save_latest(
         saves::read_latest(&db, &state.saves_dir, &ident.profile_id, &id, kind)
     };
     let Some((meta, bytes)) = found else {
-        return (StatusCode::NOT_FOUND, "no save found").into_response();
+        return StatusCode::NO_CONTENT.into_response();
     };
     let mut resp = (StatusCode::OK, bytes).into_response();
     let h = resp.headers_mut();
@@ -915,21 +1043,40 @@ async fn api_meta_scrape(
         return resp;
     }
     let cores = core_ids(&state.cores_dir);
-    let games = {
+    let (games, saved_settings_text) = {
         let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        scan::list_games(&db, &cores).unwrap_or_default()
+        let txt: String = db
+            .query_row("SELECT value FROM kv WHERE key = 'settings'", [], |r| r.get(0))
+            .unwrap_or_default();
+        (scan::list_games(&db, &cores).unwrap_or_default(), txt)
     };
+    let parsed_settings = frontend::settings::Settings::parse(&saved_settings_text);
+    let provider = parsed_settings.provider;
+    let sgdb_opts = parsed_settings.sgdb_options();
+
+    let mut hashed_count = 0usize;
     let meta_games: Vec<frontend::meta::Game> = games
         .into_iter()
         .filter(|g| req.system.as_deref().is_none_or(|s| s.eq_ignore_ascii_case(&g.system)))
         .filter_map(|g| {
             let sys_idx = frontend::system(&g.system)?;
+            let identity = g
+                .identity_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<frontend::identify::Identity>(s).ok())
+                .unwrap_or_else(|| frontend::identify::Identity {
+                    id: g.meta_id.clone(),
+                    ..Default::default()
+                });
+            if identity.file.is_some() || identity.data.is_some() || identity.serial.is_some() {
+                hashed_count += 1;
+            }
             Some(frontend::meta::Game {
                 versions: vec![frontend::meta::Version {
                     system: sys_idx,
                     name: g.filename.clone(),
                     tags: g.tags,
-                    identity: frontend::identify::Identity { id: g.id, ..Default::default() },
+                    identity,
                     title: None,
                     disc: matches!(g.system.as_str(), "psx" | "ps2" | "xbox" | "segacd"),
                 }],
@@ -937,16 +1084,33 @@ async fn api_meta_scrape(
         })
         .collect();
     let count = meta_games.len();
+    eprintln!(
+        "emuserver: scraping {count} games ({hashed_count} with full ROM hashes) via {}",
+        provider.name()
+    );
     {
         let mut guard = state.meta.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(meta) = guard.as_mut() {
+            meta.set_sgdb_options(sgdb_opts);
             let label = req.system.clone().unwrap_or_else(|| "All Systems".into());
-            meta.scrape(meta_games, frontend::meta::ProviderChoice::RegVault, true, label);
+            meta.scrape(meta_games, provider, true, label);
+        } else {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({ "ok": false, "error": "metadata worker unavailable" })),
+            )
+                .into_response();
         }
     }
     *state.scrape_status.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
-        Some(format!("Queued {count} games for scraping..."));
-    Json(serde_json::json!({ "ok": true, "queued": count })).into_response()
+        Some(format!("Queued {count} games ({hashed_count} hashed) via {}...", provider.name()));
+    Json(serde_json::json!({
+        "ok": true,
+        "queued": count,
+        "hashed": hashed_count,
+        "provider": provider.name(),
+    }))
+    .into_response()
 }
 
 #[derive(Deserialize)]
@@ -1139,9 +1303,21 @@ async fn api_art(
     let Ok(bytes) = tokio::fs::read(&path).await else {
         return (StatusCode::NOT_FOUND, "art not found").into_response();
     };
+    let etag = file_etag(&path, bytes.len() as u64);
+    if if_none_match(&headers, &etag) {
+        let mut resp = StatusCode::NOT_MODIFIED.into_response();
+        if let Ok(v) = HeaderValue::from_str(&etag) {
+            resp.headers_mut().insert(header::ETAG, v);
+        }
+        return with_isolation_headers(resp);
+    }
     let mut resp = (StatusCode::OK, bytes).into_response();
-    resp.headers_mut()
-        .insert(header::CONTENT_TYPE, HeaderValue::from_static(mime_for(&path)));
+    let h = resp.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime_for(&path)));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=604800"));
+    if let Ok(v) = HeaderValue::from_str(&etag) {
+        h.insert(header::ETAG, v);
+    }
     with_isolation_headers(resp)
 }
 
@@ -1261,15 +1437,57 @@ async fn main() {
         scrape_status: Mutex::new(None),
     });
 
+    // Background pump draining `frontend::meta::Meta` results even while no browser polls.
+    let pump_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        let mut last_logged = String::new();
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            let next_msg = {
+                let mut guard = pump_state.meta.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(meta) = guard.as_mut() {
+                    let _ = meta.take_found();
+                    meta.progress().map(|prog| {
+                        if prog.active {
+                            format!("Scraping {}/{}: {}", prog.done, prog.total, prog.now)
+                        } else if let Some(note) = &prog.note {
+                            note.clone()
+                        } else if prog.unreached > 0 {
+                            format!(
+                                "Done: {} matched, {} missed, {} unreachable",
+                                prog.matched, prog.missed, prog.unreached
+                            )
+                        } else {
+                            format!("Done: {} matched, {} missed", prog.matched, prog.total.saturating_sub(prog.matched))
+                        }
+                    })
+                } else {
+                    None
+                }
+            };
+            if let Some(msg) = next_msg {
+                if msg != last_logged {
+                    eprintln!("emuserver [meta]: {msg}");
+                    last_logged = msg.clone();
+                }
+                *pump_state.scrape_status.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some(msg);
+            }
+        }
+    });
+
     let app = Router::new()
         .route("/api/me", get(api_me))
         .route("/api/auth/login", post(api_login))
         .route("/api/auth/logout", post(api_logout))
         .route("/api/status", get(api_status))
+        .route("/api/cache/manifest", get(api_cache_manifest))
         .route("/api/cores", get(api_cores))
         .route("/api/cores/{id}", get(api_core_wasm))
         .route("/api/games", get(api_games))
+        .route("/api/games/{id}/meta", get(api_game_meta))
         .route("/api/games/{id}/rom", get(api_game_rom))
+        .route("/api/plays/{id}", post(api_record_play))
         .route("/api/games/{id}/saves", get(api_list_saves).post(api_upload_save))
         .route("/api/games/{id}/saves/latest", get(api_save_latest))
         .route("/api/games/{id}/saves/{version_id}", get(api_save_version).delete(api_delete_save))

@@ -211,15 +211,33 @@ impl PauseMenu {
     }
 
     pub fn hover(&mut self, at: Option<(f64, f64)>) -> bool {
-        let next = at.and_then(|(x, y)| {
+        let next_hit = at.and_then(|(x, y)| {
+            let p = (x as f32, y as f32);
+            self.hits.iter().rev().find(|(r, _)| r.contains(p)).map(|(_, h)| *h)
+        });
+        let matched_rect = at.and_then(|(x, y)| {
             let p = (x as f32, y as f32);
             self.hits.iter().rev().find(|(r, _)| r.contains(p)).map(|(r, _)| *r)
         });
-        if next != self.hover_rect {
-            self.hover_rect = next;
+        let prev_sel = self.selected;
+        if let Some(hit) = next_hit {
+            match (self.tab, hit) {
+                (PauseTab::Main, PauseHit::Resume) => self.selected = 0,
+                (PauseTab::Main, PauseHit::SaveState) => self.selected = 1,
+                (PauseTab::Main, PauseHit::SaveBattery) => self.selected = 2,
+                (PauseTab::Main, PauseHit::FastForward) => self.selected = 3,
+                (PauseTab::Main, PauseHit::Screenshot) => self.selected = 4,
+                (PauseTab::Main, PauseHit::Reset) => self.selected = 5,
+                (PauseTab::Main, PauseHit::Quit) => self.selected = 6,
+                (PauseTab::Settings, PauseHit::StepSetting(i, _)) => self.selected = i,
+                _ => {}
+            }
+        }
+        if self.selected != prev_sel {
             self.dirty = true;
         }
-        next.is_some()
+        self.hover_rect = matched_rect;
+        matched_rect.is_some()
     }
 
     pub fn scroll_by(&mut self, dy: f32) {
@@ -652,16 +670,6 @@ impl PauseMenu {
                 r.h = y1 - y0;
                 idx += 1;
             }
-        }
-
-        // Hover highlight matching Home / SetupView!
-        if let Some(hr) = self.hover_rect {
-            let mut hi = c.accent;
-            hi.3 = 36;
-            canvas.rounded(hr, 8.0 * u, hi);
-            let mut ring = c.accent;
-            ring.3 = 185;
-            canvas.outline(hr, 8.0 * u, (1.5 * u).max(1.0), ring);
         }
 
         // Footer prompt strip

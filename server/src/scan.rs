@@ -47,6 +47,10 @@ pub const SYSTEMS: &[SystemSpec] = &[
 #[derive(Clone, Debug, Serialize)]
 pub struct GameRecord {
     pub id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub meta_id: String,
+    #[serde(skip_serializing)]
+    pub identity_json: Option<String>,
     pub system: String,
     pub emulator_id: String,
     pub title: String,
@@ -70,6 +74,10 @@ pub struct GameRecord {
     pub hero: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub logo: Option<String>,
+    #[serde(default)]
+    pub plays: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub played: Option<i64>,
 }
 
 /// Splits `"Super Mario Bros. (USA) [!].nes"` into `("Super Mario Bros.", "(USA) [!]")`.
@@ -140,13 +148,19 @@ fn walk_dir_readonly(root: &Path, dir: &Path, spec: &SystemSpec, depth: usize, o
     }
 }
 
-/// Scans all configured read-only ROM root folders and updates the `games` SQLite table.
+/// Scans all configured read-only ROM root folders and updates the `games` SQLite table with
+/// real `frontend::identify::identify` hashes (`meta_id`, `identity_json`) so server-side metadata
+/// scraping matches REG-Vault / Hasheous / IGDB by exact ROM hash.
 pub fn rescan_into_db(
     conn: &Connection,
     roots: &[PathBuf],
     available_cores: &HashSet<String>,
 ) -> Result<usize, String> {
-    let mut found: Vec<(String, String, String, String, String, String, u64, i64)> = Vec::new();
+    // Safe additive column migrations for existing DBs.
+    let _ = conn.execute("ALTER TABLE games ADD COLUMN meta_id TEXT NOT NULL DEFAULT ''", []);
+    let _ = conn.execute("ALTER TABLE games ADD COLUMN identity_json TEXT", []);
+
+    let mut found: Vec<(String, String, Option<String>, String, String, String, String, String, u64, i64)> = Vec::new();
     let mut seen_ids = HashSet::new();
 
     for root in roots {
@@ -162,6 +176,10 @@ pub fn rescan_into_db(
             }
             let dir_name = child.file_name().to_string_lossy().into_owned();
             let Some(spec) = match_system_folder(&dir_name) else { continue };
+            let sys_kind = frontend::system(spec.folder)
+                .and_then(|i| frontend::SYSTEMS.get(i))
+                .map(|s| s.kind)
+                .unwrap_or(frontend::identify::Kind::Other);
             let mut files = Vec::new();
             walk_dir_readonly(&child_path, &child_path, spec, 0, &mut files);
             files.sort_by(|a, b| a.1.cmp(&b.1));
@@ -170,11 +188,16 @@ pub fn rescan_into_db(
                 if !seen_ids.insert(id.clone()) {
                     continue;
                 }
-                let filename = abs.file_name().unwrap_or_default().to_string_lossy().into_owned();
                 let stem = abs.file_stem().unwrap_or_default().to_string_lossy().into_owned();
                 let (title, tags) = name_parts(&stem);
+                // Compute real emuforge content identity (CRC32/MD5/SHA1/header/serial).
+                let ident = frontend::identify::identify(sys_kind, &abs).ok();
+                let meta_id = ident.as_ref().map_or_else(|| id.clone(), |i| i.id.clone());
+                let ident_json = ident.as_ref().and_then(|i| serde_json::to_string(i).ok());
                 found.push((
                     id,
+                    meta_id,
+                    ident_json,
                     spec.folder.to_owned(),
                     spec.emulator_id.to_owned(),
                     title,
@@ -183,7 +206,6 @@ pub fn rescan_into_db(
                     size,
                     modified,
                 ));
-                let _ = filename;
             }
         }
     }
@@ -193,13 +215,15 @@ pub fn rescan_into_db(
     {
         let mut stmt = conn
             .prepare(
-                "INSERT INTO games (id, system, emulator_id, title, tags, path, size, modified)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                "INSERT INTO games (id, meta_id, identity_json, system, emulator_id, title, tags, path, size, modified)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             )
             .map_err(|e| format!("prepare insert game: {e}"))?;
-        for (id, system, emulator_id, title, tags, path, size, modified) in &found {
+        for (id, meta_id, ident_json, system, emulator_id, title, tags, path, size, modified) in &found {
             stmt.execute(params![
                 id,
+                meta_id,
+                ident_json,
                 system,
                 emulator_id,
                 title,
@@ -217,22 +241,26 @@ pub fn rescan_into_db(
 
 /// Lists all scanned games from SQLite.
 pub fn list_games(conn: &Connection, available_cores: &HashSet<String>) -> Result<Vec<GameRecord>, String> {
+    let _ = conn.execute("ALTER TABLE games ADD COLUMN meta_id TEXT NOT NULL DEFAULT ''", []);
+    let _ = conn.execute("ALTER TABLE games ADD COLUMN identity_json TEXT", []);
     let mut stmt = conn
         .prepare(
-            "SELECT id, system, emulator_id, title, tags, path, size, modified
+            "SELECT id, COALESCE(meta_id, ''), identity_json, system, emulator_id, title, tags, path, size, modified
              FROM games ORDER BY system ASC, title ASC, tags ASC",
         )
         .map_err(|e| format!("prepare list games: {e}"))?;
     let rows = stmt
         .query_map([], |row| {
             let id: String = row.get(0)?;
-            let system: String = row.get(1)?;
-            let emulator_id: String = row.get(2)?;
-            let title: String = row.get(3)?;
-            let tags: String = row.get(4)?;
-            let path: String = row.get(5)?;
-            let size = row.get::<_, i64>(6)? as u64;
-            let modified: i64 = row.get(7)?;
+            let meta_id: String = row.get(1)?;
+            let identity_json: Option<String> = row.get(2)?;
+            let system: String = row.get(3)?;
+            let emulator_id: String = row.get(4)?;
+            let title: String = row.get(5)?;
+            let tags: String = row.get(6)?;
+            let path: String = row.get(7)?;
+            let size = row.get::<_, i64>(8)? as u64;
+            let modified: i64 = row.get(9)?;
             let filename = Path::new(&path)
                 .file_name()
                 .unwrap_or_default()
@@ -241,6 +269,8 @@ pub fn list_games(conn: &Connection, available_cores: &HashSet<String>) -> Resul
             let has_core = available_cores.contains(&emulator_id);
             let rom_url = format!("/api/games/{id}/rom");
             Ok(GameRecord {
+                meta_id: if meta_id.is_empty() { id.clone() } else { meta_id },
+                identity_json,
                 id,
                 system,
                 emulator_id,
@@ -258,6 +288,8 @@ pub fn list_games(conn: &Connection, available_cores: &HashSet<String>) -> Resul
                 box_art: None,
                 hero: None,
                 logo: None,
+                plays: 0,
+                played: None,
             })
         })
         .map_err(|e| format!("query games: {e}"))?;

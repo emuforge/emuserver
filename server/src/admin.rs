@@ -70,6 +70,15 @@ pub fn init_tables(conn: &Connection, now_secs: i64) -> Result<(), String> {
     ] {
         let _ = conn.execute(sql, []);
     }
+    let _ = conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS play_history (
+             profile_id TEXT NOT NULL,
+             game_id TEXT NOT NULL,
+             plays INTEGER NOT NULL DEFAULT 0,
+             last_played INTEGER NOT NULL DEFAULT 0,
+             PRIMARY KEY (profile_id, game_id)
+         );",
+    );
     let _ = conn.execute(
         "INSERT OR IGNORE INTO profiles (id, name, is_admin, created_at) VALUES ('admin', 'Admin', 1, ?1)",
         params![now_secs],
@@ -314,6 +323,68 @@ pub fn verify_api_key(
     })
 }
 
+/// Increments per-profile play count and records `last_played`.
+pub fn record_play(conn: &Connection, profile_id: &str, game_id: &str, now_secs: i64) -> (u32, i64) {
+    let _ = conn.execute(
+        "INSERT INTO play_history (profile_id, game_id, plays, last_played) VALUES (?1, ?2, 1, ?3)
+         ON CONFLICT(profile_id, game_id) DO UPDATE SET plays = plays + 1, last_played = ?3",
+        params![profile_id, game_id, now_secs],
+    );
+    conn.query_row(
+        "SELECT plays, last_played FROM play_history WHERE profile_id = ?1 AND game_id = ?2",
+        params![profile_id, game_id],
+        |r| Ok((r.get::<_, i64>(0)? as u32, r.get::<_, i64>(1)?)),
+    )
+    .unwrap_or((1, now_secs))
+}
+
+/// Applies per-profile `plays` and `last_played` values onto a list of games.
+pub fn enrich_play_history(conn: &Connection, profile_id: &str, games: &mut [crate::scan::GameRecord]) {
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT game_id, plays, last_played FROM play_history WHERE profile_id = ?1",
+    ) else {
+        return;
+    };
+    let Ok(rows) = stmt.query_map(params![profile_id], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u32, r.get::<_, i64>(2)?))
+    }) else {
+        return;
+    };
+    let mut by_id = std::collections::HashMap::new();
+    for (gid, plays, last) in rows.flatten() {
+        by_id.insert(gid, (plays, last));
+    }
+    for g in games.iter_mut() {
+        if let Some(&(plays, last)) = by_id.get(&g.id) {
+            g.plays = plays;
+            g.played = Some(last);
+        }
+    }
+}
+
+/// Returns all full `meta_records` JSON rows matching `(system, meta_id)` for `/api/games/{id}/meta`.
+pub fn load_game_meta_records(data_dir: &Path, system: &str, meta_id: &str) -> Vec<frontend::meta::Record> {
+    let db_path = data_dir.join("library.sqlite");
+    if !db_path.is_file() {
+        return Vec::new();
+    }
+    let Ok(conn) = Connection::open(&db_path) else { return Vec::new() };
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT r.record
+         FROM meta_matches m
+         JOIN meta_records r ON r.provider = m.provider AND r.key = m.key
+         WHERE LOWER(m.system) = LOWER(?1) AND LOWER(m.game) = LOWER(?2) AND m.key IS NOT NULL",
+    ) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map(params![system, meta_id], |r| r.get::<_, String>(0)) else {
+        return Vec::new();
+    };
+    rows.flatten()
+        .filter_map(|raw| serde_json::from_str::<frontend::meta::Record>(&raw).ok())
+        .collect()
+}
+
 /// Loads cached metadata & artwork from `frontend`'s real `library.sqlite` cache if present.
 pub fn enrich_from_meta_db(data_dir: &Path, games: &mut [crate::scan::GameRecord]) {
     let db_path = data_dir.join("library.sqlite");
@@ -356,8 +427,11 @@ pub fn enrich_from_meta_db(data_dir: &Path, games: &mut [crate::scan::GameRecord
         }
     }
     for game in games.iter_mut() {
-        let key = (game.system.to_ascii_lowercase(), game.id.to_ascii_lowercase());
-        let Some(recs) = by_key.get(&key) else { continue };
+        let primary_key = (game.system.to_ascii_lowercase(), game.meta_id.to_ascii_lowercase());
+        let fallback_key = (game.system.to_ascii_lowercase(), game.id.to_ascii_lowercase());
+        let Some(recs) = by_key.get(&primary_key).or_else(|| by_key.get(&fallback_key)) else {
+            continue;
+        };
         for rec in recs {
             if game.description.is_none() {
                 game.description = rec
