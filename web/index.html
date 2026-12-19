@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+  <title>emuforge</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #0d1017;
+      color: #e8edf5;
+      touch-action: none;
+      user-select: none;
+    }
+    #frontend-canvas {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      display: block;
+      outline: none;
+    }
+    #login-overlay {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: radial-gradient(circle at 50% 30%, #192133 0%, #0b0e14 70%);
+      z-index: 40;
+    }
+    #login-overlay.hidden { display: none; }
+    .login-card {
+      width: min(420px, 92vw);
+      padding: 28px 30px;
+      background: rgba(20, 25, 36, 0.94);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: 16px;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+    }
+    .login-card h1 {
+      margin: 0 0 6px;
+      font-size: 24px;
+      letter-spacing: -0.02em;
+    }
+    .login-card p {
+      margin: 0 0 20px;
+      color: #96a2b8;
+      font-size: 14px;
+      line-height: 1.45;
+    }
+    .login-card input {
+      width: 100%;
+      padding: 11px 13px;
+      border-radius: 10px;
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      background: #0e121a;
+      color: #f3f6fb;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 14px;
+      outline: none;
+    }
+    .login-card input:focus { border-color: #4f8cff; }
+    .login-card button {
+      margin-top: 14px;
+      width: 100%;
+      padding: 11px 14px;
+      border: 0;
+      border-radius: 10px;
+      background: #3b7bff;
+      color: #fff;
+      font-weight: 600;
+      font-size: 14px;
+      cursor: pointer;
+    }
+    .login-card button:hover { background: #4c88ff; }
+    #login-error {
+      margin-top: 10px;
+      font-size: 13px;
+      color: #ff7a7a;
+      min-height: 18px;
+    }
+    #hud-bar {
+      position: fixed;
+      top: 10px;
+      right: 12px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 6px;
+      background: rgba(13, 16, 23, 0.72);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: 999px;
+      backdrop-filter: blur(10px);
+      z-index: 20;
+      font-size: 12px;
+    }
+    #hud-bar.hidden { display: none; }
+    #hud-bar select, #hud-bar button {
+      background: rgba(255, 255, 255, 0.08);
+      color: #e8edf5;
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: 999px;
+      padding: 4px 9px;
+      font-size: 11px;
+      cursor: pointer;
+      outline: none;
+    }
+    #hud-bar button:hover, #hud-bar select:hover { background: rgba(255, 255, 255, 0.16); }
+    #game-overlay {
+      position: fixed;
+      inset: 0;
+      background: #000;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      z-index: 30;
+    }
+    #game-overlay.hidden { display: none; }
+    #game-canvas {
+      max-width: 100vw;
+      max-height: 100vh;
+      width: auto;
+      height: 100vh;
+      image-rendering: pixelated;
+      background: #000;
+    }
+    #game-hud {
+      position: fixed;
+      top: 12px;
+      left: 50%;
+      transform: translateX(-50%);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 10px;
+      background: rgba(12, 15, 20, 0.78);
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      border-radius: 999px;
+      backdrop-filter: blur(8px);
+      font-size: 12px;
+      z-index: 35;
+    }
+    #game-hud button {
+      background: rgba(255, 255, 255, 0.1);
+      color: #fff;
+      border: 0;
+      border-radius: 999px;
+      padding: 5px 10px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    #game-hud button:hover { background: rgba(255, 255, 255, 0.22); }
+    #game-title { font-weight: 600; padding: 0 6px; }
+    #game-status { color: #9eb0cc; font-size: 11px; padding-right: 4px; }
+  </style>
+</head>
+<body>
+  <canvas id="frontend-canvas" tabindex="0"></canvas>
+
+  <div id="hud-bar" class="hidden">
+    <select id="shell-select" title="Shell style">
+      <option value="deck">DECK</option>
+      <option value="kart">KART</option>
+      <option value="folio">FOLIO</option>
+      <option value="forge01">FORGE-01</option>
+    </select>
+    <select id="layout-select" title="Layout">
+      <option value="showcase">Showcase</option>
+      <option value="tiles">Grid</option>
+      <option value="list">List</option>
+      <option value="compact">Table</option>
+    </select>
+    <button id="theme-btn" title="Toggle Dark/Light">Light</button>
+    <button id="rescan-btn" title="Rescan server ROM folders">Rescan</button>
+    <button id="logout-btn" title="Sign out">Sign out</button>
+  </div>
+
+  <div id="game-overlay" class="hidden">
+    <canvas id="game-canvas"></canvas>
+    <div id="game-hud">
+      <span id="game-title"></span>
+      <span id="game-status">Loading...</span>
+      <button id="save-btn">Save</button>
+      <button id="reset-btn">Reset</button>
+      <button id="exit-btn">Exit</button>
+    </div>
+  </div>
+
+  <div id="login-overlay">
+    <form class="login-card" id="login-form">
+      <h1>emuforge</h1>
+      <p>Enter your server's root key (printed on first start and saved to <code>root_key</code> in the server data directory).</p>
+      <input id="key-input" type="password" placeholder="efr_..." autocomplete="current-password" autofocus>
+      <button type="submit">Sign in</button>
+      <div id="login-error"></div>
+    </form>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

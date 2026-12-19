@@ -1,0 +1,16 @@
+[workspace]
+resolver = "3"
+members = ["server", "web-ui"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MPL-2.0"
+
+[patch."https://github.com/emuforge/forge"]
+forge-app = { path = "../forge/crates/forge-app" }
+forge-disc = { path = "../forge/crates/forge-disc" }
+forge-menu = { path = "../forge/crates/forge-menu" }
+forge-theme = { path = "../forge/crates/forge-theme" }
+forge-zip = { path = "../forge/crates/forge-zip" }
