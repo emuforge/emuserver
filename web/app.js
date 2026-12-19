@@ -57,7 +57,7 @@ let uiMemory = null;
 let started = false;
 let dragging = false;
 let activeGame = null;
-let discComing = null;
+let discAnswer = null;
 let isLoading = false;
 let stopLoading = null;
 let isPaused = false;
@@ -65,14 +65,16 @@ let fastForward = false;
 let ffHoldPad = false;
 let ffHoldKey = false;
 let activeStateSlot = 0;
+// How large the save is that the game keeps by itself.
+let saveSize = 0;
 let hotkeysSaveTimer = null;
-let coreSettingsCache = {};
 let blockGameInput = false;
 let worker = null;
 let audioCtx = null;
 let audioNode = null;
 let gainNode = null;
 let coreAspect = 0;
+let firstAspect = "Console";
 let appSettings = {
   aspect: "Console",
   integer_scale: false,
@@ -80,9 +82,8 @@ let appSettings = {
   show_fps: false,
 };
 let coreHello = null;
-let buttonsMeta = [];
 let keyHeld = new Set();
-let lastInputKey = "";
+let lastInputs = [];
 let playSession = "";
 // Since when the gamepad does nothing in the menus until all of it is let go.
 let padRests = false;
@@ -119,6 +120,17 @@ function writeBytes(bytes) {
   if (bytes.length > 0) new Uint8Array(uiMemory.buffer, ptr, bytes.length).set(bytes);
   return { ptr, len: bytes.length, free: () => ui.ef_dealloc(ptr, bytes.length || 1) };
 }
+
+// What stopped the screens is said where somebody can report it.
+let toldPanic = false;
+addEventListener("error", () => {
+  const length = ui?.ef_panic_len();
+  if (!length || toldPanic) return;
+  toldPanic = true;
+  const why = decoder.decode(new Uint8Array(uiMemory.buffer, ui.ef_panic_ptr(), length).slice());
+  console.error("[emuserver] the page stopped:", why);
+  toast("This page stopped. Reload it, please.");
+});
 
 function readOutBytes(len) {
   if (!len) return null;
@@ -460,20 +472,7 @@ async function dispatchFrontAction(raw) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ id: msg.id }),
     });
-    const [saved, hk] = await Promise.all([
-      apiJson("/api/settings").catch(() => null),
-      apiJson("/api/hotkeys").catch(() => null),
-    ]);
-    if (saved && saved.text) {
-      const sb = writeUtf8(saved.text);
-      ui.ef_set_settings(sb.ptr, sb.len);
-      sb.free();
-    }
-    if (hk && hk.text) {
-      const hb = writeUtf8(hk.text);
-      ui.ef_set_hotkeys(hb.ptr, hb.len);
-      hb.free();
-    }
+    await bringPersonsFiles();
     await refreshServerInfo();
     toast("Switched profile");
   } else if (msg.action === "server_pair") {
@@ -563,12 +562,6 @@ async function stateSlots() {
 }
 
 // Saves in the first free slot. When there is none, the state is kept beside them.
-async function saveNewState() {
-  const slots = await stateSlots().catch(() => new Map());
-  const free = [...Array(10).keys()].find((n) => !slots.has(`slot-${n}`));
-  worker?.postMessage({ type: "save_state", note: free === undefined ? "" : `slot-${free}` });
-}
-
 // What the game shows now, for the list of its states.
 async function bringPicture(id) {
   const scale = Math.min(1, 480 / gameCanvas.width);
@@ -580,95 +573,116 @@ async function bringPicture(id) {
   if (picture) await fetch(`/api/saves/${id}/picture`, { method: "PUT", credentials: "same-origin", body: picture });
 }
 
-async function refreshPauseStates() {
-  if (!activeGame) return;
-  try {
-    const saves = await apiJson(`/api/games/${encodeURIComponent(activeGame.game_id)}/saves`);
-    const states = saves.filter((s) => s.kind === "state");
-    const slotted = (s) => /^slot-\d$/.test(s.note);
-    states.sort((a, b) => slotted(b) - slotted(a) || (slotted(a) ? a.note.localeCompare(b.note) : b.at - a.at));
-    const sb = writeUtf8(JSON.stringify(states));
-    ui.ef_pause_set_states(sb.ptr, sb.len);
-    sb.free();
-    requestDraw();
-  } catch {
-    // ignore
+// The states that the server has in the slots, newest first in each, and their pictures.
+let slotStates = [];
+
+async function refreshSlots() {
+  const game = activeGame;
+  if (!game) return;
+  const saves = await apiJson(`/api/games/${encodeURIComponent(game.game_id)}/saves`);
+  if (game !== activeGame) return;
+  const slots = new Map();
+  for (const state of saves) {
+    const slot = state.kind === "state" && /^slot-(\d)$/.exec(state.note)?.[1];
+    if (slot && !(slots.get(slot)?.at > state.at)) slots.set(slot, { ...state, slot: Number(slot) });
+  }
+  slotStates = [...slots.values()];
+  const told = writeUtf8(JSON.stringify(slotStates.map(({ id, slot, at }) => ({ id, slot, at }))));
+  const wanted = readOutJson(ui.ef_menu_slots(told.ptr, told.len)) || [];
+  told.free();
+  requestDraw();
+  await Promise.all(wanted.map((id) => bringSlotPicture(game, id).catch(() => {})));
+}
+
+async function bringSlotPicture(game, id) {
+  const res = await fetch(`/api/saves/${id}/picture`, { credentials: "same-origin" });
+  if (!res.ok) return;
+  const bitmap = await createImageBitmap(await res.blob());
+  if (game !== activeGame) return;
+  const canvas = document.createElement("canvas");
+  [canvas.width, canvas.height] = [bitmap.width, bitmap.height];
+  const context = canvas.getContext("2d");
+  context.drawImage(bitmap, 0, 0);
+  const { data } = context.getImageData(0, 0, canvas.width, canvas.height);
+  const bytes = writeBytes(data);
+  ui.ef_menu_slot_picture(id, bytes.ptr, bytes.len, canvas.width, canvas.height);
+  bytes.free();
+  requestDraw();
+}
+
+async function loadSlot(slot) {
+  const state = slotStates.find((s) => s.slot === slot);
+  if (!state) throw new Error(`Slot ${slot} is empty`);
+  const res = await fetch(`/api/saves/${state.id}`, { credentials: "same-origin" });
+  if (!res.ok) throw new Error(`the state did not come (${res.status})`);
+  const bytes = await res.arrayBuffer();
+  worker?.postMessage({ type: "load_state", bytes }, [bytes]);
+}
+
+function takeScreenshot() {
+  const a = document.createElement("a");
+  a.download = `${(activeGame?.title || "emuforge").replace(/[^\p{L}\p{N} _-]+/gu, "").trim() || "emuforge"}.png`;
+  a.href = gameCanvas.toDataURL("image/png");
+  a.click();
+}
+
+// What the app's own menu did, one after another.
+let menuDoes = Promise.resolve();
+
+function takeMenuActions() {
+  const length = ui.ef_menu_take_actions();
+  if (!length) return;
+  const game = activeGame;
+  for (const action of readOutJson(length)) {
+    menuDoes = menuDoes
+      .then(() => (game === activeGame ? doMenuAction(action) : undefined))
+      .catch((e) => menuTold(String(e.message || e)));
   }
 }
 
-async function dispatchPauseAction(raw) {
-  let msg;
-  try {
-    msg = JSON.parse(raw);
-  } catch {
-    return;
-  }
+async function doMenuAction(msg) {
   switch (msg.action) {
     case "resume":
-      setPaused(false);
+      if (isPaused) setPaused(false);
       break;
-    case "refresh_states":
-      await refreshPauseStates();
+    case "say":
+      toast(msg.text);
       break;
-    case "save_state":
-      await saveNewState();
+    case "save_slot":
+      activeStateSlot = msg.slot;
+      await stateIsSaved(() => worker?.postMessage({ type: "save_state", note: `slot-${msg.slot}` }));
       break;
-    case "load_state": {
-      const r = await fetch(`/api/saves/${msg.id}`, {
-        credentials: "same-origin",
-      });
-      if (r.ok && worker) {
-        const buf = await r.arrayBuffer();
-        worker.postMessage({ type: "load_state", bytes: buf }, [buf]);
-        setPaused(false);
-      }
+    case "load_slot":
+      activeStateSlot = msg.slot;
+      await loadSlot(msg.slot);
+      break;
+    case "delete_slot": {
+      const state = slotStates.find((s) => s.slot === msg.slot);
+      if (state) await fetch(`/api/saves/${state.id}`, { method: "DELETE", credentials: "same-origin" });
+      await refreshSlots();
       break;
     }
     case "disc":
-      await insertDisc(msg.game_id, msg.name);
+      await insertDisc(msg.game_id, msg.before);
       break;
-    case "delete_state":
-      await fetch(`/api/saves/${msg.id}`, {
-        method: "DELETE",
-        credentials: "same-origin",
-      });
-      await refreshPauseStates();
-      break;
-    case "save_battery":
+    case "keep_save":
       worker?.postMessage({ type: "request_battery_save", note: "manual" });
       break;
-    case "fast_forward":
-      fastForward = Boolean(msg.on);
-      worker?.postMessage({ type: "fast_forward", on: fastForward });
+    case "export_save":
+      worker?.postMessage({ type: "export_save" });
       break;
-    case "screenshot": {
-      const a = document.createElement("a");
-      a.download = `${(activeGame?.title || "emuforge").replace(/[^\w-]+/g, "_")}.png`;
-      a.href = gameCanvas.toDataURL("image/png");
-      a.click();
+    case "screenshot":
+      takeScreenshot();
       break;
-    }
+    case "open":
+      window.open(msg.url, "_blank", "noopener");
+      break;
     case "reset":
-      worker?.postMessage({ type: "reset" });
-      setPaused(false);
+      worker?.postMessage({ type: "reset", hard: msg.hard });
       break;
-    case "set_setting":
-      if (msg.owner === "app") {
-        appSettings[msg.setting] = msg.value;
-        applyAppSetting(msg.setting, msg.value);
-      } else {
-        if (activeGame?.emulator_id) {
-          coreSettingsCache[msg.setting] = msg.value;
-          const emuId = activeGame.emulator_id;
-          fetch(`/api/core-settings/${encodeURIComponent(emuId)}`, {
-            method: "PUT",
-            credentials: "same-origin",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ values: coreSettingsCache }),
-          }).catch(() => {});
-        }
-        worker?.postMessage({ type: "set_setting", setting: msg.setting, value: msg.value });
-      }
+    case "set":
+      if (msg.owner === "app") applyAppSetting(msg.id, msg.value);
+      else worker?.postMessage({ type: "set_setting", setting: msg.id, value: msg.value });
       break;
     case "quit":
       exitGame();
@@ -676,54 +690,60 @@ async function dispatchPauseAction(raw) {
   }
 }
 
-function pauseToast(text) {
+// Asks for a state, and waits until the server has it.
+let onStateSaved = null;
+
+function stateIsSaved(ask) {
+  return new Promise((done) => {
+    const end = setTimeout(done, 8000);
+    onStateSaved = () => {
+      clearTimeout(end);
+      done();
+    };
+    ask();
+  });
+}
+
+function menuTold(text) {
   if (!ui) return;
   const tb = writeUtf8(text);
-  ui.ef_pause_toast(tb.ptr, tb.len);
+  ui.ef_menu_told(tb.ptr, tb.len);
   tb.free();
   requestDraw();
 }
 
 // Gets another disc of the game and puts it in. The game is that disc's from then on, as its states are.
-async function insertDisc(gameId, name) {
+async function insertDisc(gameId, before) {
   const game = activeGame;
   const meta = gamesById.get(gameId);
+  const name = game.discs?.find((disc) => disc.game_id === gameId)?.name || "The disc";
   try {
     let told = 0;
     const source = await gameSource(meta, gameId, (loaded, total) => {
       if (performance.now() - told < 250) return;
       told = performance.now();
       if (game === activeGame && isPaused) {
-        pauseToast(`Getting ${name}... ${total ? `${Math.floor((100 * loaded) / total)}%` : fmtBytes(loaded)}`);
+        menuTold(`Getting ${name}... ${total ? `${Math.floor((100 * loaded) / total)}%` : fmtBytes(loaded)}`);
       }
     });
-    // The player went on, or left, while it came.
-    if (game !== activeGame || !isPaused || !worker) return;
-    discComing = { game, gameId, name };
-    worker.postMessage({ type: "insert_disc", source }, source.bytes ? [source.bytes] : []);
+    // The player left while it came.
+    if (game !== activeGame || !worker) return;
+    const error = await new Promise((answer) => {
+      discAnswer = answer;
+      worker.postMessage({ type: "insert_disc", source }, source.bytes ? [source.bytes] : []);
+    });
+    if (error) throw new Error(error);
   } catch (e) {
-    pauseToast(`${name}: ${e.message}`);
+    ui.ef_menu_disc_is(before);
+    throw new Error(`${name}: ${e.message}`);
   }
-}
-
-function discAnswered(error) {
-  const coming = discComing;
-  discComing = null;
-  if (!coming || coming.game !== activeGame) return;
-  if (error) {
-    pauseToast(`${coming.name}: ${error}`);
-    return;
-  }
-  activeGame.game_id = coming.gameId;
-  const id = writeUtf8(coming.gameId);
+  game.game_id = gameId;
+  slotStates = [];
+  const id = writeUtf8(gameId);
   ui.ef_played(id.ptr, id.len);
   id.free();
-  fetch(`/api/plays/${encodeURIComponent(coming.gameId)}`, {
-    method: "POST",
-    credentials: "same-origin",
-  }).catch(() => {});
-  if (isPaused) setPaused(false);
-  toast(`${coming.name} is in the drive`);
+  fetch(`/api/plays/${encodeURIComponent(gameId)}`, { method: "POST", credentials: "same-origin" }).catch(() => {});
+  toast(`${name} is in the drive`);
 }
 
 async function syncDirtyState() {
@@ -767,11 +787,29 @@ async function syncDirtyState() {
     const list = readOutJson(aLen) || [];
     for (const raw of list) dispatchFrontAction(raw).catch((e) => toast(e.message));
   }
-  const pLen = ui.ef_pause_take_actions();
-  if (pLen > 0) {
-    const list = readOutJson(pLen) || [];
-    for (const raw of list) dispatchPauseAction(raw);
-  }
+  if (activeGame) takeMenuActions();
+  const changed = ui.ef_take_files();
+  if (changed) keepFiles(readOutJson(changed));
+}
+
+// The small files that the app keeps on a disk are kept on the server, a moment after they changed.
+let filesToKeep = {};
+let filesTimer = null;
+
+function keepFiles(changed) {
+  Object.assign(filesToKeep, changed);
+  clearTimeout(filesTimer);
+  filesTimer = setTimeout(async () => {
+    const files = filesToKeep;
+    filesToKeep = {};
+    const res = await fetch("/api/files", {
+      method: "PUT",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(files),
+    }).catch(() => null);
+    if (!res?.ok) toast("Your settings were not kept on the server");
+  }, 250);
 }
 
 function requestDraw() {
@@ -852,20 +890,17 @@ function setPaused(next) {
   if (next) {
     feCanvas.classList.remove("hidden");
     feCanvas.classList.add("over-game");
-    const openJson = JSON.stringify({
-      title: activeGame?.title || "Paused",
-      subtitle: coreHello ? `${coreHello.emulator.name} ${coreHello.emulator.version}` : "",
-      fast_forward: fastForward,
-      discs: activeGame?.discs || [],
-      disc: activeGame?.game_id || "",
-    });
-    const ob = writeUtf8(openJson);
-    ui.ef_pause_open(ob.ptr, ob.len);
-    ob.free();
-    refreshPauseStates();
+    const opening = writeUtf8(JSON.stringify({
+      slot: activeStateSlot,
+      save: saveSize,
+      size: [gameCanvas.width, gameCanvas.height],
+    }));
+    ui.ef_menu_open(opening.ptr, opening.len);
+    opening.free();
+    refreshSlots().catch(() => {});
     requestDraw();
   } else {
-    ui.ef_pause_close();
+    ui.ef_menu_close();
     feCanvas.classList.add("hidden");
     feCanvas.classList.remove("over-game");
   }
@@ -895,32 +930,16 @@ async function executeHotkey(action) {
     case "save_state":
       worker?.postMessage({ type: "save_state", note: `slot-${activeStateSlot}` });
       toast(`Saving state slot ${activeStateSlot}...`);
-      if (isPaused) setTimeout(refreshPauseStates, 450);
       break;
-    case "load_state": {
+    case "load_state":
       try {
-        const saves = await apiJson(`/api/games/${encodeURIComponent(activeGame.game_id)}/saves`);
-        const states = saves.filter((s) => s.kind === "state");
-        const slotMatch = states.find((s) => s.note === `slot-${activeStateSlot}`);
-        if (!slotMatch) {
-          toast(`No save state in slot ${activeStateSlot}`);
-          return;
-        }
-        const r = await fetch(
-          `/api/saves/${slotMatch.id}`,
-          { credentials: "same-origin" },
-        );
-        if (r.ok && worker) {
-          const buf = await r.arrayBuffer();
-          worker.postMessage({ type: "load_state", bytes: buf }, [buf]);
-          
-          if (isPaused) setPaused(false);
-        }
+        await refreshSlots();
+        await loadSlot(activeStateSlot);
+        if (isPaused) setPaused(false);
       } catch (e) {
-        toast(`Load failed: ${e.message}`);
+        toast(e.message);
       }
       break;
-    }
     case "slot_prev":
       activeStateSlot = (activeStateSlot + 9) % 10;
       toast(`State slot ${activeStateSlot}`);
@@ -933,14 +952,10 @@ async function executeHotkey(action) {
       worker?.postMessage({ type: "reset" });
       if (isPaused) setPaused(false);
       break;
-    case "screenshot": {
-      const a = document.createElement("a");
-      a.download = `${(activeGame?.title || "emuforge").replace(/[^\w-]+/g, "_")}.png`;
-      a.href = gameCanvas.toDataURL("image/png");
-      a.click();
+    case "screenshot":
+      takeScreenshot();
       toast("Screenshot saved");
       break;
-    }
     case "fast_forward_toggle":
       fastForward = !fastForward;
       syncFastForward();
@@ -970,12 +985,7 @@ function pollGamepad() {
   const connected = pads.filter((p) => p && p.connected);
   // Forward full live PadSnapshot state into Front::pads() (Settings -> Controllers tester & remapping).
   if (ui && (!activeGame || isPaused)) {
-    const snaps = connected.map((p) => ({
-      name: p.id || "Gamepad",
-      buttons: buildPadMask(p),
-      sticks: [p.axes[0] || 0, p.axes[1] || 0, p.axes[2] || 0, p.axes[3] || 0],
-      triggers: [p.buttons[6]?.value ?? 0, p.buttons[7]?.value ?? 0],
-    }));
+    const snaps = connected.map((p) => ({ name: p.id || "Gamepad", ...padState(p) }));
     const sig = JSON.stringify(snaps);
     if (sig !== lastPadSig) {
       lastPadSig = sig;
@@ -1106,59 +1116,36 @@ function mapUiKey(e) {
   }
 }
 
+// What each player holds, by the mapping of the app's Controls.
 function computeGameInput() {
-  let mask = 0;
-  const byPad = (name) => {
-    const idx = buttonsMeta.findIndex((b) => b.pad === name);
-    return idx >= 0 ? 1 << idx : 0;
+  const pads = [...(navigator.getGamepads?.() || [])].filter((p) => p?.connected).map(padState);
+  const held = writeUtf8(JSON.stringify({ keys: [...keyHeld], pads }));
+  const length = ui.ef_game_input(held.ptr, held.len);
+  held.free();
+  return readOutJson(length) || [];
+}
+
+function padState(p) {
+  // Up is above zero, as for the app.
+  const [lx = 0, ly = 0, rx = 0, ry = 0] = p.axes;
+  return {
+    buttons: buildPadMask(p),
+    sticks: [lx, -ly, rx, -ry],
+    triggers: [p.buttons[6]?.value ?? 0, p.buttons[7]?.value ?? 0],
   };
-  const set = (cond, padName) => { if (cond) mask |= byPad(padName); };
-  const pads = navigator.getGamepads ? navigator.getGamepads() : [];
-  const pad = pads.find((p) => p && p.connected);
-  const pb = (i) => Boolean(pad && pad.buttons[i]?.pressed);
-  const ax = pad ? pad.axes[0] || 0 : 0;
-  const ay = pad ? pad.axes[1] || 0 : 0;
-  const rx = pad ? pad.axes[2] || 0 : 0;
-  const ry = pad ? pad.axes[3] || 0 : 0;
-
-  set(keyHeld.has("ArrowUp") || keyHeld.has("KeyW") || pb(12) || ay < -0.5, "up");
-  set(keyHeld.has("ArrowDown") || keyHeld.has("KeyS") || pb(13) || ay > 0.5, "down");
-  set(keyHeld.has("ArrowLeft") || keyHeld.has("KeyA") || pb(14) || ax < -0.5, "left");
-  set(keyHeld.has("ArrowRight") || keyHeld.has("KeyD") || pb(15) || ax > 0.5, "right");
-  set(keyHeld.has("KeyZ") || keyHeld.has("KeyK") || pb(0), "south");
-  set(keyHeld.has("KeyX") || keyHeld.has("KeyL") || pb(1), "east");
-  set(keyHeld.has("KeyC") || keyHeld.has("KeyJ") || pb(2), "west");
-  set(keyHeld.has("KeyV") || keyHeld.has("KeyI") || pb(3), "north");
-  set(keyHeld.has("KeyQ") || pb(4), "l1");
-  set(keyHeld.has("KeyE") || pb(5), "r1");
-  set(keyHeld.has("Digit1") || pb(6), "l2");
-  set(keyHeld.has("Digit2") || pb(7), "r2");
-  set(keyHeld.has("ShiftRight") || keyHeld.has("Tab") || pb(8), "select");
-  set(keyHeld.has("Enter") || keyHeld.has("Space") || pb(9), "start");
-
-  const axes = [
-    Math.round(Math.max(-1, Math.min(1, ax)) * 32767),
-    Math.round(Math.max(-1, Math.min(1, -ay)) * 32767),
-    Math.round(Math.max(-1, Math.min(1, rx)) * 32767),
-    Math.round(Math.max(-1, Math.min(1, -ry)) * 32767),
-  ];
-  return { mask, axes };
 }
 
 function sendGameInput() {
-  if (blockGameInput) {
-    if (lastInputKey !== "blocked" && worker) {
-      lastInputKey = "blocked";
-      worker.postMessage({ type: "input", player: 0, buttons: 0, axes: [0, 0, 0, 0] });
-    }
-    return;
-  }
-  const { mask, axes } = computeGameInput();
-  const key = `${mask}:${axes.join(",")}`;
-  if (key !== lastInputKey && worker) {
-    lastInputKey = key;
-    worker.postMessage({ type: "input", player: 0, buttons: mask, axes });
-  }
+  if (!worker) return;
+  const players = blockGameInput ? lastInputs.map(() => [0, [0, 0, 0, 0]]) : computeGameInput();
+  // One whose gamepad is gone holds nothing any more.
+  while (players.length < lastInputs.length) players.push([0, [0, 0, 0, 0]]);
+  players.forEach(([buttons, axes], player) => {
+    const key = `${buttons}:${axes}`;
+    if (key === lastInputs[player]) return;
+    lastInputs[player] = key;
+    worker.postMessage({ type: "input", player, buttons, axes });
+  });
 }
 
 function attachInputListeners() {
@@ -1369,6 +1356,7 @@ function attachInputListeners() {
 }
 
 function applyAppSetting(id, value) {
+  if (id in appSettings) appSettings[id] = value;
   if (id === "fullscreen") {
     if (value && !document.fullscreenElement) {
       document.documentElement.requestFullscreen?.().catch(() => {});
@@ -1376,8 +1364,10 @@ function applyAppSetting(id, value) {
       document.exitFullscreen?.().catch(() => {});
     }
   } else if (id === "aspect") {
-    // The game's own shape, as large as the window has room for, unless the player chose another.
-    const shape = { "4:3": 4 / 3, "16:9": 16 / 9 }[value] || (coreAspect > 0 ? coreAspect : 4 / 3);
+    // Until the player chooses one, it is as the core says. Dots can be square too.
+    const own = coreAspect > 0 ? coreAspect : 4 / 3;
+    const dots = gameCanvas.width / gameCanvas.height;
+    const shape = value === firstAspect ? own : { "4:3": 4 / 3, "16:9": 16 / 9, Console: dots }[value] || own;
     const stretch = value === "Stretch";
     gameCanvas.style.aspectRatio = stretch ? "auto" : String(shape);
     gameCanvas.style.width = stretch ? "100vw" : `min(100vw, calc(100vh * ${shape}))`;
@@ -1469,15 +1459,14 @@ async function uploadSave(gameId, kind, bytes, note = "auto") {
       const msg = kind === "state" ? (slot ? `State saved in slot ${slot}` : "State saved beside the slots") : "Game saved";
       if (kind === "state") {
         await bringPicture(meta.id).catch(() => {});
-        if (isPaused) refreshPauseStates();
+        onStateSaved?.();
+        onStateSaved = null;
+        if (isPaused) await refreshSlots().catch(() => {});
+      } else {
+        saveSize = bytes.byteLength;
       }
       if (note !== "auto") toast(msg);
-      if (isPaused && ui) {
-        const tb = writeUtf8(msg);
-        ui.ef_pause_toast(tb.ptr, tb.len);
-        tb.free();
-        requestDraw();
-      }
+      if (isPaused) menuTold(msg);
     }
   } catch (e) {
     toast(`Save failed: ${e.message}`);
@@ -1547,8 +1536,7 @@ async function startGame(req) {
   activeGame = req;
   coreAspect = 0;
   coreHello = null;
-  buttonsMeta = [];
-  lastInputKey = "";
+  lastInputs = [];
   keyHeld.clear();
   isPaused = false;
   fastForward = false;
@@ -1580,34 +1568,48 @@ async function startGame(req) {
     const core = await coreOf(req);
     if (!core) return;
     const gMeta = gamesById.get(req.game_id);
-    const [coreBytes, source, files, saveBytes, kept] = await Promise.all([
+    const [coreBytes, source, files, saveBytes] = await Promise.all([
       fetchCore(core, (loaded, total) => tell("core", loaded, total), signal),
       gameSource(gMeta, req.game_id, (loaded, total) => tell("game", loaded, total), signal),
       setsBeside(gMeta, signal),
       fetch(`/api/games/${encodeURIComponent(req.game_id)}/saves/latest?kind=battery`, {
         credentials: "same-origin",
       }).then((res) => (res.status === 200 ? res.arrayBuffer() : null)),
-      apiJson(`/api/core-settings/${encodeURIComponent(req.emulator_id)}`).catch(() => null),
     ]);
     // The player left while it came.
     if (activeGame !== req) return;
     fetch(`/api/plays/${encodeURIComponent(req.game_id)}`, { method: "POST", credentials: "same-origin" }).catch(() => {});
-    coreSettingsCache = kept?.values && typeof kept.values === "object" ? { ...kept.values } : {};
-
+    saveSize = saveBytes?.byteLength || 0;
     worker = new Worker("/core-worker.js", { type: "module" });
     worker.onmessage = async (ev) => {
       const msg = ev.data;
-      if (msg.type === "ready") {
+      if (msg.type === "hello") {
+        // The app's own menu says what the player chose for this game.
         coreHello = msg.hello;
-        buttonsMeta = msg.hello.buttons || [];
-        const settings = msg.settings || msg.hello.settings || [];
-        const sb = writeUtf8(JSON.stringify(settings));
-        ui.ef_pause_set_settings(sb.ptr, sb.len);
-        sb.free();
+        const comes = writeUtf8(JSON.stringify({ hello: msg.hello, id: req.game_id, title: req.title, system: req.system }));
+        const chosen = readOutJson(ui.ef_game_comes(comes.ptr, comes.len)) || {};
+        comes.free();
+        if (chosen.error) return exitGame(chosen.error);
+        firstAspect = msg.hello.settings?.find((s) => s.id === "aspect")?.default || "4:3";
+        for (const [id, value] of Object.entries(chosen.page)) if (id !== "fullscreen") applyAppSetting(id, value);
+        const transfer = [source.bytes, saveBytes].filter(Boolean);
+        worker.postMessage(
+          { type: "start", source, saveBytes, coreSettings: chosen.core, name: gMeta?.file || req.title, files },
+          transfer,
+        );
+      } else if (msg.type === "ready") {
+        const runs = writeUtf8(JSON.stringify({
+          id: msg.info.game?.id || req.game_id,
+          title: req.title,
+          frame_rate: msg.fps,
+          changes_discs: Boolean(msg.info.changes_discs),
+        }));
+        ui.ef_game_runs(runs.ptr, runs.len);
+        runs.free();
         setLoading(null);
         gameCanvas.classList.remove("hidden");
         feCanvas.classList.add("hidden");
-        toast(`${msg.hello.emulator.name} ${msg.hello.emulator.version} - Press Guide / Esc for menu`);
+        toast(`${coreHello.emulator.name} ${coreHello.emulator.version} - Press Guide / Esc for menu`);
         await initAudio(msg.soundRate);
       } else if (msg.type === "frame") {
         if (gameCanvas.width !== msg.width || gameCanvas.height !== msg.height) {
@@ -1627,39 +1629,25 @@ async function startGame(req) {
         requestAnimationFrame(() => from?.postMessage({ type: "shown" }));
       } else if (msg.type === "sound") {
         audioNode?.port.postMessage({ pcm: msg.pcm }, [msg.pcm]);
-      } else if (msg.type === "settings") {
-        const merged = (msg.settings || []).map((s) =>
-          s.owner === "app" && Object.prototype.hasOwnProperty.call(appSettings, s.id)
-            ? { ...s, value: appSettings[s.id] }
-            : s,
-        );
-        const sb = writeUtf8(JSON.stringify(merged));
-        ui.ef_pause_set_settings(sb.ptr, sb.len);
-        sb.free();
-        if (isPaused) requestDraw();
       } else if (msg.type === "save") {
         await uploadSave(req.game_id, msg.kind || "battery", msg.bytes, msg.note || "auto");
       } else if (msg.type === "disc") {
-        discAnswered(msg.error);
+        discAnswer?.(msg.error);
+        discAnswer = null;
       } else if (msg.type === "toast") {
         toast(msg.text);
-        if (isPaused && ui) {
-          const tb = writeUtf8(msg.text);
-          ui.ef_pause_toast(tb.ptr, tb.len);
-          tb.free();
-          requestDraw();
-        }
+        if (isPaused) menuTold(msg.text);
+      } else if (msg.type === "export") {
+        const link = document.createElement("a");
+        link.href = URL.createObjectURL(new Blob([msg.bytes]));
+        link.download = `${req.title.replace(/[^\p{L}\p{N} _-]+/gu, "").trim() || "save"}.srm`;
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(link.href), 60000);
       } else if (msg.type === "error") {
         exitGame(msg.message);
       }
     };
-    const transfer = [coreBytes];
-    if (source.bytes) transfer.push(source.bytes);
-    if (saveBytes) transfer.push(saveBytes);
-    worker.postMessage(
-      { type: "start", coreBytes, source, saveBytes, coreSettings: coreSettingsCache, name: gMeta?.file || req.title, files },
-      transfer,
-    );
+    worker.postMessage({ type: "load", coreBytes }, [coreBytes]);
   } catch (e) {
     // The player left while it came.
     if (activeGame !== req) return;
@@ -1687,7 +1675,6 @@ function exitGame(errText = "") {
     gainNode = null;
   }
   activeGame = null;
-  coreSettingsCache = {};
   isPaused = false;
   isLoading = false;
   fastForward = false;
@@ -1705,6 +1692,21 @@ function exitGame(errText = "") {
     requestDraw();
   }
   feCanvas.focus();
+}
+
+// What the server keeps for the person who is signed in: settings, shortcuts and the app's files.
+async function bringPersonsFiles() {
+  const of = (at) => apiJson(at).catch(() => null);
+  const [files, settings, hotkeys] = await Promise.all([of("/api/files"), of("/api/settings"), of("/api/hotkeys")]);
+  const give = (text, to) => {
+    const bytes = writeUtf8(text);
+    to(bytes.ptr, bytes.len);
+    bytes.free();
+  };
+  // The files come first: the shortcuts are written into them.
+  if (files) give(JSON.stringify(files), ui.ef_set_files);
+  if (settings?.text) give(settings.text, ui.ef_set_settings);
+  if (hotkeys?.text) give(hotkeys.text, ui.ef_set_hotkeys);
 }
 
 async function bootFrontend() {
@@ -1730,24 +1732,7 @@ async function bootFrontend() {
   ui.ef_init(w, h, dpr, touch ? 1 : 0);
 
   attachInputListeners();
-  try {
-    const [saved, hk] = await Promise.all([
-      apiJson("/api/settings").catch(() => null),
-      apiJson("/api/hotkeys").catch(() => null),
-    ]);
-    if (saved && saved.text) {
-      const sb = writeUtf8(saved.text);
-      ui.ef_set_settings(sb.ptr, sb.len);
-      sb.free();
-    }
-    if (hk && hk.text) {
-      const hb = writeUtf8(hk.text);
-      ui.ef_set_hotkeys(hb.ptr, hb.len);
-      hb.free();
-    }
-  } catch {
-    // ignore missing settings
-  }
+  await bringPersonsFiles();
   await refreshLibrary();
   connectEvents();
   hideLogin();

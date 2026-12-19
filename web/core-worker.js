@@ -2,7 +2,7 @@
 import { loadCore, FileReader } from "/emuforge-wasm.mjs";
 
 let session = null;
-let coreMeta = null;
+let core = null;
 let timer = null;
 let running = false;
 let paused = false;
@@ -64,7 +64,6 @@ function stop() {
     }
     session = null;
   }
-  coreMeta = null;
 }
 
 // The page is given the next picture once it showed the last one. A page that is slower than the game
@@ -129,24 +128,20 @@ function stepLoop() {
 
 self.onmessage = async (ev) => {
   const msg = ev.data;
-  if (msg.type === "start") {
+  if (msg.type === "load") {
     stop();
     try {
-      const core = await loadCore(msg.coreBytes);
-      coreMeta = core.hello;
+      core = await loadCore(msg.coreBytes);
+      self.postMessage({ type: "hello", hello: core.hello });
+    } catch (e) {
+      self.postMessage({ type: "error", message: String(e.message || e) });
+    }
+  } else if (msg.type === "start") {
+    try {
       const localSec = Math.floor(Date.now() / 1000) - new Date().getTimezoneOffset() * 60;
       core.setTime(localSec);
-      session = openSource(core, msg.source, { name: msg.name || "game", files: msg.files });
+      session = openSource(core, msg.source, { name: msg.name || "game", files: msg.files, settings: msg.coreSettings });
       session.plug(1);
-      if (msg.coreSettings && typeof msg.coreSettings === "object") {
-        for (const [setting, value] of Object.entries(msg.coreSettings)) {
-          try {
-            session.call({ call: "set", setting, value });
-          } catch {
-            // ignore obsolete or unsupported core option keys
-          }
-        }
-      }
       if (msg.saveBytes && msg.saveBytes.byteLength > 0) {
         try {
           session.loadSaveData(msg.saveBytes);
@@ -161,23 +156,9 @@ self.onmessage = async (ev) => {
       paused = false;
       fastForward = false;
       lastSaveAt = performance.now();
-      const liveCore = (() => {
-        try {
-          const ans = session.call({ call: "settings" });
-          return Array.isArray(ans) ? ans : Array.isArray(ans?.settings) ? ans.settings : [];
-        } catch {
-          return [];
-        }
-      })();
-      const coreById = new Map(liveCore.map((s) => [s.id, s]));
-      const helloSettings = core.hello.settings || [];
-      const settings = helloSettings.length
-        ? helloSettings.map((s) => coreById.get(s.id) || s)
-        : liveCore;
       self.postMessage({
         type: "ready",
-        hello: core.hello,
-        settings,
+        info: session.call({ call: "info" }) || {},
         fps,
         soundRate: snd ? snd.rate : 48000,
       });
@@ -188,6 +169,7 @@ self.onmessage = async (ev) => {
   } else if (msg.type === "input") {
     if (session) {
       const player = msg.player || 0;
+      if (!held.has(player) && player > 0) session.plug((1 << (player + 1)) - 1);
       const before = held.get(player) || { buttons: 0, axes: [0, 0, 0, 0], until: new Map() };
       const buttons = msg.buttons || 0;
       for (let bits = buttons & ~before.buttons; bits; bits &= bits - 1) before.until.set(bits & -bits, frame + TAP);
@@ -212,6 +194,12 @@ self.onmessage = async (ev) => {
       } else {
         self.postMessage({ type: "toast", text: "No battery RAM for this game" });
       }
+    }
+  } else if (msg.type === "export_save") {
+    const save = session?.saveData();
+    if (save?.byteLength) {
+      const copy = save.slice();
+      self.postMessage({ type: "export", bytes: copy.buffer }, [copy.buffer]);
     }
   } else if (msg.type === "save_state") {
     if (session) {
@@ -250,18 +238,7 @@ self.onmessage = async (ev) => {
   } else if (msg.type === "set_setting") {
     if (session) {
       try {
-        const res = session.call({ call: "set", setting: msg.setting, value: msg.value });
-        const ans = session.call({ call: "settings" });
-        const liveCore = Array.isArray(ans) ? ans : Array.isArray(ans?.settings) ? ans.settings : [];
-        const coreById = new Map(liveCore.map((s) => [s.id, s]));
-        const helloSettings = coreMeta?.settings || [];
-        const merged = helloSettings.length
-          ? helloSettings.map((s) => coreById.get(s.id) || s)
-          : liveCore;
-        self.postMessage({ type: "settings", settings: merged });
-        if (res && res.waits) {
-          self.postMessage({ type: "toast", text: "Setting saved (takes effect after reset)" });
-        }
+        session.call({ call: "set", setting: msg.setting, value: msg.value });
       } catch (e) {
         self.postMessage({ type: "toast", text: `Setting failed: ${e.message || e}` });
       }
@@ -269,10 +246,9 @@ self.onmessage = async (ev) => {
   } else if (msg.type === "reset") {
     if (session) {
       try {
-        session.call({ call: "reset" });
-        self.postMessage({ type: "toast", text: "Console reset" });
-      } catch {
-        // ignore if unsupported
+        session.call({ call: "reset", hard: Boolean(msg.hard) });
+      } catch (e) {
+        self.postMessage({ type: "toast", text: `Not reset: ${e.message || e}` });
       }
     }
   } else if (msg.type === "stop") {

@@ -805,3 +805,33 @@ fn a_game_is_downloaded_to_the_own_library_and_asks_before_it_overwrites() {
     }
     assert!(!here.exists(), "nothing is left of it");
 }
+
+#[test]
+fn a_persons_small_files_are_their_own() {
+    let server = Server::start();
+    let (_, made) = server.post(&server.root, "/api/server/profiles", &json!({ "name": "Kid" }));
+    let body = json!({ "name": "kid", "profile_id": made["id"] });
+    let (_, key) = server.post(&server.root, "/api/server/keys", &body);
+    let kid = key["key"].as_str().expect("a key").to_owned();
+    let keep = |key: &str, files: Value| {
+        ureq::put(format!("{}/api/files", server.url))
+            .header("Authorization", &format!("Bearer {key}"))
+            .header("Content-Type", "application/json")
+            .config()
+            .http_status_as_error(false)
+            .build()
+            .send(files.to_string())
+            .expect("an answer")
+            .status()
+            .as_u16()
+    };
+    let files = |key: &str| ServerClient::new(&server.url, key).files().expect("the files");
+    assert_eq!(keep(&server.root, json!({ "app/core_settings/nesemu.json": "{}", "app/a": "1" })), 200);
+    assert_eq!(keep(&kid, json!({ "app/a": "2" })), 200);
+    assert_eq!(keep(&server.root, json!({ "app/a": null })), 200);
+    assert_eq!(files(&server.root).keys().collect::<Vec<_>>(), ["app/core_settings/nesemu.json"]);
+    assert_eq!(files(&kid)["app/a"], "2");
+    assert_eq!(keep(&kid, json!({ "app/b": "x".repeat(2 << 20) })), 413);
+    assert_eq!(files(&kid).len(), 1);
+    assert_eq!(keep("efk_no_one", json!({})), 401);
+}

@@ -141,6 +141,14 @@ def check(browser, url, root, game):
     admin.page.keyboard.press("F4")
     toast = "document.getElementById('game-toast').textContent"
     admin.wait("and is loaded again", lambda: admin.page.evaluate(toast) == "State loaded")
+    # The app's own menu is over the game, and what is chosen there is kept for the game.
+    admin.page.keyboard.press("Escape")
+    admin.wait("the app's menu is over the game", lambda: "Save States" in admin.texts())
+    admin.click("Video")
+    admin.click("Aspect")
+    kept = lambda: [text for name, text in admin.api("GET", "/api/files").items()
+                    if "core_settings" in name and "aspect" in text]
+    admin.wait("a setting is kept on the server", kept)
     plays = [g["plays"] for g in admin.api("GET", "/api/games") if g["id"] == file]
     assert plays == [1], f"it was played once, and not {plays}"
     assert not admin.errors and not guest.errors, admin.errors + guest.errors

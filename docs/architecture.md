@@ -12,8 +12,8 @@ Every browser input is forwarded directly to `Front` and running cores:
 - Click, double-click, right-click, touch (`ef_point` + `ef_scroll_end`), drag (`ef_drag`), and vertical/horizontal wheel (`ef_scroll` / `ef_scroll_x`).
 - Full keyboard navigation, search (`/` or `Ctrl+F`), and text entry (`ef_typing` / `ef_text`).
 - Live connected gamepad snapshots (`ef_pads`) mapped into `forge_app::shell::PadSnapshot` (including L3, R3, Guide/Xbox button, analog sticks, and triggers) for `Settings -> Controllers` and gameplay.
-- Guide / Xbox button (`buttons[16]`), `Select+Start`, and `L3+R3` toggle `PauseMenu` in-game and `Settings` in the frontend.
-- Shared `forge_app::hotkeys::HotkeyTracker` runs live in-game against connected gamepads (`ef_poll_game_hotkeys`), honoring `enable`, `block_delay`, `menu_combo`, `quit_combo`, `guide_opens_menu`, and all 11 chord + keyboard actions (`ef_hotkey_for_key`). Edits made inside `Settings -> Controllers -> Hotkeys & Combos` persist per profile via `GET/PUT /api/hotkeys`, and `PauseMenu` displays the live shortcut summary.
+- Guide / Xbox button (`buttons[16]`), `Select+Start`, and `L3+R3` toggle the menu over a game and `Settings` in the frontend.
+- Shared `forge_app::hotkeys::HotkeyTracker` runs live in-game against connected gamepads (`ef_poll_game_hotkeys`), honoring `enable`, `block_delay`, `menu_combo`, `quit_combo`, `guide_opens_menu`, and all 11 chord + keyboard actions (`ef_hotkey_for_key`). Edits made inside `Settings -> Controllers -> Hotkeys & Combos` persist per profile via `GET/PUT /api/hotkeys`.
 - Direct pointer/touch forwarding into running cores (`DS` touchscreen, light guns, mice).
 
 ## Server Storage (`$EMUSERVER_DATA_DIR`)
@@ -96,7 +96,7 @@ with more delay.
 | `POST` | `/api/server/keys` | admin | Mints scoped/expiring `efk_...` key and returns `pairing_string` + `browser_url`. |
 | `DELETE` | `/api/server/keys/{id}` | admin | Revokes an application key. |
 | `GET/PUT` | `/api/settings` | auth | Per-profile persisted `settings.txt`. |
-| `GET/PUT` | `/api/core-settings/{emulator_id}` | auth | Per-profile persisted core settings JSON object, auto-applied on launch. |
+| `GET/PUT` | `/api/files` | auth | A person's small files that the app keeps on a disk and a page keeps here: profiles of the cores, controls and layouts, by their names. `PUT` takes those that changed, with `null` for one that is gone. |
 | `GET/PUT` | `/api/hotkeys` | auth | Per-profile persisted `hotkeys.txt` (shared with `Settings -> Controllers -> Hotkeys & Combos` and live in-game tracker). |
 | `GET` | `/api/art/{*key}` | auth | Serves cached artwork with `ETag`, `304`, and `Cache-Control`. |
 
@@ -128,6 +128,19 @@ and what it says (`frontend::meta::link`):
 | Savestates on the server | yes | yes, but the Xbox's, which stay on the device |
 | The list of saves, to take another into use | yes | yes |
 | Streamed sessions | no | no |
+
+## The menu over a game
+
+It is the app's (`frontend::game_menu`), in a browser too. The menu only knows a `Control`
+(`forge_app::control`), so the page has one that stands for the game in its worker
+(`web-ui/src/game.rs`): a session that says what the core's `hello` said (`forge_app::mirror`), and a
+list of what the menu did. `app.js` does that: it tells the worker, or the server.
+
+The mapping of controls is the app's as well (`Controls`): the page gives what is held, and gets what
+each player holds.
+
+The app keeps profiles, controls and layouts in small files (`forge_app::texts`). In a browser they
+are in memory, come from `/api/files` when a person signs in, and go there when they change.
 
 ## Saves
 

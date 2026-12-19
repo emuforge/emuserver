@@ -148,6 +148,7 @@ pub fn delete_profile(conn: &Connection, id: &str) -> bool {
     }
     let _ = conn.execute("UPDATE api_keys SET revoked = 1 WHERE profile_id = ?1", params![id]);
     let _ = conn.execute("DELETE FROM sessions WHERE profile_id = ?1", params![id]);
+    let _ = conn.execute("DELETE FROM files WHERE profile = ?1", params![id]);
     conn.execute("DELETE FROM profiles WHERE id = ?1 AND is_admin = 0", params![id])
         .map_or(false, |n| n > 0)
 }

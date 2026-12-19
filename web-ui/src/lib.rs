@@ -1,20 +1,25 @@
-//! Zero-bindgen `wasm32-unknown-unknown` host bridge for the complete emuforge `Front` view,
-//! the native-styled `LoadingView`, and the full in-canvas `PauseMenu` (live core settings,
-//! versioned server save states, battery RAM, reset, screenshot, fast-forward, quit).
+//! **The frontend as a module for a page**: its screens, the screen while a game loads, and the app's
+//! own menu over a game, which runs in a worker of the page ([`game`]). The page gives it what the
+//! player does and what the server says, and does what it asks for. It imports nothing.
 
+mod game;
 mod overlay;
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use forge_app::clock::Instant;
 use forge_app::hotkeys::{HotkeyAction, HotkeyTracker, Hotkeys};
 use forge_app::standalone::Waker;
-use forge_app::shell::{Button, DisplayMetrics, DragPhase, Ended, Held, PadSnapshot, Point, View};
+use forge_app::control::Control;
+use forge_app::mirror::Game;
+use forge_app::shell::{GameMenu, InputSource, MenuFlow, Button, DisplayMetrics, DragPhase, Ended, Held, PadSnapshot, Point, View};
+use frontend::core_settings::resolve_launch_controls;
 use frontend::draw::Text;
 use frontend::front::Front;
+use frontend::game_menu::InGame;
 use frontend::home::{Home, Layout};
 use frontend::library::Library;
 use frontend::meta::Meta;
@@ -23,14 +28,22 @@ use frontend::remote::{self, RemoteGame, Save, SavedGame};
 use frontend::settings::Settings;
 use frontend::setup::{ServerInfo, ServerKeyInfo, ServerProfileSummary};
 use frontend::theme::{ThemeMode, UiStyle};
-use overlay::{CoreSetting, LoadingState, PauseMenu, StateItem};
+use game::Running;
+use overlay::LoadingState;
 use serde::{Deserialize, Serialize};
+
+/// The folder of the small files that the server keeps for a person.
+const KEPT: &str = "app";
 
 struct WebState {
     held: Held,
     front: Front,
     loading: Option<LoadingState>,
-    pause: PauseMenu,
+    /// The game that the worker runs, and whether the menu is open over it.
+    game: Option<Running>,
+    menu_open: bool,
+    /// Where the discs were when the menu opened.
+    disc: usize,
     hotkeys: Hotkeys,
     hotkey_tracker: HotkeyTracker,
     ui_text: Text,
@@ -48,6 +61,30 @@ struct WebState {
 }
 
 impl WebState {
+    /// With the menu and the game that it is over, while it is open.
+    fn menu<T>(&mut self, with: impl FnOnce(&mut InGame, &mut Running) -> T) -> Option<T> {
+        let game = self.game.as_mut().filter(|_| self.menu_open)?;
+        Some(with(self.front.home.in_game(), game))
+    }
+
+    /// The same, for what can end the menu or change the disc: the page does that. `false` when the
+    /// menu is not open.
+    fn menu_hears(&mut self, hear: impl FnOnce(&mut InGame, &mut Running) -> MenuFlow) -> bool {
+        let Some(flow) = self.menu(hear) else { return false };
+        let menu = self.front.home.in_game();
+        let (disc, path) = (menu.disc(), menu.disc_put_in().cloned());
+        let Some(game) = self.game.as_mut() else { return true };
+        if disc != self.disc {
+            let action = path.and_then(|path| game::disc_action(&path, self.disc));
+            game.actions.extend(action);
+            self.disc = disc;
+        }
+        if flow == MenuFlow::Resume {
+            game.actions.push(serde_json::json!({ "action": "resume" }));
+        }
+        true
+    }
+
     /// The player does not want the game that is loading.
     fn cancel_loading(&mut self) {
         self.front.pending_actions.push(r#"{"action":"cancel_loading"}"#.into());
@@ -129,9 +166,27 @@ pub extern "C" fn ef_set_clock(now_ms: f64, unix_secs: u64) {
     forge_app::clock::set_unix_secs(unix_secs);
 }
 
+/// Why this module stopped, if it did.
+static PANIC: Mutex<String> = Mutex::new(String::new());
+
+/// Its length, and where it is.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_panic_len() -> usize {
+    PANIC.lock().unwrap_or_else(PoisonError::into_inner).len()
+}
+
+/// See [`ef_panic_len`].
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_panic_ptr() -> *const u8 {
+    PANIC.lock().unwrap_or_else(PoisonError::into_inner).as_ptr()
+}
+
 /// Initializes the full emuforge `Front` view in `emuserver` mode.
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_init(width: u32, height: u32, scale: f32, touch: u32) {
+    std::panic::set_hook(Box::new(|why| {
+        *PANIC.lock().unwrap_or_else(PoisonError::into_inner) = why.to_string();
+    }));
     let lib = Library::from_entries(Vec::new());
     let empty = vec![
         "No games found on emuserver yet.".into(),
@@ -139,12 +194,13 @@ pub extern "C" fn ef_init(width: u32, height: u32, scale: f32, touch: u32) {
     ];
     let is_touch = touch != 0;
     let (meta, remote) = Meta::remote();
-    let home = Home::new(lib, empty, is_touch, None).with_meta(meta);
+    let mut home = Home::new(lib, empty, is_touch, None).with_meta(meta);
+    home.frontend_data = KEPT.into();
     let mut settings = Settings::default();
     if is_touch {
         settings.view = Layout::Tiles;
     }
-    let mut front = Front::new(home, settings, PathBuf::new(), false);
+    let mut front = Front::new(home, settings, KEPT.into(), false);
     front.server_mode = true;
     front.set_gpu_accelerated(false);
     let woken = Arc::new(AtomicBool::new(true));
@@ -159,14 +215,14 @@ pub extern "C" fn ef_init(width: u32, height: u32, scale: f32, touch: u32) {
     let size = (width.max(320), height.max(240));
     let rgba = vec![0u8; size.0 as usize * size.1 as usize * 4];
     let hotkeys = Hotkeys::default();
-    let mut pause = PauseMenu::default();
-    pause.shortcuts_footer = format_shortcut_footer(&hotkeys);
     STATE.with(|cell| {
         *cell.borrow_mut() = Some(WebState {
             front,
             held: Held::default(),
             loading: None,
-            pause,
+            game: None,
+            menu_open: false,
+            disc: 0,
             hotkeys,
             hotkey_tracker: HotkeyTracker::default(),
             ui_text: Text::new(),
@@ -194,16 +250,15 @@ pub extern "C" fn ef_resize(width: u32, height: u32, scale: f32, touch: u32) {
             st.rgba.resize(needed, 0);
         }
         let dark = st.front.home.theme_spec().mode != Some(ThemeMode::Light);
-        st.front.display_metrics(DisplayMetrics {
+        let metrics = DisplayMetrics {
             scale: st.scale,
             insets: [0.0; 4],
             touch: st.touch,
             dark_mode: Some(dark),
-        });
+        };
+        st.front.display_metrics(metrics);
         st.front.mark_changed();
-        if st.pause.open {
-            st.pause.dirty = true;
-        }
+        st.menu(|menu, _| menu.display_metrics(metrics));
     });
 }
 
@@ -368,14 +423,6 @@ pub extern "C" fn ef_set_settings(ptr: *const u8, len: usize) {
     });
 }
 
-fn format_shortcut_footer(hk: &Hotkeys) -> String {
-    frontend::controllers::live_shortcut_summary(hk)
-        .into_iter()
-        .map(|(lbl, combo)| format!("{lbl}: {combo}"))
-        .collect::<Vec<_>>()
-        .join("   |   ")
-}
-
 /// Loads persisted `hotkeys.txt` text from `emuserver` into both `Front` and the live in-game tracker.
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_set_hotkeys(ptr: *const u8, len: usize) {
@@ -385,10 +432,10 @@ pub extern "C" fn ef_set_hotkeys(ptr: *const u8, len: usize) {
     }
     let parsed = Hotkeys::parse(raw);
     with_state(|st| {
-        st.hotkeys = parsed.clone();
-        st.pause.shortcuts_footer = format_shortcut_footer(&parsed);
+        st.hotkeys = parsed;
+        // The menu over a game reads them there.
+        let _ = st.hotkeys.write(Path::new(KEPT));
         st.front.set_hotkeys_text(raw);
-        st.pause.dirty = true;
     });
 }
 
@@ -401,8 +448,6 @@ pub extern "C" fn ef_take_hotkeys() -> usize {
         };
         let parsed = Hotkeys::parse(&text);
         st.hotkeys = parsed.clone();
-        st.pause.shortcuts_footer = format_shortcut_footer(&parsed);
-        st.pause.dirty = true;
         st.out_buf = text.into_bytes();
         st.out_buf.len()
     })
@@ -495,11 +540,8 @@ pub extern "C" fn ef_toggle_settings() {
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_hover(x: f64, y: f64) -> u32 {
     with_state(|st| {
-        if st.pause.open {
-            u32::from(st.pause.hover(Some((x, y))))
-        } else {
-            u32::from(st.front.hover(Some((x, y))))
-        }
+        let in_menu = st.menu(|menu, _| menu.hover(Some((x, y))));
+        u32::from(in_menu.unwrap_or_else(|| st.front.hover(Some((x, y)))))
     })
 }
 
@@ -529,14 +571,18 @@ pub extern "C" fn ef_pads(ptr: *const u8, len: usize) {
             triggers: p.triggers,
         })
         .collect();
-    with_state(|st| st.front.pads(&snaps));
+    with_state(|st| {
+        if st.menu(|menu, _| menu.pads(&snaps)).is_none() {
+            st.front.pads(&snaps);
+        }
+    });
 }
 
 /// Clears hover highlight when the pointer leaves the canvas.
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_hover_leave() {
     with_state(|st| {
-        let _ = st.pause.hover(None);
+        st.menu(|menu, _| menu.hover(None));
         let _ = st.front.hover(None);
     });
 }
@@ -653,7 +699,10 @@ pub extern "C" fn ef_saves_came(ptr: *const u8, len: usize) {
 pub extern "C" fn ef_inspect() -> usize {
     with_state(|st| {
         let mut out = forge_app::ui_inspect::UiRecorder::new();
-        st.front.inspect(st.size, &mut out);
+        let size = st.size;
+        if st.menu(|menu, game| menu.inspect(size, game, &mut out)).is_none() {
+            st.front.inspect(size, &mut out);
+        }
         let display = DisplayMetrics {
             scale: st.scale,
             insets: [0.0; 4],
@@ -733,89 +782,177 @@ pub extern "C" fn ef_clear_loading() {
     });
 }
 
-/// Opens the real in-canvas Pause Menu (`JSON { title, subtitle, fast_forward, discs, disc }`).
+/// The worker has the core of a game: from its `hello` and what the player chose for the game, the
+/// values of the settings (`{"core", "page"}`), or why not (`{"error"}`).
 #[unsafe(no_mangle)]
-pub extern "C" fn ef_pause_open(ptr: *const u8, len: usize) {
+pub extern "C" fn ef_game_comes(ptr: *const u8, len: usize) -> usize {
     #[derive(Deserialize)]
-    struct OpenReq {
+    struct Comes {
+        hello: serde_json::Value,
+        id: String,
         title: String,
-        #[serde(default)]
-        subtitle: String,
-        #[serde(default)]
-        fast_forward: bool,
-        #[serde(default)]
-        discs: Vec<overlay::DiscItem>,
-        #[serde(default)]
-        disc: String,
+        system: String,
     }
-    if let Ok(req) = serde_json::from_str::<OpenReq>(read_str(ptr, len)) {
-        with_state(|st| {
-            st.pause.discs = req.discs;
-            st.pause.disc = req.disc;
-            st.pause.open_for(req.title, req.subtitle, req.fast_forward);
-        });
-    }
-}
-
-/// Closes the in-canvas Pause Menu.
-#[unsafe(no_mangle)]
-pub extern "C" fn ef_pause_close() {
-    with_state(|st| st.pause.close());
-}
-
-/// Updates live core settings inside the Pause Menu from `core.hello.settings` / `call("settings")`.
-#[unsafe(no_mangle)]
-pub extern "C" fn ef_pause_set_settings(ptr: *const u8, len: usize) {
-    if let Ok(settings) = serde_json::from_str::<Vec<CoreSetting>>(read_str(ptr, len)) {
-        with_state(|st| {
-            st.pause.settings = settings;
-            st.pause.dirty = true;
-        });
-    }
-}
-
-/// Updates server save states inside the Pause Menu.
-#[unsafe(no_mangle)]
-pub extern "C" fn ef_pause_set_states(ptr: *const u8, len: usize) {
-    if let Ok(states) = serde_json::from_str::<Vec<StateItem>>(read_str(ptr, len)) {
-        with_state(|st| {
-            st.pause.states = states;
-            st.pause.dirty = true;
-        });
-    }
-}
-
-/// Updates the status toast shown at the bottom of the Pause Menu.
-#[unsafe(no_mangle)]
-pub extern "C" fn ef_pause_toast(ptr: *const u8, len: usize) {
-    let msg = read_str(ptr, len).to_owned();
+    let Ok(comes) = serde_json::from_str::<Comes>(read_str(ptr, len)) else { return 0 };
     with_state(|st| {
-        st.pause.toast = (!msg.is_empty()).then_some(msg);
-        st.pause.dirty = true;
+        let game = Game { id: comes.id, title: comes.title, frame_rate: 60.0, changes_discs: false };
+        let mut running = match Running::new(comes.hello, &game, &comes.system) {
+            Ok(running) => running,
+            Err(e) => {
+                st.out_buf = serde_json::json!({ "error": e }).to_string().into_bytes();
+                return st.out_buf.len();
+            }
+        };
+        let menu = st.front.home.in_game();
+        let profile = menu.profile_of(&running);
+        let data = Path::new(KEPT).join(running.session().emulator().name);
+        let controls = resolve_launch_controls(&profile, Some(&data));
+        let chosen = running.choose(&profile, controls.as_deref());
+        st.out_buf = chosen.to_string().into_bytes();
+        st.game = Some(running);
+        st.out_buf.len()
+    })
+}
+
+/// The game runs, and this is what its core says of it.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_game_runs(ptr: *const u8, len: usize) {
+    #[derive(Deserialize)]
+    struct Runs {
+        id: String,
+        title: String,
+        frame_rate: f64,
+        changes_discs: bool,
+    }
+    let Ok(Runs { id, title, frame_rate, changes_discs }) = serde_json::from_str(read_str(ptr, len))
+    else {
+        return;
+    };
+    with_state(|st| {
+        if let Some(running) = st.game.as_mut() {
+            // The core said what it is before, so this is as good.
+            let _ = running.runs(&Game { id, title, frame_rate, changes_discs });
+        }
     });
 }
 
-/// Drains queued JSON actions from the Pause Menu.
+/// What each player holds, from the keys and gamepads that are held: `[[buttons, [axes]], ...]`.
 #[unsafe(no_mangle)]
-pub extern "C" fn ef_pause_take_actions() -> usize {
+pub extern "C" fn ef_game_input(ptr: *const u8, len: usize) -> usize {
+    let Ok(held) = serde_json::from_str(read_str(ptr, len)) else { return 0 };
     with_state(|st| {
-        if st.pause.actions.is_empty() {
-            return 0;
+        let Some(running) = &st.game else { return 0 };
+        let players: Vec<_> =
+            running.players(&held).iter().map(|input| (input.buttons, input.axes)).collect();
+        st.out_buf = serde_json::to_vec(&players).unwrap_or_default();
+        st.out_buf.len()
+    })
+}
+
+/// Opens the app's own menu over the game, which is held.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_menu_open(ptr: *const u8, len: usize) {
+    let Ok(opening) = serde_json::from_str(read_str(ptr, len)) else { return };
+    with_state(|st| {
+        let Some(running) = st.game.as_mut() else { return };
+        running.opens(&opening);
+        let menu = st.front.home.in_game();
+        menu.open(running);
+        st.disc = menu.disc();
+        st.menu_open = true;
+    });
+}
+
+/// Closes it: the game goes on.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_menu_close() {
+    with_state(|st| st.menu_open = false);
+}
+
+/// The states that the server has in the slots: those whose pictures are still to come.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_menu_slots(ptr: *const u8, len: usize) -> usize {
+    let Ok(kept) = serde_json::from_str(read_str(ptr, len)) else { return 0 };
+    with_state(|st| {
+        let Some(running) = st.game.as_mut() else { return 0 };
+        st.out_buf = serde_json::to_vec(&running.slots_are(kept)).unwrap_or_default();
+        st.menu(|menu, game| menu.slots_changed(game));
+        st.out_buf.len()
+    })
+}
+
+/// The picture of such a state, by the server's number of it.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_menu_slot_picture(id: f64, ptr: *const u8, len: usize, width: u32, height: u32) {
+    let rgba = read_bytes(ptr, len).to_vec();
+    if rgba.len() != width as usize * height as usize * 4 {
+        return;
+    }
+    with_state(|st| {
+        if let Some(running) = st.game.as_mut() {
+            running.slot_picture_is(id as i64, (width, height), rgba);
         }
-        let actions = std::mem::take(&mut st.pause.actions);
+        st.menu(|menu, game| menu.slots_changed(game));
+    });
+}
+
+/// Says something in the menu.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_menu_told(ptr: *const u8, len: usize) {
+    let what = read_str(ptr, len).to_owned();
+    with_state(|st| st.menu(|menu, _| menu.told(what)));
+}
+
+/// The disc at this place of the game's is in the drive, still or again.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_menu_disc_is(disc: u32) {
+    with_state(|st| {
+        st.disc = disc as usize;
+        st.front.home.in_game().disc_is_still(disc as usize);
+    });
+}
+
+/// What the menu did since the last time, as a list of actions.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_menu_take_actions() -> usize {
+    with_state(|st| {
+        let actions = st.game.as_mut().map(|game| std::mem::take(&mut game.actions));
+        let Some(actions) = actions.filter(|actions| !actions.is_empty()) else { return 0 };
         st.out_buf = serde_json::to_vec(&actions).unwrap_or_default();
         st.out_buf.len()
     })
 }
 
-/// Returns `1` if the active canvas view (`PauseMenu`, `LoadingView`, or `Front`) needs redraw.
+/// These are the small files that the server keeps for this person, by their names.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_set_files(ptr: *const u8, len: usize) {
+    if let Ok(files) = serde_json::from_str(read_str(ptr, len)) {
+        forge_app::texts::host_has(files);
+    }
+}
+
+/// Those that changed, with nothing for one that is gone.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_take_files() -> usize {
+    let changed = forge_app::texts::host_keeps();
+    if changed.is_empty() {
+        return 0;
+    }
+    with_state(|st| {
+        st.out_buf = serde_json::to_vec(&changed).unwrap_or_default();
+        st.out_buf.len()
+    })
+}
+
+/// Returns `1` if the active canvas view (the loading screen, the menu over a game, or `Front`) needs redraw.
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_changed() -> u32 {
     with_state(|st| {
         if st.loading.is_some() {
             1
-        } else if st.pause.open {
-            u32::from(st.pause.dirty)
+        } else if st.menu_open {
+            st.menu_hears(|menu, game| menu.turn(game));
+            u32::from(st.menu(|menu, _| menu.tick() | menu.changed()).unwrap_or_default())
         } else {
             let due = st.front.next().is_some_and(|at| at <= Instant::now());
             if st.woken.swap(false, Ordering::Relaxed) || due {
@@ -826,17 +963,19 @@ pub extern "C" fn ef_changed() -> u32 {
     })
 }
 
-/// Renders whichever view is active (`LoadingView` > `PauseMenu` > `Front`) into RGBA.
+/// Renders whichever view is active (the loading screen, the menu over a game, or `Front`) into RGBA.
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_draw() -> *const u8 {
     with_state(|st| {
         let theme = st.front.home.active_theme();
         if let Some(loading) = &st.loading {
             overlay::draw_loading(&mut st.rgba, st.size, &mut st.ui_text, &theme, loading);
-        } else if st.pause.open {
-            // Clear to transparent so the paused `#game-canvas` shows through the dimmed backdrop.
-            st.rgba.fill(0);
-            st.pause.draw(&mut st.rgba, st.size, &mut st.ui_text, &theme);
+        } else if st.menu_open {
+            // The game is seen through it, on the canvas under this one.
+            let (mut rgba, size) = (std::mem::take(&mut st.rgba), st.size);
+            rgba.fill(0);
+            st.menu(|menu, game| menu.draw(&mut rgba, size, game));
+            st.rgba = rgba;
         } else {
             st.front.draw(&mut st.rgba, st.size);
         }
@@ -860,7 +999,12 @@ pub extern "C" fn ef_pad_held(codes: u32) -> u32 {
         .fold(0, |held, button| held | button.bit());
     let pressed = with_state(|st| {
         let pressed = st.held.update(held, Instant::now());
-        let locked = !st.pause.open && (st.front.capturing_input() || st.front.lock_gamepad_nav());
+        if held != 0 {
+            st.front.input_source(InputSource::Gamepad);
+            st.menu(|menu, _| menu.input_source(InputSource::Gamepad));
+        }
+        let locked = (st.menu(|menu, _| menu.capturing_input() || menu.lock_gamepad_nav()))
+            .unwrap_or_else(|| st.front.capturing_input() || st.front.lock_gamepad_nav());
         if locked { Vec::new() } else { pressed }
     });
     for button in &pressed {
@@ -882,9 +1026,10 @@ pub extern "C" fn ef_pad_rest() {
 pub extern "C" fn ef_press(code: u32) {
     let Some(btn) = btn_from_code(code) else { return };
     with_state(|st| {
-        if st.pause.open {
-            st.pause.press(btn);
-        } else if st.loading.is_some() {
+        if st.menu_hears(|menu, game| menu.press(btn, game)) {
+            return;
+        }
+        if st.loading.is_some() {
             // Nothing under it hears of a press.
             if btn == Button::East {
                 st.cancel_loading();
@@ -905,9 +1050,12 @@ pub extern "C" fn ef_point(x: f64, y: f64, how: u32) {
         _ => Point::Click,
     };
     with_state(|st| {
-        if st.pause.open {
-            st.pause.point((x, y));
-        } else if st.loading.is_some() {
+        st.front.input_source(InputSource::MouseKeyboard);
+        st.menu(|menu, _| menu.input_source(InputSource::MouseKeyboard));
+        if st.menu_hears(|menu, game| menu.point((x, y), p, game)) {
+            return;
+        }
+        if st.loading.is_some() {
             if overlay::loading_cancel(st.size).contains((x as f32, y as f32)) {
                 st.cancel_loading();
             }
@@ -926,11 +1074,8 @@ pub extern "C" fn ef_drag(phase: u32, x: f64, y: f64) -> u32 {
         _ => DragPhase::End,
     };
     with_state(|st| {
-        if st.pause.open {
-            0
-        } else {
-            u32::from(st.front.drag(p, (x, y)))
-        }
+        let in_menu = st.menu(|menu, game| menu.drag(p, (x, y), game));
+        u32::from(in_menu.unwrap_or_else(|| st.front.drag(p, (x, y))))
     })
 }
 
@@ -938,9 +1083,7 @@ pub extern "C" fn ef_drag(phase: u32, x: f64, y: f64) -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_scroll(by: f64) {
     with_state(|st| {
-        if st.pause.open {
-            st.pause.scroll_by(by as f32);
-        } else {
+        if !st.menu_hears(|menu, game| menu.scroll(by, game)) {
             let _ = st.front.scroll(by);
         }
     });
@@ -950,7 +1093,7 @@ pub extern "C" fn ef_scroll(by: f64) {
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_scroll_x(ox: f64, oy: f64, by: f64) {
     with_state(|st| {
-        if !st.pause.open {
+        if !st.menu_hears(|menu, game| menu.scroll_x((ox, oy), by, game)) {
             let _ = st.front.scroll_x((ox, oy), by);
         }
     });
@@ -959,13 +1102,20 @@ pub extern "C" fn ef_scroll_x(ox: f64, oy: f64, by: f64) {
 /// Notifies the view that a touch drag ended.
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_scroll_end() {
-    with_state(|st| st.front.scroll_end());
+    with_state(|st| {
+        if st.menu(|menu, _| menu.scroll_end()).is_none() {
+            st.front.scroll_end();
+        }
+    });
 }
 
 /// Returns `1` when Settings -> Controllers is actively capturing a key or gamepad button.
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_capturing() -> u32 {
-    with_state(|st| if st.pause.open { 0 } else { u32::from(st.front.capturing_input()) })
+    with_state(|st| {
+        let in_menu = st.menu(|menu, _| menu.capturing_input());
+        u32::from(in_menu.unwrap_or_else(|| st.front.capturing_input()))
+    })
 }
 
 /// Delivers a captured keyboard key name (e.g. `"F5"`, `"KeyP"`) during interactive rebinding.
@@ -973,7 +1123,7 @@ pub extern "C" fn ef_capturing() -> u32 {
 pub extern "C" fn ef_captured_key(ptr: *const u8, len: usize) {
     let key = read_str(ptr, len);
     with_state(|st| {
-        if !st.pause.open {
+        if !st.menu_hears(|menu, game| menu.captured_key(key, game)) {
             let _ = st.front.captured_key(key);
         }
     });
@@ -984,7 +1134,7 @@ pub extern "C" fn ef_captured_key(ptr: *const u8, len: usize) {
 pub extern "C" fn ef_captured_pad(ptr: *const u8, len: usize) {
     let pad = read_str(ptr, len);
     with_state(|st| {
-        if !st.pause.open {
+        if !st.menu_hears(|menu, game| menu.captured_pad(pad, game)) {
             let _ = st.front.captured_pad(pad);
         }
     });
@@ -993,7 +1143,7 @@ pub extern "C" fn ef_captured_pad(ptr: *const u8, len: usize) {
 /// Returns `1` when the view is actively capturing text input.
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_typing() -> u32 {
-    with_state(|st| if st.pause.open { 0 } else { u32::from(st.front.typing()) })
+    with_state(|st| if st.menu_open { 0 } else { u32::from(st.front.typing()) })
 }
 
 /// Whether the player wants the whole screen (2), or no longer (1), since the last time (0).
@@ -1013,7 +1163,7 @@ pub extern "C" fn ef_fullscreen_changed(on: u32) {
 pub extern "C" fn ef_text(ptr: *const u8, len: usize) {
     let text = read_str(ptr, len);
     with_state(|st| {
-        if !st.pause.open {
+        if !st.menu_open {
             let _ = st.front.text(text);
         }
     });
@@ -1023,7 +1173,7 @@ pub extern "C" fn ef_text(ptr: *const u8, len: usize) {
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_find() {
     with_state(|st| {
-        if !st.pause.open {
+        if !st.menu_open {
             let _ = st.front.find();
         }
     });
@@ -1080,7 +1230,8 @@ pub extern "C" fn ef_back_from_game(err_ptr: *const u8, err_len: usize) {
     let err = read_str(err_ptr, err_len);
     with_state(|st| {
         st.loading = None;
-        st.pause.close();
+        st.menu_open = false;
+        st.game = None;
         let ended = if err.is_empty() {
             Ended::Quit
         } else {

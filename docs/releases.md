@@ -8,6 +8,9 @@ The first one.
 - Games play in the browser, discs too, which are read as they are needed.
 - Saves and savestates are the same on every device, each with its device and its date, and an older
   save can be taken into use again.
+- The app's own menu over a game: save slots with pictures, settings and controls for each game, its
+  themes, and changing discs.
+- Several gamepads, one for each player.
 - Profiles for the people of a household, and a key for each device.
 - A key's QR code can be saved as a picture, to send to somebody.
 - A container for x86-64 and arm64, with HTTPS.

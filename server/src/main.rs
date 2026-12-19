@@ -104,6 +104,12 @@ fn init_db(path: &Path) -> Result<Connection, String> {
          CREATE TABLE IF NOT EXISTS kv (
              key TEXT PRIMARY KEY,
              value TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS files (
+             profile TEXT NOT NULL,
+             name TEXT NOT NULL,
+             text TEXT NOT NULL,
+             PRIMARY KEY (profile, name)
          );",
     )
     .map_err(|e| format!("init schema: {e}"))?;
@@ -169,18 +175,6 @@ fn settings_kv_key(profile_id: &str) -> String {
     } else {
         format!("settings:{profile_id}")
     }
-}
-
-fn core_settings_kv_key(profile_id: &str, emulator_id: &str) -> Option<String> {
-    let clean: String = emulator_id
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-        .collect();
-    if clean.is_empty() || clean != emulator_id {
-        return None;
-    }
-    let prof = if profile_id.is_empty() { "admin" } else { profile_id };
-    Some(format!("core_settings:{prof}:{clean}"))
 }
 
 /// The `.wasm` cores of the cores folder: each one's id, file and size.
@@ -1332,57 +1326,72 @@ async fn api_put_settings(
     Json(serde_json::json!({ "ok": true })).into_response()
 }
 
-async fn api_get_core_settings(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    AxumPath(emulator_id): AxumPath<String>,
-) -> Response {
+/// The small files that the app keeps on a disk and a page keeps here: a person's profiles of the
+/// cores, controls and layouts. The largest one, and how many there can be.
+const LARGEST_FILE: usize = 1 << 20;
+const MOST_FILES: i64 = 2000;
+
+async fn api_get_files(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let ident = match check_auth(&state, &headers) {
         Ok(i) => i,
         Err(resp) => return resp,
     };
-    let Some(kv_key) = core_settings_kv_key(&ident.profile_id, &emulator_id) else {
-        return (StatusCode::BAD_REQUEST, "invalid emulator id").into_response();
-    };
-    let raw: String = {
-        let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        db.query_row("SELECT value FROM kv WHERE key = ?1", rusqlite::params![kv_key], |r| r.get(0))
-            .unwrap_or_else(|_| "{}".into())
-    };
-    let values: serde_json::Value =
-        serde_json::from_str(&raw).unwrap_or_else(|_| serde_json::json!({}));
-    Json(serde_json::json!({ "emulator_id": emulator_id, "values": values })).into_response()
-}
-
-#[derive(Deserialize)]
-struct CoreSettingsReq {
-    values: serde_json::Value,
-}
-
-async fn api_put_core_settings(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    AxumPath(emulator_id): AxumPath<String>,
-    Json(req): Json<CoreSettingsReq>,
-) -> Response {
-    let ident = match check_auth(&state, &headers) {
-        Ok(i) => i,
-        Err(resp) => return resp,
-    };
-    let Some(kv_key) = core_settings_kv_key(&ident.profile_id, &emulator_id) else {
-        return (StatusCode::BAD_REQUEST, "invalid emulator id").into_response();
-    };
-    if !req.values.is_object() {
-        return (StatusCode::BAD_REQUEST, "values must be a JSON object").into_response();
-    }
-    let raw = serde_json::to_string(&req.values).unwrap_or_else(|_| "{}".into());
     let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let _ = db.execute(
-        "INSERT INTO kv (key, value) VALUES (?1, ?2)
-         ON CONFLICT(key) DO UPDATE SET value = ?2",
-        rusqlite::params![kv_key, raw],
-    );
-    Json(serde_json::json!({ "ok": true })).into_response()
+    let files = db
+        .prepare("SELECT name, text FROM files WHERE profile = ?1")
+        .and_then(|mut all| {
+            all.query_map([&ident.profile_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<Result<std::collections::BTreeMap<String, String>, _>>()
+        });
+    match files {
+        Ok(files) => Json(files).into_response(),
+        Err(e) => failed(e.to_string()),
+    }
+}
+
+/// Takes those that changed, with nothing for one that is gone.
+async fn api_put_files(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(changed): Json<std::collections::BTreeMap<String, Option<String>>>,
+) -> Response {
+    let ident = match check_auth(&state, &headers) {
+        Ok(i) => i,
+        Err(resp) => return resp,
+    };
+    let fits = |(name, text): (&String, &Option<String>)| {
+        name.len() <= 300 && text.as_ref().is_none_or(|text| text.len() <= LARGEST_FILE)
+    };
+    if !changed.iter().all(fits) {
+        return (StatusCode::PAYLOAD_TOO_LARGE, "a file is too large").into_response();
+    }
+    let mut db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let kept = db.transaction().and_then(|all| {
+        for (name, text) in &changed {
+            match text {
+                Some(text) => all.execute(
+                    "INSERT INTO files (profile, name, text) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(profile, name) DO UPDATE SET text = ?3",
+                    rusqlite::params![ident.profile_id, name, text],
+                )?,
+                None => all.execute(
+                    "DELETE FROM files WHERE profile = ?1 AND name = ?2",
+                    rusqlite::params![ident.profile_id, name],
+                )?,
+            };
+        }
+        let count: i64 = all.query_row(
+            "SELECT count(*) FROM files WHERE profile = ?1",
+            [&ident.profile_id],
+            |row| row.get(0),
+        )?;
+        if count <= MOST_FILES { all.commit().map(|()| true) } else { Ok(false) }
+    });
+    match kept {
+        Ok(true) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Ok(false) => (StatusCode::PAYLOAD_TOO_LARGE, "there are too many files").into_response(),
+        Err(e) => failed(e.to_string()),
+    }
 }
 
 async fn api_art(
@@ -1586,7 +1595,7 @@ async fn main() {
         .route("/api/events", get(api_events))
         .route("/api/meta/ask", post(api_meta_ask))
         .route("/api/settings", get(api_get_settings).put(api_put_settings))
-        .route("/api/core-settings/{emulator_id}", get(api_get_core_settings).put(api_put_core_settings))
+        .route("/api/files", get(api_get_files).put(api_put_files))
         .route("/api/hotkeys", get(api_get_hotkeys).put(api_put_hotkeys))
         .route("/api/art/{*key}", get(api_art))
         .route("/", get(serve_index))

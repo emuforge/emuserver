@@ -163,9 +163,6 @@ fn server_client_roundtrip_against_live_emuserver() {
     assert_eq!(admin.get_settings().expect("get_settings"), "volume = 72\n");
     admin.put_hotkeys("key_save_state = F5\n").expect("put_hotkeys");
     assert_eq!(admin.get_hotkeys().expect("get_hotkeys"), "key_save_state = F5\n");
-    let cs = serde_json::json!({ "model": "gbc", "palette": "dmg" });
-    admin.put_core_settings("gbemu", &cs).expect("put_core_settings");
-    assert_eq!(admin.get_core_settings("gbemu").expect("get_core_settings"), cs);
 
     // 6. Play history.
     admin.record_play(&game.id).expect("record_play");
@@ -186,7 +183,6 @@ fn server_client_roundtrip_against_live_emuserver() {
 
     // Guest sees isolated settings + core settings and cannot mutate admin resources.
     assert_ne!(guest.get_settings().expect("guest settings"), "volume = 72\n");
-    assert_eq!(guest.get_core_settings("gbemu").expect("guest core settings"), serde_json::json!({}));
     assert!(guest.create_profile("Nope").is_err());
 
     // Revoke key + verify rejected (me returns authenticated:false, protected endpoints 401) + delete profile.
