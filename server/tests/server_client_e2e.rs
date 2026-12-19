@@ -193,6 +193,20 @@ fn server_client_roundtrip_against_live_emuserver() {
     assert!(guest.create_profile("Nope").is_err());
 
     // Revoke key + verify rejected (me returns authenticated:false, protected endpoints 401) + delete profile.
+    // Also verify Phase 4 streaming capability and session lease lifecycle + RBAC isolation.
+    let caps = admin.stream_capabilities().expect("stream_capabilities");
+    assert!(caps.backend.contains("selkies-rtc"));
+    assert!(caps.video_codecs.iter().any(|c| c == "h264"));
+    let sess = admin
+        .create_stream_session(&game.id, Some("vp9"), Some(1280), Some(720), Some(60))
+        .expect("create_stream_session");
+    assert_eq!(sess.video_codec, "vp9");
+    assert!(guest.close_stream_session(&sess.id).is_err());
+    assert!(guest.list_stream_sessions().expect("guest sessions").is_empty());
+    assert_eq!(admin.list_stream_sessions().expect("admin sessions").len(), 1);
+    admin.close_stream_session(&sess.id).expect("close_stream_session");
+    assert!(admin.list_stream_sessions().expect("admin sessions empty").is_empty());
+
     let key_id = created_key.info.expect("created key info").id;
     admin.revoke_key(&key_id).expect("revoke_key");
     assert!(!guest.me().expect("guest me after revoke").authenticated);
