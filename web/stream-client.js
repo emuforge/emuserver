@@ -47,7 +47,13 @@ export class StreamWorker {
     this.nextRpcId = 1;
     this.pendingRpc = new Map();
     this.readyPayload = null;
-    this.lastShape = { width: stream.width || 640, height: stream.height || 480, shape: 4 / 3 };
+    this.lastShape = {
+      width: stream.width || 640,
+      height: stream.height || 480,
+      baseWidth: stream.width || 640,
+      baseHeight: stream.height || 480,
+      shape: 4 / 3,
+    };
     this._bridgeCleanup = null;
     this._msgCleanup = null;
     this._statsTimer = null;
@@ -57,6 +63,7 @@ export class StreamWorker {
     this._pendingStreamSettings = {};
     this._pendingVolume = null;
     this._antiAliasing = false;
+    this._viewportRect = null;
 
     this.#connect();
   }
@@ -107,12 +114,52 @@ export class StreamWorker {
     } catch {}
   }
 
+  setViewportRect(rect) {
+    this._viewportRect = rect || null;
+    this.#applyViewportRect();
+  }
+
+  #applyViewportRect() {
+    const rect = this._viewportRect;
+    if (!rect || rect.width <= 0 || rect.height <= 0) return;
+    try {
+      const doc = this.frameEl?.contentDocument;
+      if (!doc || !doc.head) return;
+      let style = doc.getElementById("ef-vp-style");
+      if (!style) {
+        style = doc.createElement("style");
+        style.id = "ef-vp-style";
+        doc.head.appendChild(style);
+      }
+      style.textContent = `
+        html, body, #app, #video-container {
+          margin: 0 !important; padding: 0 !important;
+          width: 100vw !important; height: 100vh !important;
+          overflow: hidden !important; background: #000 !important;
+          position: relative !important;
+        }
+        video, canvas {
+          position: fixed !important;
+          left: ${rect.left.toFixed(2)}px !important;
+          top: ${rect.top.toFixed(2)}px !important;
+          width: ${rect.width.toFixed(2)}px !important;
+          height: ${rect.height.toFixed(2)}px !important;
+          max-width: none !important;
+          max-height: none !important;
+          transform: none !important;
+          object-fit: fill !important;
+        }
+      `;
+    } catch {}
+  }
+
   #flushPendingCore() {
     if (!this._coreReady) return;
     if (this._pendingVolume !== null) {
       this.#postCore({ type: "setVolume", value: this._pendingVolume });
     }
     this.#applyAntiAliasing(this._antiAliasing);
+    this.#applyViewportRect();
     if (Object.keys(this._pendingStreamSettings).length > 0) {
       this.#postCore({ type: "settings", settings: { ...this._pendingStreamSettings } });
       this._pendingStreamSettings = {};
@@ -194,6 +241,10 @@ export class StreamWorker {
       this.#applyAntiAliasing(parseBool(value));
       return;
     }
+    if (id === "stream_prescale") {
+      this.#send({ type: "prescale", mode: String(value || "Off") });
+      return;
+    }
 
     const patch = {};
     switch (id) {
@@ -267,6 +318,7 @@ export class StreamWorker {
     this.frameEl.onload = () => {
       this.#attachIframeBridge();
       this.#applyAntiAliasing(this._antiAliasing);
+      this.#applyViewportRect();
       // Give selkies-web-core a moment to attach its WS/message listener if serverSettings hasn't fired yet.
       setTimeout(() => {
         if (!this.closed && !this._coreReady) {
@@ -293,6 +345,8 @@ export class StreamWorker {
         this.lastShape = {
           width: msg.width || this.stream.width || 640,
           height: msg.height || this.stream.height || 480,
+          baseWidth: msg.base_width || msg.width || this.stream.width || 640,
+          baseHeight: msg.base_height || msg.height || this.stream.height || 480,
           shape: msg.shape || 4 / 3,
         };
         this.readyPayload = {
@@ -304,6 +358,8 @@ export class StreamWorker {
         this.onStatus?.({
           width: this.lastShape.width,
           height: this.lastShape.height,
+          baseWidth: this.lastShape.baseWidth,
+          baseHeight: this.lastShape.baseHeight,
           encoder: msg.encoder || this.stream.encoder,
           hardware: Boolean(msg.hardware),
           zero_copy: Boolean(msg.zero_copy),
@@ -314,11 +370,15 @@ export class StreamWorker {
         this.lastShape = {
           width: msg.width || this.lastShape.width,
           height: msg.height || this.lastShape.height,
+          baseWidth: msg.base_width || msg.width || this.lastShape.baseWidth,
+          baseHeight: msg.base_height || msg.height || this.lastShape.baseHeight,
           shape: msg.shape || this.lastShape.shape,
         };
         this.onStatus?.({
           width: this.lastShape.width,
           height: this.lastShape.height,
+          baseWidth: this.lastShape.baseWidth,
+          baseHeight: this.lastShape.baseHeight,
           encoder: msg.encoder || this.stream.encoder,
           hardware: this.stream.hardware,
           zero_copy: Boolean(msg.zero_copy),

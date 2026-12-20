@@ -77,6 +77,14 @@ impl Live {
         self.send(Event::default().event("sessions").data(sessions_json.to_owned()), |_, _| true);
     }
 
+    /// Tells a person's connected front ends that their saves or savestates changed.
+    pub fn saves_changed(&self, profile_id: &str, game_key: &str) {
+        self.send(
+            Event::default().event("saves").data(game_key.to_owned()),
+            |_, client| client.who.profile_id == profile_id,
+        );
+    }
+
     /// Cuts off those whose way in is gone.
     pub fn cut(&self, gone: impl Fn(&AuthIdentity) -> bool) {
         self.clients().retain(|_, client| !gone(&client.who));

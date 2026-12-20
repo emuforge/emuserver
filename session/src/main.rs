@@ -36,7 +36,7 @@ use crate::game_ws::{
     GameWsState, game_ws_handler, health_handler, save_handler, state_load_handler,
     state_save_handler, tokens_handler,
 };
-use crate::runner::{RunnerConfig, SessionEvent, SessionMeta, run_session};
+use crate::runner::{PrescaleMode, RunnerConfig, SessionEvent, SessionMeta, run_session};
 
 struct Args {
     core: PathBuf,
@@ -50,6 +50,7 @@ struct Args {
     turbo: bool,
     use_cpu: bool,
     cpu_threads: bool,
+    prescale: PrescaleMode,
     bitrate_kbps: i32,
     crf: i32,
     audio_bitrate: i32,
@@ -76,6 +77,7 @@ fn parse_args() -> Result<Args, String> {
     let mut turbo = false;
     let mut use_cpu = false;
     let mut cpu_threads = true;
+    let mut prescale = PrescaleMode::Off;
     let mut bitrate_kbps = 8000;
     let mut crf = 22;
     let mut audio_bitrate = 128_000;
@@ -106,6 +108,9 @@ fn parse_args() -> Result<Args, String> {
             "--cpu-threads" => {
                 let raw = need("--cpu-threads")?;
                 cpu_threads = !matches!(raw.trim(), "0" | "false" | "off" | "no");
+            }
+            "--prescale" => {
+                prescale = PrescaleMode::parse(&need("--prescale")?);
             }
             "--bitrate" => {
                 bitrate_kbps = need("--bitrate")?
@@ -160,6 +165,7 @@ fn parse_args() -> Result<Args, String> {
         turbo,
         use_cpu,
         cpu_threads,
+        prescale,
         bitrate_kbps,
         crf,
         audio_bitrate,
@@ -356,6 +362,8 @@ async fn main() {
         info: Value::Null,
         width: 640,
         height: 480,
+        base_width: 640,
+        base_height: 480,
         shape: 4.0 / 3.0,
         encoder: capture
             .stream_info()
@@ -386,6 +394,7 @@ async fn main() {
         data_dir: args.data_dir.clone(),
         settings: settings_map,
         use_cpu: args.use_cpu,
+        prescale: args.prescale,
         dump_h264: args.dump_h264.clone(),
         dump_opus: args.dump_opus.clone(),
         save_in: args.save_in.clone(),

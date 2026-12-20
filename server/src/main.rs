@@ -963,7 +963,10 @@ async fn api_upload_save(
         replaces: q.replaces,
     };
     match saves::keep(&db, &state.saves_dir, &new, &body) {
-        Ok(save) => (StatusCode::CREATED, Json(save)).into_response(),
+        Ok(save) => {
+            state.live.saves_changed(&ident.profile_id, &key);
+            (StatusCode::CREATED, Json(save)).into_response()
+        }
         Err(e) => failed(e),
     }
 }
@@ -1015,7 +1018,10 @@ async fn api_give_save_picture(
         return (StatusCode::BAD_REQUEST, Json(error)).into_response();
     }
     match saves::give_picture(&state.db(), &state.saves_dir, &ident.profile_id, id, &body) {
-        Ok(true) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Ok(true) => {
+            state.live.saves_changed(&ident.profile_id, "");
+            Json(serde_json::json!({ "ok": true })).into_response()
+        }
         Ok(false) => not_found("there is no such save"),
         Err(e) => failed(e),
     }
@@ -1049,6 +1055,7 @@ async fn api_delete_save(
         Err(resp) => return resp,
     };
     if saves::delete(&state.db(), &state.saves_dir, &ident.profile_id, id) {
+        state.live.saves_changed(&ident.profile_id, "");
         Json(serde_json::json!({ "ok": true })).into_response()
     } else {
         not_found("there is no such save")
@@ -1715,7 +1722,10 @@ async fn api_stream_save_state(
         saves::keep(&db, &state.saves_dir, &new, &bytes)
     };
     match saved {
-        Ok(save) => (StatusCode::CREATED, Json(save)).into_response(),
+        Ok(save) => {
+            state.live.saves_changed(&host_profile, &save_key);
+            (StatusCode::CREATED, Json(save)).into_response()
+        }
         Err(e) => failed(e),
     }
 }

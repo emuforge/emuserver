@@ -17,7 +17,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
-use crate::runner::{SessionCommand, SessionEvent, SessionMeta};
+use crate::runner::{PrescaleMode, SessionCommand, SessionEvent, SessionMeta};
 
 /// Shared state for `/api/game`, `/api/health`, and `/internal/tokens`.
 #[derive(Clone)]
@@ -175,6 +175,9 @@ enum ClientMessage {
         id: Value,
         call: Value,
     },
+    Prescale {
+        mode: String,
+    },
     Quit,
 }
 
@@ -191,6 +194,8 @@ async fn handle_game_socket(state: GameWsState, socket: WebSocket) {
             "info": m.info,
             "width": m.width,
             "height": m.height,
+            "base_width": m.base_width,
+            "base_height": m.base_height,
             "shape": m.shape,
             "encoder": m.encoder,
             "hardware": m.hardware,
@@ -209,6 +214,8 @@ async fn handle_game_socket(state: GameWsState, socket: WebSocket) {
                 SessionEvent::Shape {
                     width,
                     height,
+                    base_width,
+                    base_height,
                     shape,
                     zero_copy,
                     encoder,
@@ -216,6 +223,8 @@ async fn handle_game_socket(state: GameWsState, socket: WebSocket) {
                     "type": "shape",
                     "width": width,
                     "height": height,
+                    "base_width": base_width,
+                    "base_height": base_height,
                     "shape": shape,
                     "zero_copy": zero_copy,
                     "encoder": encoder,
@@ -319,6 +328,11 @@ async fn handle_game_socket(state: GameWsState, socket: WebSocket) {
                         }
                     });
                 }
+            }
+            ClientMessage::Prescale { mode } => {
+                let _ = state
+                    .cmd_tx
+                    .try_send(SessionCommand::SetPrescale(PrescaleMode::parse(&mode)));
             }
             ClientMessage::Quit => {
                 let _ = state.cmd_tx.send(SessionCommand::Quit).await;

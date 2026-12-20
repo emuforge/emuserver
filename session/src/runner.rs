@@ -27,6 +27,57 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::audio::{PacedSoundSink, StereoResampler, TARGET_RATE};
 
+/// Server-side integer prescaling mode applied before encoding.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PrescaleMode {
+    #[default]
+    Off,
+    Auto,
+    X2,
+    X3,
+    X4,
+}
+
+impl PrescaleMode {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" | "auto (720p+)" => Self::Auto,
+            "2x" | "2" => Self::X2,
+            "3x" | "3" => Self::X3,
+            "4x" | "4" => Self::X4,
+            _ => Self::Off,
+        }
+    }
+
+    pub fn apply(self, base_w: u32, base_h: u32) -> (u32, u32) {
+        if base_w == 0 || base_h == 0 {
+            return (base_w, base_h);
+        }
+        const MAX_DIM: u32 = 4096;
+        let desired = match self {
+            Self::Off => 1,
+            Self::Auto => {
+                if base_h < 720 {
+                    720u32.div_ceil(base_h).clamp(1, 4)
+                } else {
+                    1
+                }
+            }
+            Self::X2 => 2,
+            Self::X3 => 3,
+            Self::X4 => 4,
+        };
+        let mut factor = desired;
+        while factor > 1
+            && (base_w.saturating_mul(factor) > MAX_DIM || base_h.saturating_mul(factor) > MAX_DIM)
+        {
+            factor -= 1;
+        }
+        let even = |v: u32| (v.max(2)) & !1;
+        (even(base_w.saturating_mul(factor)), even(base_h.saturating_mul(factor)))
+    }
+}
+
 /// Commands sent from WebSocket handlers to the emulator thread.
 pub enum SessionCommand {
     Input {
@@ -40,6 +91,7 @@ pub enum SessionCommand {
         call: Value,
         reply: oneshot::Sender<Value>,
     },
+    SetPrescale(PrescaleMode),
     SaveNow {
         reply: oneshot::Sender<Result<(), String>>,
     },
@@ -60,6 +112,8 @@ pub enum SessionEvent {
     Shape {
         width: u32,
         height: u32,
+        base_width: u32,
+        base_height: u32,
         shape: f64,
         zero_copy: bool,
         encoder: String,
@@ -81,6 +135,8 @@ pub struct SessionMeta {
     pub info: Value,
     pub width: u32,
     pub height: u32,
+    pub base_width: u32,
+    pub base_height: u32,
     pub shape: f64,
     pub encoder: String,
     pub hardware: bool,
@@ -94,6 +150,7 @@ pub struct RunnerConfig {
     pub data_dir: PathBuf,
     pub settings: Map<String, Value>,
     pub use_cpu: bool,
+    pub prescale: PrescaleMode,
     pub dump_h264: Option<PathBuf>,
     pub dump_opus: Option<PathBuf>,
     pub save_in: Option<PathBuf>,
@@ -145,9 +202,11 @@ fn square_pixel_size(raw_w: u32, raw_h: u32, display_aspect: f64) -> (u32, u32) 
 struct StreamScreenHost {
     capture: Arc<AppCaptureHost>,
     use_cpu: bool,
+    prescale: PrescaleMode,
     display_shape: f64,
     cpu_pixels: Vec<u8>,
     last_cpu_size: Option<(u32, u32)>,
+    last_base_size: Option<(u32, u32)>,
     last_encoded_size: Option<(u32, u32)>,
     used_dmabuf: bool,
     encoded_frames: u64,
@@ -156,13 +215,15 @@ struct StreamScreenHost {
 }
 
 impl StreamScreenHost {
-    fn new(capture: Arc<AppCaptureHost>, use_cpu: bool) -> Self {
+    fn new(capture: Arc<AppCaptureHost>, use_cpu: bool, prescale: PrescaleMode) -> Self {
         Self {
             capture,
             use_cpu,
+            prescale,
             display_shape: 4.0 / 3.0,
             cpu_pixels: Vec::new(),
             last_cpu_size: None,
+            last_base_size: None,
             last_encoded_size: None,
             used_dmabuf: false,
             encoded_frames: 0,
@@ -174,6 +235,7 @@ impl StreamScreenHost {
     fn reset_frame(&mut self, display_shape: f64) {
         self.display_shape = display_shape;
         self.last_cpu_size = None;
+        self.last_base_size = None;
         self.last_encoded_size = None;
     }
 
@@ -188,7 +250,8 @@ impl StreamScreenHost {
         }
         self.used_dmabuf = false;
         let stride = w as usize * 4;
-        let (enc_w, enc_h) = square_pixel_size(w, h, self.display_shape);
+        let (base_w, base_h) = square_pixel_size(w, h, self.display_shape);
+        let (enc_w, enc_h) = self.prescale.apply(base_w, base_h);
         if self.capture.push_host_scaled(
             &self.cpu_pixels,
             stride,
@@ -202,12 +265,17 @@ impl StreamScreenHost {
             self.encoded_frames += 1;
             self.host_frames += 1;
         }
+        self.last_base_size = Some((base_w, base_h));
         self.last_encoded_size = Some((enc_w, enc_h));
         Some((enc_w, enc_h))
     }
 
     fn presented_size(&self) -> Option<(u32, u32)> {
         self.last_encoded_size
+    }
+
+    fn presented_base_size(&self) -> Option<(u32, u32)> {
+        self.last_base_size
     }
 }
 
@@ -233,10 +301,12 @@ impl ScreenHost for StreamScreenHost {
             picture.offset as u32,
             picture.stride,
         );
-        let (enc_w, enc_h) = square_pixel_size(picture.size.0, picture.size.1, self.display_shape);
+        let (base_w, base_h) = square_pixel_size(picture.size.0, picture.size.1, self.display_shape);
+        let (enc_w, enc_h) = self.prescale.apply(base_w, base_h);
         let emitted =
             self.capture
                 .push_dmabuf_scaled(&desc, enc_w, enc_h, Damage::Area(1.0))?;
+        self.last_base_size = Some((base_w, base_h));
         self.last_encoded_size = Some((enc_w, enc_h));
         self.used_dmabuf = true;
         if emitted {
@@ -480,7 +550,7 @@ pub fn run_session(
         m.shape = initial_shape;
     }
 
-    let mut host = StreamScreenHost::new(Arc::clone(&capture), cfg.use_cpu);
+    let mut host = StreamScreenHost::new(Arc::clone(&capture), cfg.use_cpu, cfg.prescale);
     let mut mem_scratch = Vec::new();
     let mut aux_scratch = Vec::new();
     let mut resampler = StereoResampler::default();
@@ -493,6 +563,7 @@ pub fn run_session(
     let mut quit = false;
     let mut frames_presented = 0u64;
     let mut last_size = (0u32, 0u32);
+    let mut last_base_size = (0u32, 0u32);
     let mut last_shape = display_shape_of(&session);
     let mut last_motors = [[0.0f32; 2]; PLAYERS];
     let pace = session.pace();
@@ -538,6 +609,9 @@ pub fn run_session(
                     };
                     let _ = reply.send(resp);
                 }
+                SessionCommand::SetPrescale(mode) => {
+                    host.prescale = mode;
+                }
                 SessionCommand::SaveNow { reply } => {
                     session.keep_saves();
                     if let Some(save_out) = &cfg.save_out
@@ -549,11 +623,30 @@ pub fn run_session(
                     let _ = reply.send(Ok(()));
                 }
                 SessionCommand::SaveStateFile { path, reply } => {
-                    let res = session.save_file(&path);
+                    // Store raw unwrapped core state bytes matching `forge-wasm` and desktop
+                    // `server_states.rs` so saves are unified across browser, desktop, and stream.
+                    let res = session.console().save().and_then(|bytes| {
+                        if bytes.is_empty() {
+                            return Err("the console gave no state".into());
+                        }
+                        std::fs::write(&path, &bytes)
+                            .map_err(|e| format!("write state {}: {e}", path.display()))
+                    });
                     let _ = reply.send(res);
                 }
                 SessionCommand::LoadStateFile { path, reply } => {
-                    let res = session.load_file(&path);
+                    let res = std::fs::read(&path)
+                        .map_err(|e| format!("read state {}: {e}", path.display()))
+                        .and_then(|bytes| {
+                            if bytes.starts_with(b"EMUFORG\x01") {
+                                let emu = session.emulator().name.to_owned();
+                                let gid = session.id().to_owned();
+                                let raw = forge_state::unpack(&bytes, &emu, &gid)?;
+                                session.load_raw_state(raw, None)
+                            } else {
+                                session.load_raw_state(&bytes, None)
+                            }
+                        });
                     let _ = reply.send(res);
                 }
                 SessionCommand::Quit => {
@@ -590,9 +683,14 @@ pub fn run_session(
             host.flush_cpu();
             if let Some((w, h)) = host.presented_size() {
                 frames_presented += 1;
+                let (bw, bh) = host.presented_base_size().unwrap_or((w, h));
                 let shape = display_shape;
-                if (w, h) != last_size || (shape - last_shape).abs() > 0.01 {
+                if (w, h) != last_size
+                    || (bw, bh) != last_base_size
+                    || (shape - last_shape).abs() > 0.01
+                {
                     last_size = (w, h);
+                    last_base_size = (bw, bh);
                     last_shape = shape;
                     display.set_size(w, h);
                     if let Some(cb) = &on_resize {
@@ -608,6 +706,8 @@ pub fn run_session(
                         let mut m = meta.lock();
                         m.width = w;
                         m.height = h;
+                        m.base_width = bw;
+                        m.base_height = bh;
                         m.shape = shape;
                         m.encoder = encoder.clone();
                         m.hardware = hardware;
@@ -616,6 +716,8 @@ pub fn run_session(
                     let _ = event_tx.send(SessionEvent::Shape {
                         width: w,
                         height: h,
+                        base_width: bw,
+                        base_height: bh,
                         shape,
                         zero_copy,
                         encoder,

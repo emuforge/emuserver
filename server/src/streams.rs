@@ -311,6 +311,9 @@ impl Streams {
         if let Some(mt) = ss_bool("stream_cpu_threads") {
             cmd.arg("--cpu-threads").arg(if mt { "true" } else { "false" });
         }
+        if let Some(ps) = ss_str("stream_prescale") {
+            cmd.arg("--prescale").arg(ps);
+        }
         if let Some(raw) = ss_str("stream_audio_bitrate") {
             let num: Option<i32> = raw
                 .split_whitespace()

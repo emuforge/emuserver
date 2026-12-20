@@ -571,7 +571,7 @@ impl Control for Running {
     }
 
     fn has_app_settings(&self) -> bool {
-        !self.streamed
+        true
     }
 
     fn paused(&self) -> bool {

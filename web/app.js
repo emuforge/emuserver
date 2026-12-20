@@ -379,9 +379,36 @@ function resizeCanvas() {
   if (activeGame && !isLoading && !isPaused) {
     ensureGameCanvasSize();
     gamePicture?.draw();
+    syncStreamViewport();
     syncTouchOverlay(true);
   }
   requestDraw();
+}
+
+function syncStreamViewport() {
+  if (!activeStream || !ui || !worker || typeof worker.setViewportRect !== "function") return;
+  const { w, h, dpr } = viewport();
+  if (!w || !h) return;
+  const baseW = worker.lastShape?.baseWidth || worker.lastShape?.width || activeStream.width || 640;
+  const baseH = worker.lastShape?.baseHeight || worker.lastShape?.height || activeStream.height || 480;
+  const len = ui.ef_game_place(
+    w,
+    h,
+    baseW,
+    baseH,
+    coreAspect || 4 / 3,
+    squareAspect || coreAspect || 4 / 3,
+  );
+  if (!len) return;
+  const view = readOutBytes(len);
+  const ints = new Int32Array(view.buffer, view.byteOffset, 4);
+  const [glX, glY, glW, glH] = ints;
+  worker.setViewportRect({
+    left: glX / dpr,
+    top: (h - (glY + glH)) / dpr,
+    width: glW / dpr,
+    height: glH / dpr,
+  });
 }
 
 function setLoading(state) {
@@ -622,6 +649,9 @@ function connectEvents() {
         updateStreamDock();
       }
     } catch {}
+  });
+  events.addEventListener("saves", () => {
+    if (activeGame) refreshSlots().catch(() => {});
   });
   events.onerror = () => {
     // The browser connects again by itself, unless the server refused.
@@ -920,7 +950,10 @@ async function refreshSlots() {
   const wanted = readOutJson(ui.ef_menu_slots(told.ptr, told.len)) || [];
   told.free();
   requestDraw();
-  await Promise.all(wanted.map((id) => bringSlotPicture(game, id).catch(() => {})));
+  const withPic = new Set(slotStates.filter((s) => s.picture).map((s) => s.id));
+  await Promise.all(
+    wanted.filter((id) => withPic.has(id)).map((id) => bringSlotPicture(game, id).catch(() => {})),
+  );
 }
 
 async function bringSlotPicture(game, id) {
@@ -1346,8 +1379,8 @@ function setPaused(next) {
       slot: activeStateSlot,
       save: saveSize,
       size: [
-        gamePicture.last?.width || worker?.lastShape?.width || activeStream?.width || 0,
-        gamePicture.last?.height || worker?.lastShape?.height || activeStream?.height || 0,
+        gamePicture.last?.width || worker?.lastShape?.baseWidth || worker?.lastShape?.width || activeStream?.width || 0,
+        gamePicture.last?.height || worker?.lastShape?.baseHeight || worker?.lastShape?.height || activeStream?.height || 0,
       ],
     }));
     ui.ef_menu_open(opening.ptr, opening.len);
@@ -1359,6 +1392,7 @@ function setPaused(next) {
     feCanvas.classList.add("hidden");
     feCanvas.classList.remove("over-game");
     gamePicture?.draw();
+    syncStreamViewport();
     syncTouchOverlay(true);
   }
 }
@@ -1952,6 +1986,7 @@ function applyAppSetting(id, value) {
   } else if (id === "aspect" || id === "integer_scale") {
     // The menu's session has them, which says where the picture is.
     gamePicture?.draw();
+    syncStreamViewport();
   } else if (id === "volume" && gainNode) {
     const v = Math.max(0, Math.min(1, Number(value) / 100));
     gainNode.gain.value = v;
@@ -2221,6 +2256,7 @@ function attachStreamSession(req, summary, invite, isHost) {
     onStatus(status) {
       if (status.shape > 0) coreAspect = status.shape;
       updateStreamHud(status);
+      syncStreamViewport();
     },
     onStats(data, videoEl) {
       if (videoEl) mangoHud.attachVideo(videoEl);
@@ -2271,6 +2307,7 @@ function attachStreamSession(req, summary, invite, isHost) {
       gameCanvas.classList.add("hidden");
       feCanvas.classList.add("hidden");
       streamFrame.classList.remove("hidden");
+      syncStreamViewport();
       syncTouchOverlay(true);
     } else if (msg.type === "toast") {
       if (isPaused) menuTold(msg.text);
