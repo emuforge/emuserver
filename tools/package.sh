@@ -18,6 +18,14 @@ export CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 CARGO
 cargo build --release --locked -p emuserver
 RUSTFLAGS="-C target-feature=+simd128" CARGO_PROFILE_RELEASE_PANIC=abort \
   cargo build --release --locked -p emuserver-web --target wasm32-unknown-unknown
+if [[ -f session/Cargo.toml && "${EMUSERVER_SKIP_SESSION:-0}" != 1 ]]; then
+  CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_CODEGEN_UNITS=4 \
+    cargo build --manifest-path session/Cargo.toml --release --locked
+fi
+if [[ ! -f ../selkies/web/selkies-web-core/dist/index.html && -f ../selkies/web/selkies-web-core/package.json ]]; then
+  npm --prefix ../selkies/web/selkies-web-core ci --no-audit --no-fund
+  npm --prefix ../selkies/web/selkies-web-core run build
+fi
 
 stage=$(mktemp -d)
 trap 'rm -rf "${stage:?}"' EXIT

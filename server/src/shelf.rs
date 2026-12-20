@@ -109,11 +109,13 @@ impl Shelf {
     /// Opens the library in `file` and starts to list the folders. `changed` is called after each
     /// new list.
     ///
-    /// `cores` gets the cores that the library needs to know its discs by their own ids.
+    /// `cores` gets the cores that the library needs to know its discs by their own ids, or every
+    /// scanned system's native core when `all_native` is true (server-side streaming enabled).
     pub fn open(
         file: &Path,
         roots: Vec<PathBuf>,
         cores: Option<CoreUpdater>,
+        all_native: bool,
         changed: impl Fn(&List) + Send + 'static,
     ) -> Result<Self, String> {
         let library = Library::open(file, &[])?;
@@ -122,7 +124,9 @@ impl Shelf {
         let (to_list, wake) = (list.clone(), jobs.clone());
         std::thread::Builder::new()
             .name("shelf".into())
-            .spawn(move || run(library, &todo, &wake, &to_list, cores.as_ref(), &changed))
+            .spawn(move || {
+                run(library, &todo, &wake, &to_list, cores.as_ref(), all_native, &changed)
+            })
             .map_err(|e| e.to_string())?;
         let shelf = Self { list, jobs };
         let _ = shelf.jobs.send(Job::Scan(roots, None));
@@ -162,14 +166,16 @@ fn folders(roots: &[PathBuf]) -> Vec<(usize, PathBuf)> {
     all
 }
 
-/// The emulators whose cores the library needs to know its games: those of its discs, and the
-/// arcade's, which knows the sets.
-fn needed(library: &Library) -> Vec<String> {
+/// The emulators whose native cores should be downloaded: arcade/disc systems for library
+/// identification, plus every scanned system when `all_native` is true (streaming enabled).
+fn needed(library: &Library, all_native: bool) -> Vec<String> {
     let mut all: Vec<String> = library
         .games
         .iter()
         .filter(|game| {
-            game.is_arcade() || identify::is_disc_of(SYSTEMS[game.system].folder, &game.path)
+            all_native
+                || game.is_arcade()
+                || identify::is_disc_of(SYSTEMS[game.system].folder, &game.path)
         })
         .filter_map(|game| SYSTEMS[game.system].emulator_id().map(str::to_owned))
         .collect();
@@ -184,6 +190,7 @@ fn run(
     wake: &Sender<Job>,
     list: &RwLock<Arc<List>>,
     cores: Option<&CoreUpdater>,
+    all_native: bool,
     changed: &dyn Fn(&List),
 ) {
     let found = wake.clone();
@@ -218,7 +225,7 @@ fn run(
                 roots = now;
                 let result = library.rescan(&folders(&roots));
                 if let Some(cores) = cores {
-                    let needed = needed(&library);
+                    let needed = needed(&library, all_native);
                     if !needed.is_empty() {
                         cores.sync_async(needed, HashMap::new());
                     }
@@ -234,11 +241,12 @@ fn run(
                 }
             }
             Some(Job::Cores) => {
-                if !library.waits_for_core() {
+                if library.waits_for_core() {
+                    if let Err(e) = library.rescan(&folders(&roots)) {
+                        log::error!(target: "library", "{e}");
+                    }
+                } else if !all_native {
                     continue;
-                }
-                if let Err(e) = library.rescan(&folders(&roots)) {
-                    log::error!(target: "library", "{e}");
                 }
             }
             None => {}
@@ -284,7 +292,8 @@ mod tests {
         nes(&root.join("nes"), "Another name.nes", 1);
         nes(&root.join("nes"), "Two.nes", 2);
         let file = home.path().join("library.sqlite");
-        let shelf = Shelf::open(&file, vec![root.clone()], None, |_| {}).expect("a library");
+        let shelf =
+            Shelf::open(&file, vec![root.clone()], None, false, |_| {}).expect("a library");
         let list = known(&shelf, 3).await;
         let key = |name: &str| {
             let (id, entry) =
@@ -294,7 +303,7 @@ mod tests {
         assert_eq!(key("One.nes"), key("Another name.nes"));
         assert_ne!(key("One.nes"), key("Two.nes"));
         // The same files have the same ids after a restart.
-        let again = Shelf::open(&file, vec![root], None, |_| {}).expect("a library");
+        let again = Shelf::open(&file, vec![root], None, false, |_| {}).expect("a library");
         let ids = |list: &Arc<List>| list.games.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
         assert_eq!(ids(&known(&again, 3).await), ids(&list));
     }
@@ -306,7 +315,7 @@ mod tests {
         nes(&root.join("fds"), "Disk.nes", 3);
         nes(&root, "One.nes", 1);
         let file = home.path().join("library.sqlite");
-        let shelf = Shelf::open(&file, Vec::new(), None, |_| {}).expect("a library");
+        let shelf = Shelf::open(&file, Vec::new(), None, false, |_| {}).expect("a library");
         assert_eq!(shelf.scan(vec![root.clone()]).await, Ok(2));
         assert_eq!(shelf.scan(vec![root.clone(), root]).await, Ok(2));
         assert_eq!(shelf.scan(Vec::new()).await, Ok(0));
@@ -317,7 +326,8 @@ mod tests {
         let home = tempfile::tempdir().expect("a folder");
         nes(&home.path().join("nes"), "One.nes", 1);
         let file = home.path().join("library.sqlite");
-        let shelf = Shelf::open(&file, vec![home.path().into()], None, |_| {}).expect("a library");
+        let shelf = Shelf::open(&file, vec![home.path().into()], None, false, |_| {})
+            .expect("a library");
         let list = known(&shelf, 1).await;
         let id = list.games[0].1.identity.clone().expect("what it is").id;
         let ask = |system: &str, ids: &[&str]| {
@@ -331,5 +341,19 @@ mod tests {
         assert!(ask("snes", &[&id]).is_none());
         assert!(ask("nowhere", &[&id]).is_none());
         assert!(ask("nes", &["unknown"]).is_none());
+    }
+
+    #[test]
+    fn all_native_requests_cartridge_cores_for_streaming() {
+        let home = tempfile::tempdir().expect("a folder");
+        nes(&home.path().join("nes"), "One.nes", 1);
+        let snes_dir = home.path().join("snes");
+        std::fs::create_dir_all(&snes_dir).expect("snes dir");
+        std::fs::write(snes_dir.join("Game.sfc"), vec![0u8; 1024]).expect("snes rom");
+        let file = home.path().join("library.sqlite");
+        let mut library = Library::open(&file, &[]).expect("library");
+        library.rescan(&folders(&[home.path().into()])).expect("rescan");
+        assert!(needed(&library, false).is_empty());
+        assert_eq!(needed(&library, true), vec!["nesemu".to_owned(), "snesemu".to_owned()]);
     }
 }

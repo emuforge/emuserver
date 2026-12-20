@@ -1992,10 +1992,17 @@ async fn main() {
         },
     ));
     let wants = web_cores.clone();
-    let shelf = shelf::Shelf::open(&library, active_roms_dirs.clone(), cores, move |list| {
-        wants.want(list.emulators());
-        listed.library_changed();
-    })
+    let stream_native_cores = streams::find_session_bin().is_some();
+    let shelf = shelf::Shelf::open(
+        &library,
+        active_roms_dirs.clone(),
+        cores,
+        stream_native_cores,
+        move |list| {
+            wants.want(list.emulators());
+            listed.library_changed();
+        },
+    )
     .expect("the library cannot be opened");
 
     eprintln!("emuserver {}", VERSION);

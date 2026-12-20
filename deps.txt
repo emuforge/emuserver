@@ -1,2 +1,3 @@
-forge c883f8cd3ff10ec0b1b791be62581bbe5f80880e
-frontend 332230ff1cb14bb87c55c224f42188161378d1f9
+forge 43049fc4887f286671a178e9a481fc18bcbfe91d https://github.com/emuforge/forge
+frontend bafe40357890ecb44b7c61f3c37acaf22d3b7aeb https://github.com/emuforge/frontend
+selkies a7be95c2ec94a670d733496bbbcd3c0a381fb819 https://github.com/selkies-project/selkies

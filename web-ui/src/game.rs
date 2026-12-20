@@ -51,7 +51,6 @@ pub struct Running {
     hello: Value,
     #[allow(dead_code)]
     system: String,
-    streamed: bool,
     session: Session,
     controls: Controls,
     /// The sticks that the game reads: its system's, until it says so itself.
@@ -152,7 +151,7 @@ pub struct HeldNow {
 
 impl Running {
     /// The game that a core with this `hello` is about to run.
-    pub fn new(hello: Value, game: &Game, system: &str, streamed: bool) -> Result<Self, String> {
+    pub fn new(hello: Value, game: &Game, system: &str, _streamed: bool) -> Result<Self, String> {
         let session = mirror::open(&hello, game, &[])?;
         let emulator = session.emulator();
         let axes = spec_for_system(system).axes;
@@ -161,7 +160,6 @@ impl Running {
         Ok(Self {
             hello,
             system: system.to_owned(),
-            streamed,
             session,
             controls,
             axes,
