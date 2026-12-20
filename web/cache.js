@@ -69,13 +69,13 @@ async function getCachedOrFetch(bucketName, cacheKey, url, onProgress, contentTy
 
 // A core's address has its version in it, so the browser's own cache keeps it, packed, for good.
 export async function fetchCore(core, onProgress, signal) {
-  const url = `/api/cores/${encodeURIComponent(core.id)}?v=${encodeURIComponent(core.version)}`;
+  const url = `api/cores/${encodeURIComponent(core.id)}?v=${encodeURIComponent(core.version)}`;
   const { buf } = await fetchStreamedBytes(url, onProgress, core.size, signal);
   return buf;
 }
 
 export function fetchRomCached(gameId, versionTag, onProgress, signal) {
-  const url = `/api/games/${encodeURIComponent(gameId)}/rom`;
+  const url = `api/games/${encodeURIComponent(gameId)}/rom`;
   const key = `${url}?v=${encodeURIComponent(versionTag || "0")}`;
   return getCachedOrFetch(ROM_CACHE, key, url, onProgress, "application/octet-stream", signal);
 }

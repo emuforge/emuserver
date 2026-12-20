@@ -1,5 +1,5 @@
 // Web Worker running any of the 20 emuforge forge-wasm cores via emuforge-wasm.mjs.
-import { loadCore, FileReader } from "/emuforge-wasm.mjs";
+import { loadCore, FileReader } from "./emuforge-wasm.mjs";
 
 let session = null;
 let core = null;

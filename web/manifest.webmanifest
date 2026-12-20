@@ -1,10 +1,9 @@
 {
-  "id": "/",
   "name": "emuforge",
   "short_name": "emuforge",
   "description": "Your games, from your own server.",
-  "start_url": "/",
-  "scope": "/",
+  "start_url": "./",
+  "scope": "./",
   "display": "standalone",
   "background_color": "#0d1017",
   "theme_color": "#0d1017",

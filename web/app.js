@@ -2,9 +2,9 @@
 // The real Rust emuforge frontend (emuserver_web.wasm) owns ALL screens:
 // Home, Settings (including Server admin, Profiles, QR Pairing & Metadata), LoadingScreen, and PauseMenu.
 
-import { GamePicture } from "/game-picture.js";
-import { InterfacePicture, realGpu } from "/interface-picture.js";
-import { fetchCore, fetchRomCached, getCacheStats, clearAllCaches } from "/cache.js";
+import { GamePicture } from "./game-picture.js";
+import { InterfacePicture, realGpu } from "./interface-picture.js";
+import { fetchCore, fetchRomCached, getCacheStats, clearAllCaches } from "./cache.js";
 
 const loginOverlay = document.getElementById("login-overlay");
 const loginForm = document.getElementById("login-form");
@@ -207,6 +207,9 @@ function toast(text) {
   toastTimer = setTimeout(() => gameToast.classList.add("hidden"), 2200);
 }
 
+// Every address is from the page's own, which may be in a folder of a site. A worker wants it whole.
+const address = (at) => new URL(at, document.baseURI).href;
+
 async function apiJson(url, opts = {}) {
   const res = await fetch(url, { credentials: "same-origin", ...opts });
   if (res.status === 401) {
@@ -273,7 +276,7 @@ function fmtBytes(n) {
 
 async function refreshServerInfo() {
   try {
-    const [info, cs] = await Promise.all([apiJson("/api/server/info"), getCacheStats()]);
+    const [info, cs] = await Promise.all([apiJson("api/server/info"), getCacheStats()]);
     info.cache_entries = cs.entries || 0;
     info.cache_bytes = cs.bytes || 0;
     info.cache_roms_bytes = cs.roms_bytes || 0;
@@ -295,8 +298,8 @@ async function refreshServerInfo() {
 
 async function refreshLibrary() {
   // What is coming is asked first: what came meanwhile is in the list.
-  const coming = await apiJson("/api/cores/coming");
-  const [ready, games] = await Promise.all([apiJson("/api/cores"), apiJson("/api/games")]);
+  const coming = await apiJson("api/cores/coming");
+  const [ready, games] = await Promise.all([apiJson("api/cores"), apiJson("api/games")]);
   const cores = [...coming.map((id) => ({ id, coming: true })), ...ready];
   coresById = new Map(cores.map((c) => [c.id, c]));
   gamesById = new Map(games.map((g) => [g.id, g]));
@@ -320,7 +323,7 @@ let libraryTimer = null;
 function connectEvents() {
   events?.close();
   clientNumber = null;
-  events = new EventSource("/api/events");
+  events = new EventSource("api/events");
   events.addEventListener("hello", (e) => {
     const again = clientNumber !== null;
     clientNumber = e.data;
@@ -342,7 +345,7 @@ function connectEvents() {
     // The browser connects again by itself, unless the server refused.
     if (events?.readyState === EventSource.CLOSED) {
       clientNumber = null;
-      fetch("/api/me", { credentials: "same-origin" })
+      fetch("api/me", { credentials: "same-origin" })
         .then((r) => r.json())
         .then((me) => (me.authenticated ? setTimeout(connectEvents, 3000) : showLogin()))
         .catch(() => setTimeout(connectEvents, 3000));
@@ -359,7 +362,7 @@ function sendAsks() {
   const client = clientNumber;
   asksToSend = asksToSend.then(async () => {
     try {
-      const res = await fetch(`/api/meta/ask?client=${client}`, {
+      const res = await fetch(`api/meta/ask?client=${client}`, {
         method: "POST",
         credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
@@ -397,7 +400,7 @@ async function dispatchFrontAction(raw) {
     return;
   }
   if (msg.action === "server_rescan") {
-    await apiJson("/api/library/rescan", { method: "POST" });
+    await apiJson("api/library/rescan", { method: "POST" });
     await refreshLibrary();
   } else if (msg.action === "server_add_folder") {
     const path = await askText(
@@ -407,7 +410,7 @@ async function dispatchFrontAction(raw) {
       "/home/user/Roms",
     );
     if (path && path.trim()) {
-      await apiJson("/api/server/folders", {
+      await apiJson("api/server/folders", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ path: path.trim() }),
@@ -415,7 +418,7 @@ async function dispatchFrontAction(raw) {
       await refreshLibrary();
     }
   } else if (msg.action === "server_remove_folder") {
-    await apiJson("/api/server/folders", {
+    await apiJson("api/server/folders", {
       method: "DELETE",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ path: msg.path }),
@@ -437,7 +440,7 @@ async function dispatchFrontAction(raw) {
     );
     if (expRaw === null) return;
     const expires_days = expRaw && Number(expRaw) > 0 ? Math.round(Number(expRaw)) : null;
-    const res = await apiJson("/api/server/keys", {
+    const res = await apiJson("api/server/keys", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ name: name.trim() || "Client Key", expires_days }),
@@ -477,14 +480,14 @@ async function dispatchFrontAction(raw) {
     setTimeout(() => URL.revokeObjectURL(link.href), 60000);
     toast("Whoever has this picture can sign in with it");
   } else if (msg.action === "server_core_channel") {
-    await apiJson(`/api/cores/${encodeURIComponent(msg.id)}/channel`, {
+    await apiJson(`api/cores/${encodeURIComponent(msg.id)}/channel`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ channel: msg.channel }),
     });
     await refreshLibrary();
   } else if (msg.action === "server_check_cores") {
-    const res = await fetch("/api/cores/check", { method: "POST", credentials: "same-origin" });
+    const res = await fetch("api/cores/check", { method: "POST", credentials: "same-origin" });
     if (!res.ok) throw new Error("The server does not look for cores");
   } else if (msg.action === "open") {
     window.open(msg.url, "_blank", "noopener");
@@ -500,17 +503,17 @@ async function dispatchFrontAction(raw) {
       "e.g. Kids, Player 2",
     );
     if (!name || !name.trim()) return;
-    await apiJson("/api/server/profiles", {
+    await apiJson("api/server/profiles", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ name: name.trim() }),
     }).catch((e) => toast(e.message));
     await refreshServerInfo();
   } else if (msg.action === "server_delete_profile") {
-    await apiJson(`/api/server/profiles/${encodeURIComponent(msg.id)}`, { method: "DELETE" });
+    await apiJson(`api/server/profiles/${encodeURIComponent(msg.id)}`, { method: "DELETE" });
     await refreshServerInfo();
   } else if (msg.action === "server_switch_profile") {
-    await apiJson("/api/server/profiles/switch", {
+    await apiJson("api/server/profiles/switch", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ id: msg.id }),
@@ -542,10 +545,10 @@ async function dispatchFrontAction(raw) {
       window.location.href = target;
     }
   } else if (msg.action === "server_revoke_key") {
-    await apiJson(`/api/server/keys/${encodeURIComponent(msg.id)}`, { method: "DELETE" });
+    await apiJson(`api/server/keys/${encodeURIComponent(msg.id)}`, { method: "DELETE" });
     await refreshServerInfo();
   } else if (msg.action === "server_signout") {
-    await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" });
+    await fetch("api/auth/logout", { method: "POST", credentials: "same-origin" });
     const none = writeUtf8("[]");
     ui.ef_set_games(none.ptr, none.len);
     none.free();
@@ -573,16 +576,16 @@ const tellSaves = (came) => {
 async function askSaves(ask) {
   const all = async () => {
     try {
-      tellSaves({ all: await apiJson("/api/saves") });
+      tellSaves({ all: await apiJson("api/saves") });
     } catch (e) {
       tellSaves({ error: e.message });
     }
   };
   if (ask.ask === "all") return all();
   try {
-    if (ask.ask === "use") await apiJson(`/api/saves/${ask.id}/use`, { method: "POST" });
-    if (ask.ask === "delete") await apiJson(`/api/saves/${ask.id}`, { method: "DELETE" });
-    tellSaves({ file: ask.file, saves: await apiJson(`/api/games/${encodeURIComponent(ask.file)}/saves`) });
+    if (ask.ask === "use") await apiJson(`api/saves/${ask.id}/use`, { method: "POST" });
+    if (ask.ask === "delete") await apiJson(`api/saves/${ask.id}`, { method: "DELETE" });
+    tellSaves({ file: ask.file, saves: await apiJson(`api/games/${encodeURIComponent(ask.file)}/saves`) });
   } catch (e) {
     tellSaves({ file: ask.file, error: e.message });
   }
@@ -600,7 +603,7 @@ function deviceName() {
 
 // The savestates of the game that is played, by their slots, as the apps have them too.
 async function stateSlots() {
-  const saves = await apiJson(`/api/games/${encodeURIComponent(activeGame.game_id)}/saves`);
+  const saves = await apiJson(`api/games/${encodeURIComponent(activeGame.game_id)}/saves`);
   return new Map(saves.filter((s) => s.kind === "state").map((s) => [s.note, s]));
 }
 
@@ -614,7 +617,7 @@ async function bringPicture(id) {
   small.height = Math.max(1, Math.round(small.width / (coreAspect || width / height)));
   small.getContext("2d").drawImage(gamePicture.alone(), 0, 0, small.width, small.height);
   const picture = await new Promise((done) => small.toBlob(done, "image/png"));
-  if (picture) await fetch(`/api/saves/${id}/picture`, { method: "PUT", credentials: "same-origin", body: picture });
+  if (picture) await fetch(`api/saves/${id}/picture`, { method: "PUT", credentials: "same-origin", body: picture });
 }
 
 // The states that the server has in the slots, newest first in each, and their pictures.
@@ -623,7 +626,7 @@ let slotStates = [];
 async function refreshSlots() {
   const game = activeGame;
   if (!game) return;
-  const saves = await apiJson(`/api/games/${encodeURIComponent(game.game_id)}/saves`);
+  const saves = await apiJson(`api/games/${encodeURIComponent(game.game_id)}/saves`);
   if (game !== activeGame) return;
   const slots = new Map();
   for (const state of saves) {
@@ -639,7 +642,7 @@ async function refreshSlots() {
 }
 
 async function bringSlotPicture(game, id) {
-  const res = await fetch(`/api/saves/${id}/picture`, { credentials: "same-origin" });
+  const res = await fetch(`api/saves/${id}/picture`, { credentials: "same-origin" });
   if (!res.ok) return;
   const bitmap = await createImageBitmap(await res.blob());
   if (game !== activeGame) return;
@@ -657,7 +660,7 @@ async function bringSlotPicture(game, id) {
 async function loadSlot(slot) {
   const state = slotStates.find((s) => s.slot === slot);
   if (!state) throw new Error(`Slot ${slot} is empty`);
-  const res = await fetch(`/api/saves/${state.id}`, { credentials: "same-origin" });
+  const res = await fetch(`api/saves/${state.id}`, { credentials: "same-origin" });
   if (!res.ok) throw new Error(`the state did not come (${res.status})`);
   const bytes = await res.arrayBuffer();
   worker?.postMessage({ type: "load_state", bytes }, [bytes]);
@@ -704,7 +707,7 @@ async function doMenuAction(msg) {
       break;
     case "delete_slot": {
       const state = slotStates.find((s) => s.slot === msg.slot);
-      if (state) await fetch(`/api/saves/${state.id}`, { method: "DELETE", credentials: "same-origin" });
+      if (state) await fetch(`api/saves/${state.id}`, { method: "DELETE", credentials: "same-origin" });
       await refreshSlots();
       break;
     }
@@ -788,7 +791,7 @@ async function insertDisc(gameId, before) {
   const id = writeUtf8(gameId);
   ui.ef_played(id.ptr, id.len);
   id.free();
-  fetch(`/api/plays/${encodeURIComponent(gameId)}`, { method: "POST", credentials: "same-origin" }).catch(() => {});
+  fetch(`api/plays/${encodeURIComponent(gameId)}`, { method: "POST", credentials: "same-origin" }).catch(() => {});
   toast(`${name} is in the drive`);
 }
 
@@ -798,7 +801,7 @@ async function syncDirtyState() {
     const text = decoder.decode(readOutBytes(sLen));
     clearTimeout(settingsSaveTimer);
     settingsSaveTimer = setTimeout(() => {
-      fetch("/api/settings", {
+      fetch("api/settings", {
         method: "PUT",
         credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
@@ -811,7 +814,7 @@ async function syncDirtyState() {
     const text = decoder.decode(readOutBytes(hLen));
     clearTimeout(hotkeysSaveTimer);
     hotkeysSaveTimer = setTimeout(() => {
-      fetch("/api/hotkeys", {
+      fetch("api/hotkeys", {
         method: "PUT",
         credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
@@ -820,7 +823,7 @@ async function syncDirtyState() {
     }, 250);
   }
   if (ui.ef_take_rescan()) {
-    apiJson("/api/library/rescan", { method: "POST" }).then(refreshLibrary).catch(() => {});
+    apiJson("api/library/rescan", { method: "POST" }).then(refreshLibrary).catch(() => {});
   }
   sendAsks();
   const savesLen = ui.ef_take_save_asks();
@@ -848,7 +851,7 @@ function keepFiles(changed) {
   filesTimer = setTimeout(async () => {
     const files = filesToKeep;
     filesToKeep = {};
-    const res = await fetch("/api/files", {
+    const res = await fetch("api/files", {
       method: "PUT",
       credentials: "same-origin",
       headers: { "Content-Type": "application/json" },
@@ -915,7 +918,7 @@ function drainWantedImages() {
 
 function bringPictures() {
   if (!pictureWorker) {
-    pictureWorker = new Worker("/picture-worker.js");
+    pictureWorker = new Worker(new URL("picture-worker.js", import.meta.url));
     pictureWorker.onmessage = (ev) => {
       imageInFlight.delete(ev.data.key);
       picturesCome.push(ev.data);
@@ -925,7 +928,7 @@ function bringPictures() {
   while (picturesWaiting.length && imageInFlight.size < MOST_COMING) {
     const key = picturesWaiting.pop();
     imageInFlight.add(key);
-    pictureWorker.postMessage({ key, url: `/api/art/${key.split("/").map(encodeURIComponent).join("/")}` });
+    pictureWorker.postMessage({ key, url: address(`api/art/${key.split("/").map(encodeURIComponent).join("/")}`) });
   }
 }
 
@@ -1507,7 +1510,7 @@ async function initAudio(sampleRate) {
   try {
     audioCtx = new AudioContext({ sampleRate: Math.round(sampleRate || 48000) });
     if (audioCtx.audioWorklet) {
-      await audioCtx.audioWorklet.addModule("/audio-worklet.js");
+      await audioCtx.audioWorklet.addModule("audio-worklet.js");
       audioNode = new AudioWorkletNode(audioCtx, "emuforge-audio", { outputChannelCount: [2] });
     } else {
       audioNode = plainAudioNode(audioCtx);
@@ -1529,7 +1532,7 @@ async function uploadSave(gameId, kind, bytes, note = "auto") {
     // A slot's state is written over, by whoever had it.
     const old = kind === "state" && note.startsWith("slot-") ? (await stateSlots()).get(note)?.id : undefined;
     const res = await fetch(
-      `/api/games/${encodeURIComponent(gameId)}/saves?kind=${encodeURIComponent(kind)}&note=${encodeURIComponent(note)}&core=${encodeURIComponent(coreHello?.emulator?.id || activeGame?.emulator_id || "")}&build=${encodeURIComponent(coreHello?.emulator?.commit || coreHello?.emulator?.version || "")}&device=${encodeURIComponent(deviceName())}&session=${playSession}&replaces=${old || 0}`,
+      `api/games/${encodeURIComponent(gameId)}/saves?kind=${encodeURIComponent(kind)}&note=${encodeURIComponent(note)}&core=${encodeURIComponent(coreHello?.emulator?.id || activeGame?.emulator_id || "")}&build=${encodeURIComponent(coreHello?.emulator?.commit || coreHello?.emulator?.version || "")}&device=${encodeURIComponent(deviceName())}&session=${playSession}&replaces=${old || 0}`,
       {
         method: "POST",
         credentials: "same-origin",
@@ -1565,7 +1568,7 @@ const isStreamed = (game) => DISC_SYSTEMS.has(game?.system) && /\.(chd|cue|iso|m
 // What the worker opens a game from: its files, with where they are read, or its bytes.
 async function gameSource(game, id, onProgress, signal) {
   if (isStreamed(game)) {
-    const at = `/api/games/${encodeURIComponent(id)}/files`;
+    const at = `api/games/${encodeURIComponent(id)}/files`;
     const files = await apiJson(at);
     const version = encodeURIComponent(`${game.size}-${game.modified}`);
     return {
@@ -1573,7 +1576,7 @@ async function gameSource(game, id, onProgress, signal) {
       files: files.map(({ name, size }) => ({
         name,
         size,
-        url: `${at}/${name.split("/").map(encodeURIComponent).join("/")}?v=${version}`,
+        url: address(`${at}/${name.split("/").map(encodeURIComponent).join("/")}?v=${version}`),
       })),
     };
   }
@@ -1679,15 +1682,15 @@ async function startGame(req) {
       fetchCore(core, (loaded, total) => tell("core", loaded, total), signal),
       gameSource(gMeta, req.game_id, (loaded, total) => tell("game", loaded, total), signal),
       setsBeside(gMeta, signal),
-      fetch(`/api/games/${encodeURIComponent(req.game_id)}/saves/latest?kind=battery`, {
+      fetch(`api/games/${encodeURIComponent(req.game_id)}/saves/latest?kind=battery`, {
         credentials: "same-origin",
       }).then((res) => (res.status === 200 ? res.arrayBuffer() : null)),
     ]);
     // The player left while it came.
     if (activeGame !== req) return;
-    fetch(`/api/plays/${encodeURIComponent(req.game_id)}`, { method: "POST", credentials: "same-origin" }).catch(() => {});
+    fetch(`api/plays/${encodeURIComponent(req.game_id)}`, { method: "POST", credentials: "same-origin" }).catch(() => {});
     saveSize = saveBytes?.byteLength || 0;
-    worker = new Worker("/core-worker.js", { type: "module" });
+    worker = new Worker(new URL("core-worker.js", import.meta.url), { type: "module" });
     worker.onmessage = async (ev) => {
       const msg = ev.data;
       if (msg.type === "hello") {
@@ -1798,7 +1801,7 @@ function exitGame(errText = "") {
 // What the server keeps for the person who is signed in: settings, shortcuts and the app's files.
 async function bringPersonsFiles() {
   const of = (at) => apiJson(at).catch(() => null);
-  const [files, settings, hotkeys] = await Promise.all([of("/api/files"), of("/api/settings"), of("/api/hotkeys")]);
+  const [files, settings, hotkeys] = await Promise.all([of("api/files"), of("api/settings"), of("api/hotkeys")]);
   const give = (text, to) => {
     const bytes = writeUtf8(text);
     to(bytes.ptr, bytes.len);
@@ -1819,9 +1822,9 @@ async function bootFrontend() {
   }
   started = true;
   // It is made ready while it comes, and the browser keeps what it made.
-  const res = await fetch("/emuserver_web.wasm", { credentials: "same-origin" });
+  const res = await fetch("emuserver_web.wasm", { credentials: "same-origin" });
   if (!res.ok) throw new Error("Failed to load emuserver_web.wasm");
-  const whole = async () => WebAssembly.instantiate(await (await fetch("/emuserver_web.wasm")).arrayBuffer(), {});
+  const whole = async () => WebAssembly.instantiate(await (await fetch("emuserver_web.wasm")).arrayBuffer(), {});
   const { instance } = await WebAssembly.instantiateStreaming(res, {}).catch(whole);
   ui = instance.exports;
   uiMemory = ui.memory;
@@ -1851,7 +1854,7 @@ loginForm.addEventListener("submit", async (e) => {
   e.preventDefault();
   loginError.textContent = "";
   try {
-    const res = await fetch("/api/auth/login", {
+    const res = await fetch("api/auth/login", {
       method: "POST",
       credentials: "same-origin",
       headers: { "Content-Type": "application/json" },
@@ -1885,7 +1888,7 @@ window.__emuserver = {
       if (m) {
         const key = decodeURIComponent(m[1]).trim();
         history.replaceState(null, "", window.location.pathname + window.location.search);
-        const loginRes = await fetch("/api/auth/login", {
+        const loginRes = await fetch("api/auth/login", {
           method: "POST",
           credentials: "same-origin",
           headers: { "Content-Type": "application/json" },
@@ -1898,7 +1901,7 @@ window.__emuserver = {
         loginError.textContent = "Pairing key is invalid or expired.";
       }
     }
-    const me = await fetch("/api/me", { credentials: "same-origin" }).then((r) => r.json());
+    const me = await fetch("api/me", { credentials: "same-origin" }).then((r) => r.json());
     if (me.authenticated) await bootFrontend();
     else showLogin();
   } catch {
