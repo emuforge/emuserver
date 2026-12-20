@@ -38,8 +38,8 @@ class Scene:
         self.page.route("**/api/server/info", self.as_installed)
 
     def as_installed(self, route):
-        answer = route.fetch()
-        route.fulfill(response=answer, body=answer.text().replace(str(self.server.roms), "/roms"))
+        said = self.server.ask("/api/server/info", raw=True).decode()
+        route.fulfill(body=said.replace(str(self.server.roms), "/roms"), content_type="application/json")
 
     def sign_in(self):
         self.window.open(f"#key={self.server.key}")
