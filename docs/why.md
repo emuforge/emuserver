@@ -5,8 +5,9 @@ be put where it belongs, and is there for all of them.
 
 ## Made for browsers from the start
 
-Every emuforge emulator is one core in Rust, and the same core is built for Linux, Windows, macOS, Android, iOS and
-WebAssembly. A browser is one of the places that each release is built for, on the same day as the others.
+An emuforge emulator is one core in Rust, and the same core is built for Linux, Windows, macOS, Android, iOS and
+WebAssembly. A browser is one of the places that a release is built for, on the same day as the others. The N64
+and the Xbox are not there yet, and play in the app.
 
 Performance is a top priority, as many people play on small computers. A core that is made faster is faster in the
 browser too.

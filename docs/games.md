@@ -8,7 +8,7 @@ The games are only read. emuserver does not rename, move, change or upload them.
 
 ## New games
 
-Choose **Settings → Library → Rescan**, or start the container again. More folders are added in
+Choose **Settings → Library → Rescan All Folders**, or start the container again. More folders are added in
 **Settings → Server**, if they are in the container.
 
 ## Names, texts and pictures

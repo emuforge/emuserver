@@ -128,10 +128,48 @@ jobs:
           docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<< "$TOKEN"
           docker push "$IMAGE:$ARCH-$LABEL"
 
+  # The pictures and the demo that emuforge.org has, from the package that is released.
+  media:
+    name: Pictures and demo
+    needs: [label, package]
+    if: needs.label.outputs.stable == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: emuserver
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emuforge/homebrew
+          path: homebrew
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-x86_64
+          path: dist
+      - name: A browser and a screen
+        run: |
+          sudo apt-get -o Acquire::Retries=5 update -qq
+          sudo apt-get -o Acquire::Retries=5 install -y -qq xvfb libnss3-tools imagemagick python3-pil python3-pip unzip libasound2t64 libudev1 fonts-noto-core
+          pip install --break-system-packages --quiet playwright==1.62.0
+          python3 -m playwright install --with-deps chromium
+      - name: Pictures and demo
+        run: emuserver/tools/release-media.sh dist/emuserver-x86_64-linux.tar.gz media
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: media
+          path: media/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
   publish:
     name: Publish
-    needs: [label, test, package]
-    if: github.event_name == 'push'
+    needs: [label, test, package, media]
+    # There are pictures of a stable release only, and it is not published without them.
+    if: >-
+      !cancelled() && github.event_name == 'push' && needs.test.result == 'success' && needs.package.result == 'success'
+      && (needs.media.result == 'success' || needs.label.outputs.stable != 'true')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -146,10 +184,16 @@ jobs:
           pattern: dist-*
           path: dist
           merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.label.outputs.stable == 'true'
+        with:
+          name: media
+          path: media
       - name: Sums
         working-directory: dist
         run: |
           for file in emuserver-*.tar.gz; do mv -- "$file" "emuserver-$LABEL-${file#emuserver-}"; done
+          if [[ -d ../media ]]; then cp ../media/*.tar.gz .; fi
           sha256sum -- * > SHA256SUMS
           sha256sum --check --strict SHA256SUMS
       - name: Notes
