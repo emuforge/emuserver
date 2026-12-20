@@ -128,6 +128,12 @@ impl StreamScreenHost {
     /// Encode CPU pixels if the core wrote into `map_pixels` during `present()`.
     fn flush_cpu(&mut self) -> Option<(u32, u32)> {
         let (w, h) = self.last_cpu_size?;
+        // Skip tiny blank-VI placeholders (e.g. N64's 4x3 black frame while VI is off during boot)
+        // so hardware encoders (VA-API minimum 32x32) are not torn down or downgraded to CPU.
+        if w < 32 || h < 32 {
+            self.last_cpu_size = None;
+            return None;
+        }
         self.used_dmabuf = false;
         let stride = w as usize * 4;
         if self.capture.push_host(&self.cpu_pixels, stride, w, h, true, Damage::Area(1.0)) {
