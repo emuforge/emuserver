@@ -5,6 +5,7 @@
 import { GamePicture } from "./game-picture.js";
 import { InterfacePicture, realGpu } from "./interface-picture.js";
 import { fetchCore, fetchRomCached, getCacheStats, clearAllCaches } from "./cache.js";
+import { StreamWorker } from "./stream-client.js";
 
 const loginOverlay = document.getElementById("login-overlay");
 const loginForm = document.getElementById("login-form");
@@ -50,6 +51,18 @@ const feCanvas = document.getElementById("frontend-canvas");
 let onGpu = null;
 let onCpu = null;
 const gameCanvas = document.getElementById("game-canvas");
+const streamFrame = document.getElementById("stream-frame");
+const streamDock = document.getElementById("stream-dock");
+const streamModeBtn = document.getElementById("stream-mode-btn");
+const streamMpBtn = document.getElementById("stream-mp-btn");
+const streamRoomsBtn = document.getElementById("stream-rooms-btn");
+const streamRoomsPanel = document.getElementById("stream-rooms-panel");
+const streamRoomsList = document.getElementById("stream-rooms-list");
+const streamHud = document.getElementById("stream-hud");
+const streamStatus = document.getElementById("stream-status");
+const streamHudMenu = document.getElementById("stream-hud-menu");
+const streamHudMp = document.getElementById("stream-hud-mp");
+const streamHudInvite = document.getElementById("stream-hud-invite");
 const touchCanvas = document.getElementById("touch-canvas");
 const touchCtx = touchCanvas.getContext("2d");
 let gamePicture = null;
@@ -155,8 +168,14 @@ let lastCreatedBrowserUrl = null;
 let lastCreatedKeyName = null;
 let lastCreatedKeyProfile = null;
 let coresById = new Map();
+let wasmCoresById = new Map();
 let gamesById = new Map();
 let lastPadSig = "";
+let streamCaps = { streaming_available: false, native_cores: [], default_stream_systems: ["xbox", "n64"], gpu_available: false };
+let streamMode = localStorage.getItem("emuserver_stream_mode") || "auto"; // "auto" | "stream" | "local"
+let streamMultiplayer = localStorage.getItem("emuserver_stream_mp") === "true";
+let liveStreams = [];
+let activeStream = null;
 
 const BTN = {
   Up: 0, Down: 1, Left: 2, Right: 3,
@@ -407,9 +426,26 @@ async function refreshServerInfo() {
 
 async function refreshLibrary() {
   // What is coming is asked first: what came meanwhile is in the list.
-  const coming = await apiJson("api/cores/coming");
-  const [ready, games] = await Promise.all([apiJson("api/cores"), apiJson("api/games")]);
+  const [coming, ready, games, caps, streams] = await Promise.all([
+    apiJson("api/cores/coming"),
+    apiJson("api/cores"),
+    apiJson("api/games"),
+    apiJson("api/streams/capabilities").catch(() => null),
+    apiJson("api/streams").catch(() => []),
+  ]);
+  if (caps) streamCaps = caps;
+  if (Array.isArray(streams)) liveStreams = streams;
+  wasmCoresById = new Map(ready.map((c) => [c.id, c]));
   const cores = [...coming.map((id) => ({ id, coming: true })), ...ready];
+  const seen = new Set(cores.map((c) => c.id));
+  if (streamCaps.streaming_available) {
+    for (const id of streamCaps.native_cores || []) {
+      if (!seen.has(id)) {
+        seen.add(id);
+        cores.push({ id, version: "stream", stream: true });
+      }
+    }
+  }
   coresById = new Map(cores.map((c) => [c.id, c]));
   gamesById = new Map(games.map((g) => [g.id, g]));
   const cBuf = writeUtf8(JSON.stringify([...coresById.values()]));
@@ -418,8 +454,134 @@ async function refreshLibrary() {
   const gBuf = writeUtf8(JSON.stringify(games));
   ui.ef_set_games(gBuf.ptr, gBuf.len);
   gBuf.free();
+  updateStreamDock();
   await refreshServerInfo();
   requestDraw();
+}
+
+function updateStreamDock() {
+  if (!streamCaps.streaming_available || activeGame) {
+    streamDock.classList.add("hidden");
+    streamRoomsPanel.classList.add("hidden");
+    return;
+  }
+  streamDock.classList.remove("hidden");
+  const modeLabel = streamMode === "stream" ? "Mode: Stream" : streamMode === "local" ? "Mode: Local" : "Mode: Auto";
+  streamModeBtn.textContent = modeLabel;
+  streamModeBtn.classList.toggle("on", streamMode === "stream");
+  streamMpBtn.textContent = streamMultiplayer ? "Multiplayer" : "Solo";
+  streamMpBtn.classList.toggle("on", streamMultiplayer);
+  streamRoomsBtn.textContent = `Live (${liveStreams.length})`;
+  streamRoomsBtn.classList.toggle("on", liveStreams.length > 0);
+  renderLiveRooms();
+}
+
+function renderLiveRooms() {
+  if (!liveStreams.length) {
+    streamRoomsList.innerHTML = '<div style="color:#96a2b8;font-size:12px;">No live multiplayer sessions right now. Toggle Multiplayer before starting a game, or use Invite inside a solo session.</div>';
+    return;
+  }
+  streamRoomsList.innerHTML = "";
+  for (const s of liveStreams) {
+    const row = document.createElement("div");
+    row.className = "room-row";
+    const meta = document.createElement("div");
+    meta.className = "room-meta";
+    const title = document.createElement("div");
+    title.className = "room-title";
+    title.textContent = s.title || s.game_id;
+    const sub = document.createElement("div");
+    sub.className = "room-sub";
+    sub.textContent = `${s.host_profile_name} · ${s.system.toUpperCase()} · ${s.encoder} ${s.width}x${s.height}`;
+    meta.append(title, sub);
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.textContent = "Join";
+    btn.addEventListener("click", () => {
+      streamRoomsPanel.classList.add("hidden");
+      joinStream(s, null, false);
+    });
+    row.append(meta, btn);
+    streamRoomsList.append(row);
+  }
+}
+
+streamModeBtn?.addEventListener("click", () => {
+  streamMode = streamMode === "auto" ? "stream" : streamMode === "stream" ? "local" : "auto";
+  localStorage.setItem("emuserver_stream_mode", streamMode);
+  updateStreamDock();
+});
+
+streamMpBtn?.addEventListener("click", () => {
+  streamMultiplayer = !streamMultiplayer;
+  localStorage.setItem("emuserver_stream_mp", String(streamMultiplayer));
+  updateStreamDock();
+});
+
+streamRoomsBtn?.addEventListener("click", () => {
+  streamRoomsPanel.classList.toggle("hidden");
+  if (!streamRoomsPanel.classList.contains("hidden")) {
+    apiJson("api/streams").then((list) => {
+      if (Array.isArray(list)) liveStreams = list;
+      updateStreamDock();
+    }).catch(() => {});
+  }
+});
+
+streamHudMenu?.addEventListener("click", () => {
+  if (activeGame) setPaused(!isPaused);
+});
+
+streamHudMp?.addEventListener("click", async () => {
+  if (!activeStream || !activeStream.isHost) return;
+  const next = !activeStream.multiplayer;
+  try {
+    const updated = await apiJson(`api/streams/${encodeURIComponent(activeStream.id)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ multiplayer: next }),
+    });
+    activeStream.multiplayer = Boolean(updated.multiplayer);
+    updateStreamHud();
+    toast(activeStream.multiplayer ? "Listed in Live Rooms" : "Unlisted (Solo)");
+  } catch (e) {
+    toast(String(e.message || e));
+  }
+});
+
+streamHudInvite?.addEventListener("click", async () => {
+  if (!activeStream || !activeStream.isHost) return;
+  try {
+    const res = await apiJson(`api/streams/${encodeURIComponent(activeStream.id)}/invite`, {
+      method: "POST",
+    });
+    const url = new URL(window.location.href);
+    url.searchParams.set("join", activeStream.id);
+    url.searchParams.set("invite", res.token);
+    await navigator.clipboard?.writeText(url.href).catch(() => {});
+    toast("Invite link copied!");
+  } catch (e) {
+    toast(String(e.message || e));
+  }
+});
+
+function updateStreamHud(status = null) {
+  if (!activeStream) {
+    streamHud.classList.add("hidden");
+    return;
+  }
+  streamHud.classList.remove("hidden");
+  if (status) {
+    const zc = status.zero_copy ? " 0-copy" : "";
+    streamStatus.textContent = `${status.encoder || activeStream.encoder}${zc} · ${status.width}x${status.height}`;
+  } else {
+    const zc = activeStream.zero_copy ? " 0-copy" : "";
+    streamStatus.textContent = `${activeStream.encoder}${zc} · ${activeStream.width}x${activeStream.height}`;
+  }
+  streamHudMp.classList.toggle("hidden", !activeStream.isHost);
+  streamHudInvite.classList.toggle("hidden", !activeStream.isHost);
+  streamHudMp.textContent = activeStream.multiplayer ? "Multiplayer" : "Solo";
+  streamHudMp.classList.toggle("on", Boolean(activeStream.multiplayer));
 }
 
 // --- What happens on the server, as it does, and what the frontend asks of its metadata worker ---
@@ -449,6 +611,15 @@ function connectEvents() {
   events.addEventListener("library", () => {
     clearTimeout(libraryTimer);
     libraryTimer = setTimeout(() => refreshLibrary().catch(() => {}), 100);
+  });
+  events.addEventListener("sessions", (e) => {
+    try {
+      const list = JSON.parse(e.data);
+      if (Array.isArray(list)) {
+        liveStreams = list;
+        updateStreamDock();
+      }
+    } catch {}
   });
   events.onerror = () => {
     // The browser connects again by itself, unless the server refused.
@@ -1072,7 +1243,10 @@ function setPaused(next) {
     const opening = writeUtf8(JSON.stringify({
       slot: activeStateSlot,
       save: saveSize,
-      size: [gamePicture.last?.width || 0, gamePicture.last?.height || 0],
+      size: [
+        gamePicture.last?.width || worker?.lastShape?.width || activeStream?.width || 0,
+        gamePicture.last?.height || worker?.lastShape?.height || activeStream?.height || 0,
+      ],
     }));
     ui.ef_menu_open(opening.ptr, opening.len);
     opening.free();
@@ -1832,6 +2006,150 @@ function showInTab(game) {
   pageIcon.href = game ? iconOf(game.emulator_id) : ownPage.icon;
 }
 
+function shouldStreamGame(req) {
+  if (!streamCaps.streaming_available) return false;
+  const nativeSet = new Set(streamCaps.native_cores || []);
+  if (!nativeSet.has(req.emulator_id)) return false;
+  const hasWasm = wasmCoresById.has(req.emulator_id);
+  const defaultStream = new Set(streamCaps.default_stream_systems || ["xbox", "n64"]);
+  if (streamMultiplayer) return true;
+  if (streamMode === "stream") return true;
+  if (streamMode === "local" && hasWasm) return false;
+  return !hasWasm || defaultStream.has(req.system);
+}
+
+async function startStreamedGame(req) {
+  streamDock.classList.add("hidden");
+  streamRoomsPanel.classList.add("hidden");
+  setLoading({
+    title: req.title,
+    system: req.system,
+    emulator_id: req.emulator_id,
+    phase: "Starting server stream...",
+    progress: 0.25,
+    detail: streamCaps.gpu_available ? "Zero-copy GPU pipeline" : "CPU stream pipeline",
+  });
+  const coming = new AbortController();
+  stopLoading = () => coming.abort();
+  try {
+    const res = await fetch("api/streams", {
+      method: "POST",
+      credentials: "same-origin",
+      signal: coming.signal,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        game_id: req.game_id,
+        multiplayer: streamMultiplayer,
+      }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.error || `Stream launch failed (${res.status})`);
+    }
+    const summary = await res.json();
+    if (activeGame !== req) {
+      fetch(`api/streams/${encodeURIComponent(summary.id)}`, { method: "DELETE", credentials: "same-origin" }).catch(() => {});
+      return;
+    }
+    fetch(`api/plays/${encodeURIComponent(req.game_id)}`, { method: "POST", credentials: "same-origin" }).catch(() => {});
+    attachStreamSession(req, summary, null, true);
+  } catch (e) {
+    if (activeGame !== req) return;
+    exitGame(String(e.message || e));
+  }
+}
+
+async function joinStream(summary, invite = null, isHost = false) {
+  const req = {
+    game_id: summary.game_id || summary.id,
+    title: summary.title || "Live Stream",
+    system: summary.system || "xbox",
+    emulator_id: summary.emulator_id || "xbemu",
+  };
+  activeGame = req;
+  showInTab(req);
+  coreAspect = 0;
+  squareAspect = 0;
+  coreHello = null;
+  lastInputs = [];
+  keyHeld.clear();
+  isPaused = false;
+  fastForward = false;
+  streamDock.classList.add("hidden");
+  streamRoomsPanel.classList.add("hidden");
+  setLoading({
+    title: req.title,
+    system: req.system,
+    emulator_id: req.emulator_id,
+    phase: "Joining live stream...",
+    progress: 0.5,
+    detail: summary.host_profile_name ? `Hosted by ${summary.host_profile_name}` : "",
+  });
+  attachStreamSession(req, summary, invite, isHost);
+}
+
+function attachStreamSession(req, summary, invite, isHost) {
+  activeStream = { ...summary, isHost, invite };
+  updateStreamHud();
+  const sw = new StreamWorker(summary, {
+    frameEl: streamFrame,
+    invite,
+    isHost,
+    onStatus(status) {
+      if (status.shape > 0) coreAspect = status.shape;
+      updateStreamHud(status);
+    },
+    onKeyBridge(kind, ev) {
+      const synth = new KeyboardEvent(kind, {
+        code: ev.code,
+        key: ev.key,
+        altKey: ev.altKey,
+        ctrlKey: ev.ctrlKey,
+        shiftKey: ev.shiftKey,
+        metaKey: ev.metaKey,
+        repeat: ev.repeat,
+        bubbles: true,
+        cancelable: true,
+      });
+      window.dispatchEvent(synth);
+    },
+  });
+  worker = sw;
+  sw.onmessage = (ev) => {
+    const msg = ev.data;
+    if (msg.type === "hello") {
+      coreHello = msg.hello;
+      const comes = writeUtf8(JSON.stringify({ hello: msg.hello, id: req.game_id, title: req.title, system: req.system }));
+      const chosen = readOutJson(ui.ef_game_comes(comes.ptr, comes.len)) || {};
+      comes.free();
+      if (chosen.error) return exitGame(chosen.error);
+      for (const [id, value] of Object.entries(chosen.page || {})) if (id !== "fullscreen") applyAppSetting(id, value);
+      sw.postMessage({ type: "start", coreSettings: isHost ? chosen.core : {} });
+    } else if (msg.type === "ready") {
+      const runs = writeUtf8(JSON.stringify({
+        id: msg.info.id || req.game_id,
+        title: req.title,
+        frame_rate: msg.fps,
+        changes_discs: Boolean(msg.info.changes_discs),
+        info: msg.info,
+      }));
+      squareAspect = msg.info.square || 0;
+      ui.ef_game_runs(runs.ptr, runs.len);
+      runs.free();
+      setLoading(null);
+      gameCanvas.classList.add("hidden");
+      feCanvas.classList.add("hidden");
+      streamFrame.classList.remove("hidden");
+      syncTouchOverlay(true);
+    } else if (msg.type === "toast") {
+      if (isPaused) menuTold(msg.text);
+      else toast(msg.text);
+    } else if (msg.type === "error") {
+      exitGame(msg.message);
+    }
+  };
+}
+
 async function startGame(req) {
   // What is saved from here on is one save, however often it is written.
   playSession = Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, "0")).join("");
@@ -1844,6 +2162,12 @@ async function startGame(req) {
   keyHeld.clear();
   isPaused = false;
   fastForward = false;
+
+  if (shouldStreamGame(req)) {
+    return startStreamedGame(req);
+  }
+  streamDock.classList.add("hidden");
+  streamRoomsPanel.classList.add("hidden");
 
   // The core, the game and its save come at once. How far it is, is how much of them is there.
   const parts = new Map();
@@ -1987,6 +2311,9 @@ function exitGame(errText = "") {
     gainNode = null;
   }
   activeGame = null;
+  activeStream = null;
+  updateStreamHud();
+  streamFrame.classList.add("hidden");
   showInTab(null);
   isPaused = false;
   isLoading = false;
@@ -2006,6 +2333,7 @@ function exitGame(errText = "") {
     eb.free();
     requestDraw();
   }
+  updateStreamDock();
   feCanvas.focus();
 }
 
@@ -2059,6 +2387,16 @@ async function bootFrontend() {
   hideLogin();
   requestDraw();
   loop();
+
+  // Support joining a live session via invite link (`?join=<id>&invite=<token>`).
+  const params = new URLSearchParams(window.location.search);
+  const joinId = params.get("join");
+  const inviteTok = params.get("invite");
+  if (joinId) {
+    history.replaceState(null, "", window.location.pathname);
+    const known = liveStreams.find((s) => s.id === joinId) || { id: joinId, title: "Shared Stream", encoder: "Stream", width: 640, height: 480 };
+    joinStream(known, inviteTok, false);
+  }
 }
 
 loginForm.addEventListener("submit", async (e) => {
