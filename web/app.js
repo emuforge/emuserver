@@ -947,9 +947,25 @@ async function loadSlot(slot) {
 }
 
 function takeScreenshot() {
+  const filename = `${(activeGame?.title || "emuforge").replace(/[^\p{L}\p{N} _-]+/gu, "").trim() || "emuforge"}.png`;
+  if (activeStream) {
+    try {
+      const video = streamFrame?.contentDocument?.querySelector("video");
+      if (!video || !video.videoWidth || !video.videoHeight) return;
+      const c = document.createElement("canvas");
+      c.width = video.videoWidth;
+      c.height = video.videoHeight;
+      c.getContext("2d")?.drawImage(video, 0, 0, c.width, c.height);
+      const a = document.createElement("a");
+      a.download = filename;
+      a.href = c.toDataURL("image/png");
+      a.click();
+    } catch {}
+    return;
+  }
   if (!gamePicture.last) return;
   const a = document.createElement("a");
-  a.download = `${(activeGame?.title || "emuforge").replace(/[^\p{L}\p{N} _-]+/gu, "").trim() || "emuforge"}.png`;
+  a.download = filename;
   a.href = gamePicture.alone().toDataURL("image/png");
   a.click();
 }
@@ -2119,7 +2135,7 @@ function attachStreamSession(req, summary, invite, isHost) {
     const msg = ev.data;
     if (msg.type === "hello") {
       coreHello = msg.hello;
-      const comes = writeUtf8(JSON.stringify({ hello: msg.hello, id: req.game_id, title: req.title, system: req.system }));
+      const comes = writeUtf8(JSON.stringify({ hello: msg.hello, id: req.game_id, title: req.title, system: req.system, streamed: true }));
       const chosen = readOutJson(ui.ef_game_comes(comes.ptr, comes.len)) || {};
       comes.free();
       if (chosen.error) return exitGame(chosen.error);
@@ -2214,7 +2230,7 @@ async function startGame(req) {
       if (msg.type === "hello") {
         // The app's own menu says what the player chose for this game.
         coreHello = msg.hello;
-        const comes = writeUtf8(JSON.stringify({ hello: msg.hello, id: req.game_id, title: req.title, system: req.system }));
+        const comes = writeUtf8(JSON.stringify({ hello: msg.hello, id: req.game_id, title: req.title, system: req.system, streamed: false }));
         const chosen = readOutJson(ui.ef_game_comes(comes.ptr, comes.len)) || {};
         comes.free();
         if (chosen.error) return exitGame(chosen.error);

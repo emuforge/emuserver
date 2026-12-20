@@ -861,11 +861,13 @@ pub extern "C" fn ef_game_comes(ptr: *const u8, len: usize) -> usize {
         id: String,
         title: String,
         system: String,
+        #[serde(default)]
+        streamed: bool,
     }
     let Ok(comes) = serde_json::from_str::<Comes>(read_str(ptr, len)) else { return 0 };
     with_state(|st| {
         let game = Game { id: comes.id, title: comes.title, frame_rate: 60.0, changes_discs: false };
-        let mut running = match Running::new(comes.hello, &game, &comes.system) {
+        let mut running = match Running::new(comes.hello, &game, &comes.system, comes.streamed) {
             Ok(running) => running,
             Err(e) => {
                 st.out_buf = serde_json::json!({ "error": e }).to_string().into_bytes();
