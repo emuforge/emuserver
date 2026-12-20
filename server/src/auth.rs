@@ -4,6 +4,7 @@ use std::path::Path;
 
 use axum::http::{HeaderMap, header};
 use rusqlite::{Connection, params};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 /// Cookie name holding the browser's opaque session token.
@@ -70,6 +71,29 @@ pub fn load_or_create_root_key(data_dir: &Path) -> Result<(String, bool), String
     Ok((key, true))
 }
 
+/// Fine-grained per-profile permissions (extensible groundwork for web-only, app-only,
+/// stream-only / no-download, and multiplayer access controls).
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct Capabilities {
+    pub allow_web: bool,
+    pub allow_app: bool,
+    pub allow_download: bool,
+    pub allow_stream: bool,
+    pub allow_multiplayer: bool,
+}
+
+impl Default for Capabilities {
+    fn default() -> Self {
+        Self {
+            allow_web: true,
+            allow_app: true,
+            allow_download: true,
+            allow_stream: true,
+            allow_multiplayer: true,
+        }
+    }
+}
+
 /// Authenticated caller identity (root key, cookie session, or scoped `efk_` app key).
 #[derive(Clone, Debug)]
 pub struct AuthIdentity {
@@ -79,6 +103,7 @@ pub struct AuthIdentity {
     /// The device key that they came in with, also for a session that one opened.
     pub key_id: Option<String>,
     pub session_token: Option<String>,
+    pub capabilities: Capabilities,
 }
 
 /// Creates a new session row storing only the SHA-256 hash of the returned token.
@@ -140,6 +165,7 @@ pub fn session_identity(conn: &Connection, token: &str, now_secs: i64) -> Option
         is_admin: is_admin != 0,
         key_id,
         session_token: Some(token.to_owned()),
+        capabilities: Capabilities::default(),
     })
 }
 
@@ -184,6 +210,7 @@ pub fn auth_identity(
             is_admin: true,
             key_id: None,
             session_token: None,
+            capabilities: Capabilities::default(),
         });
     }
     if token.starts_with("efk_") {

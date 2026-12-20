@@ -72,6 +72,11 @@ impl Live {
         self.send(Event::default().event("library").data(count.to_string()), |_, _| true);
     }
 
+    /// Broadcasts the current public multiplayer sessions snapshot to all connected front ends.
+    pub fn sessions_changed(&self, sessions_json: &str) {
+        self.send(Event::default().event("sessions").data(sessions_json.to_owned()), |_, _| true);
+    }
+
     /// Cuts off those whose way in is gone.
     pub fn cut(&self, gone: impl Fn(&AuthIdentity) -> bool) {
         self.clients().retain(|_, client| !gone(&client.who));

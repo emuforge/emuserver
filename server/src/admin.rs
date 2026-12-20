@@ -334,6 +334,7 @@ pub fn verify_api_key(
         is_admin,
         key_id: Some(id.to_owned()),
         session_token: None,
+        capabilities: crate::auth::Capabilities::default(),
     })
 }
 

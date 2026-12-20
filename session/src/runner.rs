@@ -88,6 +88,8 @@ pub struct RunnerConfig {
     pub use_cpu: bool,
     pub dump_h264: Option<PathBuf>,
     pub dump_opus: Option<PathBuf>,
+    pub save_in: Option<PathBuf>,
+    pub save_out: Option<PathBuf>,
     pub max_frames: Option<u64>,
 }
 
@@ -321,6 +323,15 @@ pub fn run_session(
         waker,
     )?;
 
+    if let Some(save_in) = &cfg.save_in
+        && let Ok(bytes) = std::fs::read(save_in)
+        && !bytes.is_empty()
+    {
+        if !session.console().load_battery(&bytes) {
+            log::warn!("core did not load staged battery save {}", save_in.display());
+        }
+    }
+
     // Optional raw H.264 dump subscriber (strips Selkies' 12-byte 0x04 wire header to write raw
     // Annex-B H.264 playable directly by ffplay/mpv/ffmpeg).
     let mut dump_rx = cfg.dump_h264.as_ref().map(|_| capture.subscribe());
@@ -452,6 +463,12 @@ pub fn run_session(
                 }
                 SessionCommand::SaveNow { reply } => {
                     session.keep_saves();
+                    if let Some(save_out) = &cfg.save_out
+                        && let Some(bytes) = session.console_ref().battery()
+                        && !bytes.is_empty()
+                    {
+                        let _ = std::fs::write(save_out, bytes);
+                    }
                     let _ = reply.send(Ok(()));
                 }
                 SessionCommand::Quit => {
@@ -601,6 +618,12 @@ pub fn run_session(
         session.console().run(false);
     }
     let _ = session.keep_saves();
+    if let Some(save_out) = &cfg.save_out
+        && let Some(bytes) = session.console_ref().battery()
+        && !bytes.is_empty()
+    {
+        let _ = std::fs::write(save_out, bytes);
+    }
     audio.flush_quiet();
 
     // Drain any final H.264 packets.

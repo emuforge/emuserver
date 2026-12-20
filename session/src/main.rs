@@ -48,6 +48,8 @@ struct Args {
     unix: Option<PathBuf>,
     dump_h264: Option<PathBuf>,
     dump_opus: Option<PathBuf>,
+    save_in: Option<PathBuf>,
+    save_out: Option<PathBuf>,
     frames: Option<u64>,
 }
 
@@ -65,6 +67,8 @@ fn parse_args() -> Result<Args, String> {
     let mut unix = None;
     let mut dump_h264 = None;
     let mut dump_opus = None;
+    let mut save_in = None;
+    let mut save_out = None;
     let mut frames = None;
 
     while let Some(arg) = it.next() {
@@ -92,6 +96,8 @@ fn parse_args() -> Result<Args, String> {
             "--unix" => unix = Some(PathBuf::from(need("--unix")?)),
             "--dump-h264" => dump_h264 = Some(PathBuf::from(need("--dump-h264")?)),
             "--dump-opus" => dump_opus = Some(PathBuf::from(need("--dump-opus")?)),
+            "--save-in" => save_in = Some(PathBuf::from(need("--save-in")?)),
+            "--save-out" => save_out = Some(PathBuf::from(need("--save-out")?)),
             "--frames" => {
                 frames = Some(need("--frames")?.parse().map_err(|_| "invalid --frames")?);
             }
@@ -121,6 +127,8 @@ fn parse_args() -> Result<Args, String> {
         unix,
         dump_h264,
         dump_opus,
+        save_in,
+        save_out,
         frames,
     })
 }
@@ -316,6 +324,8 @@ async fn main() {
         use_cpu: args.use_cpu,
         dump_h264: args.dump_h264.clone(),
         dump_opus: args.dump_opus.clone(),
+        save_in: args.save_in.clone(),
+        save_out: args.save_out.clone(),
         max_frames: args.frames,
     };
 

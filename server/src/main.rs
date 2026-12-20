@@ -6,6 +6,7 @@ mod auth;
 mod live;
 mod saves;
 mod shelf;
+mod streams;
 mod web;
 mod webcores;
 
@@ -18,10 +19,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use axum::Json;
 use axum::Router;
 use axum::body::{Body, Bytes};
+use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
-use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::response::{IntoResponse, Redirect, Response};
+use axum::routing::{get, patch, post};
 use rusqlite::Connection;
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
@@ -56,7 +58,7 @@ const VERSION: &str = match option_env!("EMUSERVER_BUILD") {
 };
 
 struct AppState {
-    db: Mutex<Connection>,
+    db: Arc<Mutex<Connection>>,
     root_key_hash: String,
     data_dir: PathBuf,
     web_cores: Arc<webcores::WebCores>,
@@ -64,9 +66,12 @@ struct AppState {
     saves_dir: PathBuf,
     art_dir: PathBuf,
     web_dir: PathBuf,
+    selkies_web_dir: Option<PathBuf>,
     shelf: shelf::Shelf,
     desk: Arc<Desk>,
     live: Arc<live::Live>,
+    streams: Arc<streams::Streams>,
+    rate_limiter: Arc<streams::RateLimiter>,
 }
 
 impl AppState {
@@ -189,6 +194,10 @@ fn with_isolation_headers(mut resp: Response) -> Response {
         header::HeaderName::from_static("cross-origin-embedder-policy"),
         HeaderValue::from_static("require-corp"),
     );
+    h.insert(
+        header::HeaderName::from_static("cross-origin-resource-policy"),
+        HeaderValue::from_static("same-origin"),
+    );
     resp
 }
 
@@ -208,6 +217,7 @@ async fn api_me(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
             "user": i.profile_name,
             "profile_id": i.profile_id,
             "is_admin": i.is_admin,
+            "capabilities": i.capabilities,
         }))
         .into_response(),
         None => Json(serde_json::json!({
@@ -222,8 +232,23 @@ async fn api_me(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
 
 async fn api_login(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(req): Json<LoginReq>,
 ) -> Response {
+    let bucket = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("local");
+    if !state.rate_limiter.allow(&format!("login:{bucket}"), 20, std::time::Duration::from_secs(60)) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({ "error": "too many login attempts, try again shortly" })),
+        )
+            .into_response();
+    }
     let raw = req.key.trim();
     let cleaned = raw.split('@').next().unwrap_or(raw).trim();
     let candidate_hash = auth::sha256_hex(cleaned.as_bytes());
@@ -577,8 +602,13 @@ async fn api_game_rom(
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers) {
-        return resp;
+    let ident = match check_auth(&state, &headers) {
+        Ok(i) => i,
+        Err(resp) => return resp,
+    };
+    if !ident.capabilities.allow_download {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "ROM download disabled for this profile" })))
+            .into_response();
     }
     let Some(path) = state.shelf.list().file(&id).map(|entry| entry.path.clone()) else {
         return not_found("game not found");
@@ -593,8 +623,13 @@ async fn api_game_files(
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers) {
-        return resp;
+    let ident = match check_auth(&state, &headers) {
+        Ok(i) => i,
+        Err(resp) => return resp,
+    };
+    if !ident.capabilities.allow_download {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "ROM download disabled for this profile" })))
+            .into_response();
     }
     let Some(path) = state.shelf.list().file(&id).map(|entry| entry.path.clone()) else {
         return not_found("game not found");
@@ -621,8 +656,13 @@ async fn api_game_file(
     headers: HeaderMap,
     AxumPath((id, name)): AxumPath<(String, String)>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers) {
-        return resp;
+    let ident = match check_auth(&state, &headers) {
+        Ok(i) => i,
+        Err(resp) => return resp,
+    };
+    if !ident.capabilities.allow_download {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "ROM download disabled for this profile" })))
+            .into_response();
     }
     let list = state.shelf.list();
     let folder = list.file(&id).and_then(|entry| entry.path.parent());
@@ -1449,6 +1489,301 @@ async fn serve_web_file(state: &AppState, req_path: &str, headers: &HeaderMap) -
     state.pages.file(&path, mime_for(&path), headers).await
 }
 
+// --- Server-side game streaming (Selkies + native forge-c cores) ---
+
+#[derive(Deserialize)]
+struct StreamLaunchReq {
+    game_id: String,
+    #[serde(default)]
+    settings: serde_json::Map<String, serde_json::Value>,
+    #[serde(default)]
+    multiplayer: bool,
+    #[serde(default)]
+    use_cpu: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct StreamPatchReq {
+    multiplayer: bool,
+}
+
+#[derive(Deserialize)]
+struct StreamAccessQuery {
+    invite: Option<String>,
+}
+
+async fn api_stream_capabilities(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(resp) = check_auth(&state, &headers) {
+        return resp;
+    }
+    let session_bin = streams::find_session_bin().is_some();
+    let selkies_web = state.selkies_web_dir.is_some();
+    let native_cores = streams::list_available_native_cores(&state.data_dir);
+    let gpu = streams::gpu_available();
+    Json(serde_json::json!({
+        "streaming_available": session_bin && !native_cores.is_empty(),
+        "session_bin": session_bin,
+        "selkies_web": selkies_web,
+        "gpu_available": gpu,
+        "native_cores": native_cores,
+        "default_stream_systems": streams::DEFAULT_STREAM_SYSTEMS,
+    }))
+    .into_response()
+}
+
+async fn api_list_streams(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let ident = match check_auth(&state, &headers) {
+        Ok(i) => i,
+        Err(resp) => return resp,
+    };
+    Json(state.streams.list_visible(&ident.profile_id, ident.is_admin)).into_response()
+}
+
+async fn api_launch_stream(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<StreamLaunchReq>,
+) -> Response {
+    let ident = match check_auth(&state, &headers) {
+        Ok(i) => i,
+        Err(resp) => return resp,
+    };
+    if !ident.capabilities.allow_stream {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "streaming disabled for this profile" })))
+            .into_response();
+    }
+    if req.multiplayer && !ident.capabilities.allow_multiplayer {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "multiplayer disabled for this profile" })))
+            .into_response();
+    }
+    if !state.rate_limiter.allow(
+        &format!("stream:{}", ident.profile_id),
+        10,
+        std::time::Duration::from_secs(60),
+    ) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({ "error": "too many stream launches, try again shortly" })),
+        )
+            .into_response();
+    }
+    let entry = match state.shelf.list().file(&req.game_id).cloned() {
+        Some(e) => e,
+        None => return not_found("game not found"),
+    };
+    let sys = &frontend::SYSTEMS[entry.system];
+    let Some(cat) = frontend::cores::by_folder(sys.folder) else {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "unknown system" })))
+            .into_response();
+    };
+    let key = match save_key(&state, &req.game_id).await {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    let initial_save = {
+        let db = state.db();
+        saves::in_use(&db, &ident.profile_id, &key, "battery")
+            .and_then(|s| saves::bytes(&db, &state.saves_dir, &ident.profile_id, s.id))
+    };
+    let params = streams::LaunchParams {
+        game_id: req.game_id.clone(),
+        save_key: key,
+        game_path: entry.path.clone(),
+        title: entry.name(),
+        system: sys.folder.to_owned(),
+        emulator_id: cat.emulator_id.to_owned(),
+        host_profile_id: ident.profile_id,
+        host_profile_name: ident.profile_name,
+        multiplayer: req.multiplayer,
+        use_cpu: req.use_cpu,
+        settings: req.settings,
+        initial_save,
+        now_secs: now_secs(),
+    };
+    match state.streams.launch(params).await {
+        Ok(summary) => (StatusCode::CREATED, Json(summary)).into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_patch_stream(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<StreamPatchReq>,
+) -> Response {
+    let ident = match check_auth(&state, &headers) {
+        Ok(i) => i,
+        Err(resp) => return resp,
+    };
+    match state.streams.set_multiplayer(&id, &ident.profile_id, ident.is_admin, req.multiplayer) {
+        Ok(summary) => Json(summary).into_response(),
+        Err((code, msg)) => (
+            StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST),
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_stream_invite(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let ident = match check_auth(&state, &headers) {
+        Ok(i) => i,
+        Err(resp) => return resp,
+    };
+    match state.streams.ensure_invite(&id, &ident.profile_id, ident.is_admin) {
+        Ok(token) => Json(serde_json::json!({ "token": token })).into_response(),
+        Err((code, msg)) => (
+            StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST),
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_stream_flush_save(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let ident = match check_auth(&state, &headers) {
+        Ok(i) => i,
+        Err(resp) => return resp,
+    };
+    match state.streams.flush_save(&id, &ident.profile_id, ident.is_admin).await {
+        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err((code, msg)) => (
+            StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY),
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_delete_stream(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let ident = match check_auth(&state, &headers) {
+        Ok(i) => i,
+        Err(resp) => return resp,
+    };
+    match state.streams.stop(&id, &ident.profile_id, ident.is_admin) {
+        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err((code, msg)) => (
+            StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST),
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+    }
+}
+
+fn resolve_stream_socket(
+    state: &AppState,
+    headers: &HeaderMap,
+    id: &str,
+    invite: Option<&str>,
+) -> Result<PathBuf, Response> {
+    let ident = {
+        let db = state.db();
+        auth::auth_identity(&db, &state.root_key_hash, headers, now_secs())
+    };
+    let (profile_id, is_admin) = match &ident {
+        Some(i) => (Some(i.profile_id.as_str()), i.is_admin),
+        None => (None, false),
+    };
+    if ident.is_none() && invite.is_none() {
+        return Err(
+            (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "unauthorized" })))
+                .into_response(),
+        );
+    }
+    state
+        .streams
+        .socket_for(id, profile_id, is_admin, invite)
+        .ok_or_else(|| not_found("stream session not found or access denied"))
+}
+
+async fn api_stream_ws(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<StreamAccessQuery>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let sock = match resolve_stream_socket(&state, &headers, &id, q.invite.as_deref()) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let proto = headers
+        .get(header::SEC_WEBSOCKET_PROTOCOL)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let ws = if let Some(p) = &proto { ws.protocols([p.clone()]) } else { ws };
+    ws.on_upgrade(move |socket| {
+        streams::proxy_unix_ws(socket, sock, "/api/websockets".into(), proto)
+    })
+}
+
+async fn api_stream_game_ws(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<StreamAccessQuery>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let sock = match resolve_stream_socket(&state, &headers, &id, q.invite.as_deref()) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    ws.on_upgrade(move |socket| streams::proxy_unix_ws(socket, sock, "/api/game".into(), None))
+}
+
+async fn api_stream_view_redirect(AxumPath(id): AxumPath<String>) -> Response {
+    Redirect::temporary(&format!("/api/streams/{id}/view/")).into_response()
+}
+
+async fn api_stream_view_index(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<StreamAccessQuery>,
+) -> Response {
+    if let Err(resp) = resolve_stream_socket(&state, &headers, &id, q.invite.as_deref()) {
+        return resp;
+    }
+    let Some(base) = &state.selkies_web_dir else {
+        return not_found("selkies web bundle not installed (build selkies dist/web)");
+    };
+    state.pages.file(&base.join("index.html"), "text/html; charset=utf-8", &headers).await
+}
+
+async fn api_stream_view_asset(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath((id, path)): AxumPath<(String, String)>,
+    Query(q): Query<StreamAccessQuery>,
+) -> Response {
+    if let Err(resp) = resolve_stream_socket(&state, &headers, &id, q.invite.as_deref()) {
+        return resp;
+    }
+    let Some(base) = &state.selkies_web_dir else {
+        return not_found("selkies web bundle not installed");
+    };
+    let target = if path.is_empty() { "index.html" } else { &path };
+    let Some(file) = safe_join(base, target) else {
+        return (StatusCode::BAD_REQUEST, "invalid path").into_response();
+    };
+    state.pages.file(&file, mime_for(&file), &headers).await
+}
+
 fn env_path(name: &str, default: &str) -> PathBuf {
     std::env::var_os(name).map_or_else(|| PathBuf::from(default), PathBuf::from)
 }
@@ -1568,8 +1903,55 @@ async fn main() {
         eprintln!("  root key:  loaded from {}/root_key", data_dir.display());
     }
 
+    let db = Arc::new(Mutex::new(conn));
+    let selkies_web_dir = streams::find_selkies_web_dir(&web_dir);
+    let save_db = Arc::clone(&db);
+    let save_dir_cb = saves_dir.clone();
+    let on_stream_save: streams::SaveCallback = Arc::new(move |profile, game, emu, session, bytes| {
+        let conn = save_db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let new = saves::NewSave {
+            profile,
+            game,
+            kind: "battery",
+            note: "stream",
+            device: "Stream",
+            core: emu,
+            build: VERSION,
+            session,
+            at: now_secs(),
+            use_it: true,
+            replaces: None,
+        };
+        if let Err(e) = saves::keep(&conn, &save_dir_cb, &new, bytes) {
+            eprintln!("[emuserver] failed to persist stream save for {game}: {e}");
+        }
+    });
+    let live_for_streams = Arc::clone(&live);
+    let streams_slot: Arc<Mutex<Option<Arc<streams::Streams>>>> = Arc::new(Mutex::new(None));
+    let streams_slot_cb = Arc::clone(&streams_slot);
+    let on_stream_change: streams::ChangeCallback = Arc::new(move || {
+        let Some(reg) = streams_slot_cb
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        else {
+            return;
+        };
+        if let Ok(json) = serde_json::to_string(&reg.list_multiplayer()) {
+            live_for_streams.sessions_changed(&json);
+        }
+    });
+    let streams_reg = streams::Streams::new(data_dir.clone(), on_stream_save, on_stream_change);
+    *streams_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&streams_reg));
+
+    eprintln!("  streaming: session_bin={}, selkies_web={}, gpu={}",
+        streams::find_session_bin().map_or_else(|| "missing".into(), |p| p.display().to_string()),
+        selkies_web_dir.as_ref().map_or_else(|| "missing".into(), |p| p.display().to_string()),
+        streams::gpu_available(),
+    );
+
     let state = Arc::new(AppState {
-        db: Mutex::new(conn),
+        db,
         root_key_hash,
         data_dir,
         web_cores,
@@ -1577,9 +1959,12 @@ async fn main() {
         saves_dir,
         art_dir,
         web_dir,
+        selkies_web_dir,
         shelf,
         desk: Arc::new(desk),
         live,
+        streams: Arc::clone(&streams_reg),
+        rate_limiter: Arc::new(streams::RateLimiter::default()),
     });
 
     let app = Router::new()
@@ -1615,6 +2000,18 @@ async fn main() {
         .route("/api/server/keys/{id}", axum::routing::delete(api_server_revoke_key))
         .route("/api/events", get(api_events))
         .route("/api/meta/ask", post(api_meta_ask))
+        .route("/api/streams/capabilities", get(api_stream_capabilities))
+        .route("/api/streams", get(api_list_streams).post(api_launch_stream))
+        .route("/api/streams/{id}", patch(api_patch_stream).delete(api_delete_stream))
+        .route("/api/streams/{id}/invite", post(api_stream_invite))
+        .route("/api/streams/{id}/save", post(api_stream_flush_save))
+        .route("/api/streams/{id}/ws", get(api_stream_ws))
+        .route("/api/streams/{id}/game", get(api_stream_game_ws))
+        .route("/api/streams/{id}/view", get(api_stream_view_redirect))
+        .route("/api/streams/{id}/view/", get(api_stream_view_index))
+        .route("/api/streams/{id}/view/api/websockets", get(api_stream_ws))
+        .route("/api/streams/{id}/view/api/websockets/", get(api_stream_ws))
+        .route("/api/streams/{id}/view/{*path}", get(api_stream_view_asset))
         .route("/api/settings", get(api_get_settings).put(api_put_settings))
         .route("/api/files", get(api_get_files).put(api_put_files))
         .route("/api/hotkeys", get(api_get_hotkeys).put(api_put_hotkeys))
@@ -1630,7 +2027,10 @@ async fn main() {
     let listener = tokio::net::TcpListener::bind(bind).await.expect("failed to bind");
     tokio::select! {
         done = async { axum::serve(listener, app).await } => done.expect("server error"),
-        () = told_to_stop() => eprintln!("emuserver stops"),
+        () = told_to_stop() => {
+            eprintln!("emuserver stops");
+            streams_reg.stop_all();
+        }
     }
 }
 
