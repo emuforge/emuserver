@@ -314,6 +314,24 @@ impl Running {
         place_in_bounds(window, bounds, size, shape, integer)
     }
 
+    /// Updates the live controller hint reported by the running core (e.g. PS1 switching to
+    /// DualShock mid-game) and returns `true` if the touch layout changed.
+    pub fn set_controller_hint(&mut self, hint: Option<&str>) -> bool {
+        let next = hint.map(str::to_owned);
+        if self.controller_hint == next {
+            return false;
+        }
+        self.controller_hint = next;
+        if self.touch_layout.follow(self.controller_hint.as_deref()) {
+            self.touch_pad.clear();
+            self.touch_vp = None;
+            self.touch_renderer.invalidate();
+            self.touch_pad.mark_dirty();
+            return true;
+        }
+        false
+    }
+
     /// Handles a multi-touch pointer event (`phase`: 0=Down, 1=Move, 2=Up, 3=Cancel) over the
     /// running game, returning [`TOUCH_*`] flags.
     pub fn touch_event(
@@ -339,7 +357,7 @@ impl Running {
             }
             return 0;
         }
-        let Some(vp) = self.touch_vp.or_else(|| self.sync_touch_vp(window, insets, core, square, false)) else {
+        let Some(vp) = self.sync_touch_vp(window, insets, core, square, false) else {
             return 0;
         };
         match phase {

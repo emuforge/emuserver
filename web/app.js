@@ -284,11 +284,18 @@ function ensureGameCanvasSize() {
   const box = gameCanvas.getBoundingClientRect();
   if (box.width <= 0 || box.height <= 0) return [gameCanvas.width, gameCanvas.height];
   const dpr = window.devicePixelRatio || 1;
-  const w = Math.max(1, Math.round(box.width * dpr));
-  const h = Math.max(1, Math.round(box.height * dpr));
-  if (gameCanvas.width !== w || gameCanvas.height !== h) {
-    gameCanvas.width = w;
-    gameCanvas.height = h;
+  const approxW = box.width * dpr;
+  const approxH = box.height * dpr;
+  // Let GamePicture's ResizeObserver own exact devicePixelContentBoxSize; only initialize
+  // when the canvas has not yet caught up (e.g. immediately after unhiding or rotating).
+  if (
+    gameCanvas.width === 0 ||
+    gameCanvas.height === 0 ||
+    Math.abs(gameCanvas.width - approxW) > 2 ||
+    Math.abs(gameCanvas.height - approxH) > 2
+  ) {
+    gameCanvas.width = Math.max(1, Math.round(approxW));
+    gameCanvas.height = Math.max(1, Math.round(approxH));
   }
   return [gameCanvas.width, gameCanvas.height];
 }
@@ -312,16 +319,22 @@ function syncTouchOverlay(force = false) {
   }
   const wasHidden = touchCanvas.classList.contains("hidden");
   touchCanvas.classList.remove("hidden");
-  if (touchCanvas.width !== upd.w || touchCanvas.height !== upd.h) {
+  const resized = touchCanvas.width !== upd.w || touchCanvas.height !== upd.h;
+  if (resized) {
     touchCanvas.width = upd.w;
     touchCanvas.height = upd.h;
+    if (!upd.full) {
+      // Canvas backing store was cleared by resize; request a clean full redraw.
+      if (!force) syncTouchOverlay(true);
+      return;
+    }
   }
   if (upd.full) {
-    const pixels = new Uint8ClampedArray(uiMemory.buffer, upd.ptr >>> 0, upd.len);
+    const pixels = new Uint8ClampedArray(uiMemory.buffer, upd.ptr >>> 0, upd.len).slice();
     touchCtx.putImageData(new ImageData(pixels, upd.w, upd.h), 0, 0);
   } else if (Array.isArray(upd.regions)) {
     for (const r of upd.regions) {
-      const pixels = new Uint8ClampedArray(uiMemory.buffer, r.ptr >>> 0, r.len);
+      const pixels = new Uint8ClampedArray(uiMemory.buffer, r.ptr >>> 0, r.len).slice();
       touchCtx.putImageData(new ImageData(pixels, r.w, r.h), r.x, r.y);
     }
   }
@@ -1918,6 +1931,14 @@ async function startGame(req) {
         }
         const from = worker;
         requestAnimationFrame(() => from?.postMessage({ type: "shown" }));
+      } else if (msg.type === "controller") {
+        const cb = writeUtf8(msg.controller || "");
+        const changed = ui.ef_game_controller(cb.ptr, cb.len);
+        cb.free();
+        if (changed) {
+          gamePicture?.draw();
+          syncTouchOverlay(true);
+        }
       } else if (msg.type === "sound") {
         audioNode?.port.postMessage({ pcm: msg.pcm }, [msg.pcm]);
       } else if (msg.type === "save") {

@@ -9,6 +9,8 @@ let paused = false;
 let fastForward = false;
 let frameMs = 1000 / 60;
 let lastSaveAt = 0;
+let lastControllerCheckAt = 0;
+let lastController = null;
 
 // What each player holds. A busy page can tell of a press and its end at once, and a game may look at
 // the buttons only every second frame or so: a press lasts for this many frames at least.
@@ -108,6 +110,19 @@ function stepLoop() {
       emitFrame();
 
       const now = performance.now();
+      if (now - lastControllerCheckAt >= 1000) {
+        lastControllerCheckAt = now;
+        try {
+          const info = session.call({ call: "info" }) || {};
+          const ctrl = info.controller ?? null;
+          if (ctrl !== lastController) {
+            lastController = ctrl;
+            self.postMessage({ type: "controller", controller: ctrl });
+          }
+        } catch {
+          // ignore if core does not report controller dynamically
+        }
+      }
       if (now - lastSaveAt > 5000 && session.saveDataDirty()) {
         const save = session.saveData();
         if (save && save.byteLength > 0) {
@@ -161,9 +176,12 @@ self.onmessage = async (ev) => {
       paused = false;
       fastForward = false;
       lastSaveAt = performance.now();
+      lastControllerCheckAt = lastSaveAt;
+      const info = session.call({ call: "info" }) || {};
+      lastController = info.controller ?? null;
       self.postMessage({
         type: "ready",
-        info: session.call({ call: "info" }) || {},
+        info,
         fps,
         soundRate: snd ? snd.rate : 48000,
       });

@@ -983,6 +983,18 @@ pub extern "C" fn ef_game_touch(
     })
 }
 
+/// Updates the live controller hint from the running core (e.g. PS1 DualShock activation).
+/// Returns `1` if the touch layout changed and needs a redraw.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_game_controller(ptr: *const u8, len: usize) -> u32 {
+    let hint = read_str(ptr, len);
+    let hint = (!hint.is_empty()).then_some(hint);
+    with_state(|st| {
+        let Some(running) = st.game.as_mut() else { return 0 };
+        u32::from(running.set_controller_hint(hint))
+    })
+}
+
 /// Clears all held in-game touch fingers (e.g. on pause, tab blur, or exit).
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_game_touch_clear() {
