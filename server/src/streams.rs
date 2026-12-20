@@ -266,8 +266,8 @@ impl Streams {
             .spawn()
             .map_err(|e| format!("spawn {}: {e}", session_bin.display()))?;
 
-        // Wait until `/api/health` responds on the Unix socket (up to 15s for 3D shader warmup).
-        let deadline = Instant::now() + Duration::from_secs(15);
+        // Wait until `/api/health` responds on the Unix socket (up to 30s for cold 3D shader warmup).
+        let deadline = Instant::now() + Duration::from_secs(30);
         let mut health: Option<Value> = None;
         while Instant::now() < deadline {
             if let Ok(Some(status)) = child.try_wait() {
@@ -278,6 +278,7 @@ impl Streams {
             if let Ok((200, body)) = unix_http_request(&socket_path, "GET", "/api/health").await
                 && let Ok(val) = serde_json::from_slice::<Value>(&body)
                 && val.get("ok").and_then(Value::as_bool) == Some(true)
+                && val.get("info").is_some_and(Value::is_object)
             {
                 health = Some(val);
                 break;

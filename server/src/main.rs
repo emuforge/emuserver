@@ -1750,6 +1750,18 @@ async fn api_stream_view_redirect(AxumPath(id): AxumPath<String>) -> Response {
     Redirect::temporary(&format!("/api/streams/{id}/view/")).into_response()
 }
 
+async fn api_stream_view_status(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<StreamAccessQuery>,
+) -> Response {
+    if let Err(resp) = resolve_stream_socket(&state, &headers, &id, q.invite.as_deref()) {
+        return resp;
+    }
+    Json(serde_json::json!({ "mode": "websockets", "websockets": true })).into_response()
+}
+
 async fn api_stream_view_index(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -2009,6 +2021,7 @@ async fn main() {
         .route("/api/streams/{id}/game", get(api_stream_game_ws))
         .route("/api/streams/{id}/view", get(api_stream_view_redirect))
         .route("/api/streams/{id}/view/", get(api_stream_view_index))
+        .route("/api/streams/{id}/view/api/status", get(api_stream_view_status))
         .route("/api/streams/{id}/view/api/websockets", get(api_stream_ws))
         .route("/api/streams/{id}/view/api/websockets/", get(api_stream_ws))
         .route("/api/streams/{id}/view/{*path}", get(api_stream_view_asset))

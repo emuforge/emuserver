@@ -23,6 +23,12 @@ stage=$(mktemp -d)
 trap 'rm -rf "${stage:?}"' EXIT
 mkdir -p "$stage/emuserver/web" dist
 cp "$target/release/emuserver" COPYING README.md "$stage/emuserver/"
+if [[ -f session/target/release/emuserver-session ]]; then
+  cp session/target/release/emuserver-session "$stage/emuserver/"
+fi
+if [[ -f ../selkies/dist/web/index.html ]]; then
+  cp -a ../selkies/dist/web "$stage/emuserver/selkies-web"
+fi
 cp -r web/icons web/*.js web/*.html web/*.webmanifest ../forge/crates/forge-wasm/js/emuforge-wasm.mjs "$stage/emuserver/web/"
 page="$target/wasm32-unknown-unknown/release/emuserver_web.wasm"
 if command -v wasm-opt > /dev/null; then
