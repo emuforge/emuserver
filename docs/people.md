@@ -12,8 +12,10 @@ sees.
 
 ## Keys
 
-A key signs in one device of one profile. **Create Key** asks for whom it is and when it ends, and shows it once, as a QR
-code and as text:
+A key signs in one device of one profile. Choose the person with **Switch** first. Then **Create Key** asks for the
+device's name and for how many days it is good, and shows the key once, as a QR code and as text:
+
+![A key for a phone](pictures/pairing-dark.webp)
 
 - **A browser** opens the link in the QR code, and is signed in.
 - **The app on Android** scans the code, with the camera or from a picture. The code can be saved as a picture to send it

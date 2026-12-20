@@ -31,8 +31,8 @@ docker logs -f emuserver
 
 ## It stutters
 
-- **Sound that crackles, or a slow picture:** the device is too slow for this emulator, or has no GPU. **Settings → About**
-  and the browser's own page about its GPU (`chrome://gpu`) say what it has. The [app](app.md) needs less.
+- **Sound that crackles, or a slow picture:** the device is too slow for this emulator, or the browser does not use its
+  GPU (`chrome://gpu` says so in Chromium). The [app](app.md) needs less.
 - **A disc game that stops for a moment, again and again:** the network is slow. Use `.chd`, which is smaller, or download
   the game into the app's library.
 - **Sound with a long delay:** the page was opened over plain HTTP. Use HTTPS.

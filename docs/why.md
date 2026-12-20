@@ -1,9 +1,7 @@
 # Why it can do this
 
-A server for games usually connects things that others made: emulators from many projects, built for a browser by somebody
-else, behind a page that knows little of them. What such an emulator cannot do, the page cannot add.
-
-emuforge makes every layer itself:
+Between your game folder and a game in a browser there are many layers: a server, a page, menus, pictures, sound, discs, and
+the emulator. emuforge makes every one of them itself:
 
 ```text
   the server        your folders, people, saves, emulators          emuserver
@@ -17,8 +15,7 @@ So what one layer needs of another is put where it belongs, once, and all of the
 ## Discs that start at once
 
 An emulator normally opens a file. Ours ask for bytes, and whoever runs them decides where those come from. That is one
-small interface in forge, and since then a server can stream a disc to any of our emulators on any platform. Nobody could
-add that from outside. [How discs are streamed](discs.md) follows a sector all the way.
+small interface in forge, and with it a server can stream a disc to any of our emulators, on any platform. [How discs are streamed](discs.md) follows a sector all the way.
 
 ## One program for the desktop and the browser
 

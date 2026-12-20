@@ -36,6 +36,8 @@ What you change there is for this game only, and starts a profile for it:
 - **Audio,** where the emulator has more than a volume.
 - **Change Disc** for a PlayStation game with several.
 
+![A console's settings](pictures/console-dark.webp)
+
 **Settings → Core Settings** has the same for a whole console, with named profiles that games can share. Your profiles are
 kept on the server and go with you.
 

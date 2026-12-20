@@ -11,6 +11,8 @@ and:
 - **The others are kept,** each with its date and the device that wrote it.
 - What is written in one time of play is one save, so the list stays short.
 
+![The saves of a game](pictures/saves-dark.webp)
+
 **Settings → Saves** has all of your saves, by game. There you take an older one into use, or delete one. **Game Saves** in
 the menu over a game has that game's, and can export and import them as files.
 

@@ -10,7 +10,7 @@ sends what the game asks for, when it asks, and the game starts at once, in a br
 | PlayStation | `.chd`, `.cue` with its files, `.m3u` | the same |
 | Mega CD | the same | the same |
 | PC Engine CD | the same | the same |
-| Neo Geo CD | the same | the same |
+| Neo Geo CD | `.chd`, `.cue` with its files | the same |
 | Xbox | not in browsers | `.iso`, `.xiso`, `.cci` |
 
 It is one mechanism for all of them. No console has a way of its own, and a new emulator with discs has streaming from its first
@@ -21,10 +21,10 @@ Use `.chd`: it is as small, and made to be read in parts.
 
 ## Why an emulator can do this
 
-Most emulators are given the name of a file, open it, and read it when they like. In a browser there is no such file. So the usual way
-there is to load all of the disc into memory first, which takes minutes and gigabytes.
+An emulator usually is given the name of a file, opens it, and reads it when it likes. In a browser there is no such file, so all of the
+disc would have to be in memory before the game starts.
 
-Our emulators never open a file themselves. There are three layers between a game and its bytes, and all three are ours:
+Our emulators never open a disc themselves. There are three layers between a game and its bytes, and all three are ours:
 
 ```text
   the game          "read sector 24,310"
@@ -129,7 +129,7 @@ answers "read these bytes from here", and all emulators play from there.
 
 ## What it asks of your network
 
-A PlayStation's drive reads 350 KB each second at most, which is 3 Mbit/s, and less with a CHD. The other CD consoles read half of that. Any home
+A PlayStation's drive reads 350 KB each second at most, which is 3 Mbit/s, and less with a CHD. The other CD consoles read no more than that. Any home
 network does that many times over, so after the start you do not see a difference to a local file. An Xbox game reads more, several MB each
 second, and wants a good wireless network or a cable.
 

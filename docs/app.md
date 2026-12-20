@@ -4,9 +4,12 @@ The [emuforge app](https://emuforge.org/frontend/) for Windows, macOS, Linux and
 on the device. Paired with a server, it shows that library too, with the server's pictures, people and saves, and plays
 it with its native emulators. So N64 and Xbox games play there as well.
 
+![The app on a phone, with the server's library](pictures/phone-dark.webp)
+
 ## Pairing
 
-1. On the server, in a browser: **Settings → Server → Create Key**, for a person and a device.
+1. On the server, in a browser: **Settings → Server → Create Key**, with the name of the device
+   ([for another person](people.md#keys), switch to their profile first).
 2. In the app:
    - **On a phone,** scan the QR code with the camera, or open a picture of it.
    - **On a computer,** copy the key's text, and choose **Settings → Server → Pair Server**.
