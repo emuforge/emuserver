@@ -7,18 +7,49 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use forge_app::control::{Control, Itself, Target, shown};
 use forge_app::mirror::{self, Game};
-use forge_app::picture::place_of;
 use forge_app::names::{KeyCode, PadAxis, PadButton, PadRead};
+use forge_app::picture::place_of;
 use forge_app::session::{FarSlot, Owner, ResetHow, Session};
 use forge_app::standalone::{Axis, Controls, Input};
+use forge_app::touch_controls::{
+    DirtyRegion, OverlayUpdate, TouchLayout, TouchOverlayRenderer, TouchPadState, ViewportLayout,
+    canonical_system, compute_viewport_for, console_theme,
+};
 use frontend::controllers::spec_for_system;
 use frontend::core_settings::{ProfileData, parse_setting_now_value};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+/// Bit flags returned by [`Running::touch_event`].
+pub const TOUCH_OPEN_MENU: u32 = 1 << 0;
+pub const TOUCH_INPUT_CHANGED: u32 = 1 << 1;
+pub const TOUCH_LAYOUT_CHANGED: u32 = 1 << 2;
+pub const TOUCH_DISABLED: u32 = 1 << 3;
+
+/// Fits a picture inside optional top-left sub-bounds `[x, y, w, h]` (from `ViewportLayout`),
+/// returning an OpenGL bottom-left `[x, y, w, h]` placement matching `forge-app::place`.
+fn place_in_bounds(
+    window: (u32, u32),
+    bounds: Option<[i32; 4]>,
+    size: (u32, u32),
+    shape: Option<f64>,
+    integer: bool,
+) -> [i32; 4] {
+    let Some(bounds) = bounds else {
+        return place_of(window, size, shape, integer);
+    };
+    let bw = bounds[2].max(1) as u32;
+    let bh = bounds[3].max(1) as u32;
+    let [lx, ly, pw, ph] = place_of((bw, bh), size, shape, integer);
+    let top_y = bounds[1] + (bh as i32 - ly - ph);
+    let bottom_y = window.1 as i32 - top_y - ph;
+    [bounds[0] + lx, bottom_y, pw, ph]
+}
+
 /// The game that is running.
 pub struct Running {
     hello: Value,
+    #[allow(dead_code)]
     system: String,
     session: Session,
     controls: Controls,
@@ -32,6 +63,21 @@ pub struct Running {
     size: (u32, u32),
     slot: usize,
     frame: u64,
+    /// Per-system / per-game on-screen touch controller layout and live multi-touch state.
+    touch_layout: TouchLayout,
+    touch_pad: TouchPadState,
+    touch_vp: Option<ViewportLayout>,
+    touch_renderer: TouchOverlayRenderer,
+    /// Keeps dirty-rect RGBA buffers alive until the next overlay update so JS can read them.
+    touch_regions: Vec<DirtyRegion>,
+    /// Whether the page currently has the touch overlay drawn on screen.
+    touch_shown: bool,
+    /// Whether on-screen touch controls are active (auto-hidden when a physical gamepad is used).
+    using_touch: bool,
+    /// Tracks whether `touch_pad.tapped()` sent a pointer event so its end sends a clean release.
+    touch_tap_active: bool,
+    /// Optional controller hint reported by the core's `info` payload.
+    controller_hint: Option<String>,
     /// What the menu did, for the page to do.
     pub actions: Vec<Value>,
 }
@@ -110,6 +156,7 @@ impl Running {
         let emulator = session.emulator();
         let axes = spec_for_system(system).axes;
         let controls = Controls::new(emulator.name, emulator.buttons, axes);
+        let touch_layout = TouchLayout::default_for(canonical_system(emulator.name));
         Ok(Self {
             hello,
             system: system.to_owned(),
@@ -122,13 +169,28 @@ impl Running {
             size: (0, 0),
             slot: 0,
             frame: 0,
+            touch_layout,
+            touch_pad: TouchPadState::default(),
+            touch_vp: None,
+            touch_renderer: TouchOverlayRenderer::default(),
+            touch_regions: Vec::new(),
+            touch_shown: false,
+            using_touch: false,
+            touch_tap_active: false,
+            controller_hint: None,
             actions: Vec::new(),
         })
     }
 
     /// Takes what the player chose for this game. Gives the values of the core's settings that differ
     /// from its own, and all of the page's.
-    pub fn choose(&mut self, profile: &ProfileData, controls: Option<&str>) -> Value {
+    pub fn choose(
+        &mut self,
+        profile: &ProfileData,
+        controls: Option<&str>,
+        touch: TouchLayout,
+        using_touch: bool,
+    ) -> Value {
         let (mut core, mut page) = (serde_json::Map::new(), serde_json::Map::new());
         for mut now in self.session.settings() {
             let text = profile.settings.get(now.id);
@@ -145,6 +207,12 @@ impl Running {
             }
         }
         self.set_controls_text(controls.unwrap_or_default());
+        self.touch_layout = touch;
+        self.using_touch = using_touch;
+        self.touch_vp = None;
+        self.touch_renderer.invalidate();
+        self.touch_pad.clear();
+        self.touch_pad.mark_dirty();
         json!({ "core": core, "page": page })
     }
 
@@ -155,18 +223,28 @@ impl Running {
             let mapped = std::mem::take(&mut self.mapped);
             self.set_controls_text(&mapped);
         }
+        self.controller_hint = info["controller"].as_str().map(str::to_owned);
+        if let Some(square) = info["square"].as_f64()
+            && square.is_finite()
+            && square > 0.2
+            && square < 5.0
+        {
+            self.touch_layout.fit(square as f32);
+        }
+        self.touch_layout.follow(self.controller_hint.as_deref());
         let values: Vec<_> = (self.session.settings().iter())
             .map(|now| (now.id.to_owned(), shown(now.values, now.value)))
             .collect();
         self.session = mirror::open(&self.hello, game, &values)?;
+        self.touch_vp = None;
+        self.touch_renderer.invalidate();
+        self.touch_pad.mark_dirty();
         self.show_slots();
         Ok(())
     }
 
-    /// Where the game's picture is in the window: its left and bottom edges, and its size. `core` is
-    /// the shape that the core gives it until the player chooses one, and `square` the one with dots
-    /// that are as wide as they are high.
-    pub fn place(&self, window: (u32, u32), size: (u32, u32), core: f64, square: f64) -> [i32; 4] {
+    /// Effective display aspect ratio (matching the app's `aspect` setting, core aspect, or theme).
+    fn aspect_and_integer(&self, core: f64, square: f64) -> (Option<f64>, bool) {
         let settings = self.session.settings();
         let now = |id: &str| settings.iter().find(|s| s.id == id);
         let integer = now("integer_scale").is_some_and(|s| s.value != 0);
@@ -179,7 +257,206 @@ impl Running {
             Some("Console") => Some(square),
             Some(_) => None,
         };
-        place_of(window, size, shape, integer)
+        (shape, integer)
+    }
+
+    /// Whether on-screen touch controls should currently be shown over the game.
+    pub fn touch_visible(&self, menu_open: bool) -> bool {
+        !menu_open && self.touch_layout.enabled && self.using_touch
+    }
+
+    /// Computes and caches the active touch viewport layout when touch controls are visible.
+    fn sync_touch_vp(
+        &mut self,
+        window: (u32, u32),
+        insets: [f32; 4],
+        core: f64,
+        square: f64,
+        menu_open: bool,
+    ) -> Option<ViewportLayout> {
+        let (shape, _) = self.aspect_and_integer(core, square);
+        let aspect = match shape {
+            Some(s) if s.is_finite() && s > 0.2 && s < 5.0 => s as f32,
+            _ => console_theme(&self.touch_layout.system).aspect,
+        };
+        if self.touch_layout.fit(aspect) {
+            self.touch_pad.clear();
+            self.touch_pad.mark_dirty();
+            self.touch_renderer.invalidate();
+        }
+        if !self.touch_visible(menu_open) || window.0 == 0 || window.1 == 0 {
+            self.touch_vp = None;
+            return None;
+        }
+        let vp = compute_viewport_for(window, insets, aspect, &self.touch_layout);
+        if self.touch_vp != Some(vp) {
+            self.touch_vp = Some(vp);
+            self.touch_pad.mark_dirty();
+        }
+        Some(vp)
+    }
+
+    /// Where the game's picture is in the window: its left and bottom edges, and its size. `core` is
+    /// the shape that the core gives it until the player chooses one, and `square` the one with dots
+    /// that are as wide as they are high.
+    pub fn place(
+        &mut self,
+        window: (u32, u32),
+        size: (u32, u32),
+        core: f64,
+        square: f64,
+        insets: [f32; 4],
+        menu_open: bool,
+    ) -> [i32; 4] {
+        let (shape, integer) = self.aspect_and_integer(core, square);
+        let bounds =
+            self.sync_touch_vp(window, insets, core, square, menu_open).and_then(|vp| vp.game_bounds);
+        place_in_bounds(window, bounds, size, shape, integer)
+    }
+
+    /// Handles a multi-touch pointer event (`phase`: 0=Down, 1=Move, 2=Up, 3=Cancel) over the
+    /// running game, returning [`TOUCH_*`] flags.
+    pub fn touch_event(
+        &mut self,
+        phase: u32,
+        id: i32,
+        pos: (f32, f32),
+        window: (u32, u32),
+        insets: [f32; 4],
+        (core, square): (f64, f64),
+    ) -> u32 {
+        if !self.touch_layout.enabled {
+            return TOUCH_DISABLED;
+        }
+        if !self.using_touch {
+            if phase == 0 {
+                self.using_touch = true;
+                self.touch_vp = None;
+                self.touch_renderer.invalidate();
+                self.touch_pad.mark_dirty();
+                let _ = self.sync_touch_vp(window, insets, core, square, false);
+                return TOUCH_LAYOUT_CHANGED;
+            }
+            return 0;
+        }
+        let Some(vp) = self.touch_vp.or_else(|| self.sync_touch_vp(window, insets, core, square, false)) else {
+            return 0;
+        };
+        match phase {
+            0 => {
+                if self.touch_pad.pointer_down(id, pos, &self.touch_layout, &vp) {
+                    self.touch_pad.clear();
+                    TOUCH_OPEN_MENU | TOUCH_INPUT_CHANGED
+                } else {
+                    TOUCH_INPUT_CHANGED
+                }
+            }
+            1 => {
+                self.touch_pad.pointer_move(id, pos, &self.touch_layout, &vp);
+                TOUCH_INPUT_CHANGED
+            }
+            2 => {
+                self.touch_pad.pointer_up(id, &self.touch_layout, &vp);
+                TOUCH_INPUT_CHANGED
+            }
+            _ => {
+                self.touch_pad.clear();
+                TOUCH_INPUT_CHANGED
+            }
+        }
+    }
+
+    /// Clears all held touch fingers (when pausing, switching tabs, or quitting).
+    pub fn clear_touch(&mut self) {
+        self.touch_pad.clear();
+        self.touch_tap_active = false;
+    }
+
+    /// Polls one frame of direct picture taps outside touch controls (DS touchscreen, light guns,
+    /// arcade paddles). Returns `None` when idle so normal frames do zero work.
+    pub fn poll_touch_tap(&mut self, game_size: (u32, u32)) -> Option<Value> {
+        if let Some(((x, y), pressed)) = self.touch_pad.tapped() {
+            self.touch_tap_active = true;
+            let (w, h) = (game_size.0 as f32, game_size.1 as f32);
+            return Some(json!({
+                "dot": [(x * w) as i32, (y * h) as i32],
+                "pressed": pressed,
+            }));
+        }
+        if self.touch_tap_active {
+            self.touch_tap_active = false;
+            return Some(json!({ "dot": null, "pressed": false }));
+        }
+        None
+    }
+
+    /// Computes an incremental or full touch overlay RGBA update for the page's `#touch-canvas`.
+    /// Returns `None` when nothing visually changed.
+    pub fn update_touch_overlay(
+        &mut self,
+        window: (u32, u32),
+        insets: [f32; 4],
+        core: f64,
+        square: f64,
+        menu_open: bool,
+        force: bool,
+    ) -> Option<Value> {
+        let Some(vp) = self.sync_touch_vp(window, insets, core, square, menu_open) else {
+            self.touch_regions.clear();
+            if self.touch_shown || force {
+                self.touch_shown = false;
+                self.touch_renderer.invalidate();
+                return Some(json!({ "visible": false }));
+            }
+            return None;
+        };
+        if force || !self.touch_shown {
+            self.touch_renderer.invalidate();
+            self.touch_pad.mark_dirty();
+        }
+        if !self.touch_pad.take_dirty() && self.touch_shown {
+            return None;
+        }
+        self.touch_regions.clear();
+        match self.touch_renderer.update(&self.touch_layout, &vp, &self.touch_pad) {
+            OverlayUpdate::None => None,
+            OverlayUpdate::Full(rgba, (w, h)) => {
+                self.touch_shown = true;
+                Some(json!({
+                    "visible": true,
+                    "full": true,
+                    "w": w,
+                    "h": h,
+                    "ptr": rgba.as_ptr() as usize,
+                    "len": rgba.len(),
+                }))
+            }
+            OverlayUpdate::Regions(regions) => {
+                self.touch_shown = true;
+                self.touch_regions = regions;
+                let list: Vec<Value> = self
+                    .touch_regions
+                    .iter()
+                    .map(|r| {
+                        json!({
+                            "x": r.x,
+                            "y": r.y,
+                            "w": r.width,
+                            "h": r.height,
+                            "ptr": r.rgba.as_ptr() as usize,
+                            "len": r.rgba.len(),
+                        })
+                    })
+                    .collect();
+                Some(json!({
+                    "visible": true,
+                    "full": false,
+                    "w": vp.window.0,
+                    "h": vp.window.1,
+                    "regions": list,
+                }))
+            }
+        }
     }
 
     pub fn opens(&mut self, with: &Opening) {
@@ -213,16 +490,45 @@ impl Running {
         self.show_slots();
     }
 
-    /// What each player holds: the keyboard is the first one's, with the first gamepad.
-    pub fn players(&self, held: &HeldNow) -> Vec<Input> {
+    /// What each player holds: keyboard + touch controls merge into player 0 alongside gamepads.
+    /// Also returns each player's analog trigger pressures `[L2, R2]`.
+    pub fn players(&mut self, held: &HeldNow) -> Vec<(Input, [f32; 2])> {
+        // Auto-hide touch controls when a physical gamepad is actively pressed, matching Android.
+        let pad_active = held.pads.iter().any(|p| {
+            p.buttons != 0
+                || p.sticks.iter().any(|&v| v.abs() > 0.35)
+                || p.triggers.iter().any(|&v| v > 0.25)
+        });
+        if self.using_touch && pad_active {
+            self.using_touch = false;
+            self.touch_pad.clear();
+            self.touch_vp = None;
+            self.touch_renderer.invalidate();
+            self.act("touch_changed", json!({}));
+        }
+
         let keys: Vec<KeyCode> =
             held.keys.iter().filter_map(|name| Controls::key_named(name)).collect();
-        let mut players: Vec<Input> =
-            held.pads.iter().take(4).map(|pad| self.controls.gamepad(pad)).collect();
+        let mut players: Vec<(Input, [f32; 2])> = held
+            .pads
+            .iter()
+            .take(4)
+            .map(|pad| (self.controls.gamepad(pad), pad.triggers))
+            .collect();
         if players.is_empty() {
-            players.push(Input::default());
+            players.push((Input::default(), [0.0, 0.0]));
         }
-        players[0] = players[0].with(self.controls.keyboard(&keys));
+        players[0].0 = players[0].0.with(self.controls.keyboard(&keys));
+        if self.touch_layout.enabled && self.using_touch {
+            players[0].0 = players[0].0.with(self.controls.gamepad(&self.touch_pad));
+            for (bit, button) in self.session.emulator().buttons.iter().enumerate() {
+                if self.touch_pad.holds(button.name) {
+                    players[0].0.buttons |= 1 << bit;
+                }
+            }
+            players[0].1[0] = players[0].1[0].max(self.touch_pad.pressure(PadButton::LeftTrigger2));
+            players[0].1[1] = players[0].1[1].max(self.touch_pad.pressure(PadButton::RightTrigger2));
+        }
         players
     }
 
@@ -306,6 +612,23 @@ impl Control for Running {
         let defaults = Controls::new(emulator.name, emulator.buttons, self.axes);
         text.clone_into(&mut self.mapped);
         self.controls = defaults.clone().read(text).unwrap_or(defaults);
+    }
+
+    fn set_touch_layout(&mut self, layout: Option<TouchLayout>) {
+        if let Some(mut next) = layout {
+            next.follow(self.controller_hint.as_deref());
+            self.touch_layout = next;
+        } else {
+            let sys = canonical_system(self.session.emulator().name);
+            let mut next = TouchLayout::default_for(sys);
+            next.follow(self.controller_hint.as_deref());
+            self.touch_layout = next;
+        }
+        self.touch_vp = None;
+        self.touch_renderer.invalidate();
+        self.touch_pad.clear();
+        self.touch_pad.mark_dirty();
+        self.act("touch_changed", json!({}));
     }
 
     fn save_data(&self) -> Option<&[u8]> {

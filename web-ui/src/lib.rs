@@ -21,7 +21,8 @@ use forge_app::shell::{
     Button, DisplayMetrics, DragPhase, Ended, GameMenu, Held, InputSource, MenuFlow, PadSnapshot,
     Point, Touch, Touched, View,
 };
-use frontend::core_settings::resolve_launch_controls;
+use forge_app::touch_controls::canonical_system;
+use frontend::core_settings::{resolve_launch_controls, resolve_launch_touch};
 use frontend::draw::{Canvas, Text};
 use frontend::front::Front;
 use frontend::game_menu::InGame;
@@ -873,9 +874,12 @@ pub extern "C" fn ef_game_comes(ptr: *const u8, len: usize) -> usize {
         };
         let menu = st.front.home.in_game();
         let profile = menu.profile_of(&running);
-        let data = Path::new(KEPT).join(running.session().emulator().name);
+        let emu_name = running.session().emulator().name;
+        let data = Path::new(KEPT).join(emu_name);
         let controls = resolve_launch_controls(&profile, Some(&data));
-        let chosen = running.choose(&profile, controls.as_deref());
+        let touch = resolve_launch_touch(&profile, Path::new(KEPT), canonical_system(emu_name));
+        let using_touch = st.touch || st.front.settings.mobile_mode;
+        let chosen = running.choose(&profile, controls.as_deref(), touch, using_touch);
         st.out_buf = chosen.to_string().into_bytes();
         st.game = Some(running);
         st.out_buf.len()
@@ -908,14 +912,18 @@ pub extern "C" fn ef_game_runs(ptr: *const u8, len: usize) {
     });
 }
 
-/// What each player holds, from the keys and gamepads that are held: `[[buttons, [axes]], ...]`.
+/// What each player holds, from the keys, touch controls, and gamepads:
+/// `[[buttons, [axes], [lt, rt]], ...]`.
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_game_input(ptr: *const u8, len: usize) -> usize {
     let Ok(held) = serde_json::from_str(read_str(ptr, len)) else { return 0 };
     with_state(|st| {
-        let Some(running) = &st.game else { return 0 };
-        let players: Vec<_> =
-            running.players(&held).iter().map(|input| (input.buttons, input.axes)).collect();
+        let Some(running) = st.game.as_mut() else { return 0 };
+        let players: Vec<_> = running
+            .players(&held)
+            .into_iter()
+            .map(|(input, triggers)| (input.buttons, input.axes, triggers))
+            .collect();
         st.out_buf = serde_json::to_vec(&players).unwrap_or_default();
         st.out_buf.len()
     })
@@ -942,9 +950,88 @@ pub extern "C" fn ef_game_place(
     square: f64,
 ) -> usize {
     with_state(|st| {
-        let Some(running) = &st.game else { return 0 };
-        let place = running.place((window_width, window_height), (width, height), core, square);
+        let (insets, menu_open) = (st.insets, st.menu_open);
+        let Some(running) = st.game.as_mut() else { return 0 };
+        let place =
+            running.place((window_width, window_height), (width, height), core, square, insets, menu_open);
         st.out_buf = place.iter().flat_map(|at| at.to_le_bytes()).collect();
+        st.out_buf.len()
+    })
+}
+
+/// Delivers a multi-touch pointer event (`phase`: 0=Down, 1=Move, 2=Up, 3=Cancel) to the in-game
+/// touch controller overlay. Returns a bitmask:
+/// `1` = open pause menu, `2` = inputs changed, `4` = overlay/layout changed, `8` = touch disabled.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_game_touch(
+    phase: u32,
+    id: i32,
+    x: f32,
+    y: f32,
+    window_width: u32,
+    window_height: u32,
+    core: f64,
+    square: f64,
+) -> u32 {
+    with_state(|st| {
+        if st.menu_open || st.loading.is_some() {
+            return 0;
+        }
+        let insets = st.insets;
+        let Some(running) = st.game.as_mut() else { return 0 };
+        running.touch_event(phase, id, (x, y), (window_width, window_height), insets, (core, square))
+    })
+}
+
+/// Clears all held in-game touch fingers (e.g. on pause, tab blur, or exit).
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_game_touch_clear() {
+    with_state(|st| {
+        if let Some(running) = st.game.as_mut() {
+            running.clear_touch();
+        }
+    });
+}
+
+/// Polls one frame of direct picture taps outside touch controls (DS touch, light guns, paddles).
+/// Returns JSON `{"dot": [x, y] | null, "pressed": bool}` or `0` when idle.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_game_touch_tap(game_width: u32, game_height: u32) -> usize {
+    with_state(|st| {
+        if st.menu_open || st.loading.is_some() {
+            return 0;
+        }
+        let Some(running) = st.game.as_mut() else { return 0 };
+        let Some(val) = running.poll_touch_tap((game_width, game_height)) else { return 0 };
+        st.out_buf = val.to_string().into_bytes();
+        st.out_buf.len()
+    })
+}
+
+/// Returns JSON describing any needed full or dirty-rect update for `#touch-canvas`, or `0` when
+/// nothing visually changed.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_touch_overlay(
+    window_width: u32,
+    window_height: u32,
+    core: f64,
+    square: f64,
+    force: u32,
+) -> usize {
+    with_state(|st| {
+        let (insets, menu_open) = (st.insets, st.menu_open);
+        let Some(running) = st.game.as_mut() else { return 0 };
+        let Some(val) = running.update_touch_overlay(
+            (window_width, window_height),
+            insets,
+            core,
+            square,
+            menu_open,
+            force != 0,
+        ) else {
+            return 0;
+        };
+        st.out_buf = val.to_string().into_bytes();
         st.out_buf.len()
     })
 }
@@ -956,6 +1043,7 @@ pub extern "C" fn ef_menu_open(ptr: *const u8, len: usize) {
     with_state(|st| {
         st.cancel_touch();
         let Some(running) = st.game.as_mut() else { return };
+        running.clear_touch();
         running.opens(&opening);
         let menu = st.front.home.in_game();
         menu.open(running);
@@ -969,6 +1057,9 @@ pub extern "C" fn ef_menu_open(ptr: *const u8, len: usize) {
 pub extern "C" fn ef_menu_close() {
     with_state(|st| {
         st.cancel_touch();
+        if let Some(running) = st.game.as_mut() {
+            running.clear_touch();
+        }
         st.menu_open = false;
     });
 }

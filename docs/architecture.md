@@ -133,7 +133,7 @@ Every screen is the app's own ([the page is the app](page.md)). It is given what
 - The pointer (`ef_hover`, `ef_point`, `ef_drag`, `ef_scroll`), touch gestures (`ef_touch` with DPI-scaled slop, axis-locked vertical/horizontal scroll, elastic overscroll and fling, and 1:1 slider/editor drags), and the keyboard, also for typing (`ef_typing`, `ef_text`).
 - Gamepads (`ef_pads`), for the menus, for Settings → Controllers and for games.
 - Shortcuts: the app's own (`forge_app::hotkeys`, `ef_poll_game_hotkeys`, `ef_hotkey_for_key`). Each profile has its own, kept by `/api/hotkeys`.
-- In a game, also the pointer and touches: a DS's touch screen, light guns and mice.
+- In a game, the shared per-console multi-touch controller overlay (`ef_game_touch`, `ef_touch_overlay`, with Overlay/Bezel layouts, live Pause Menu editing, and auto-hide when a physical gamepad is used), plus direct pointer/touch forwarding for DS touch screens, light guns and mice.
 
 ## Metadata
 

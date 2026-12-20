@@ -50,6 +50,8 @@ const feCanvas = document.getElementById("frontend-canvas");
 let onGpu = null;
 let onCpu = null;
 const gameCanvas = document.getElementById("game-canvas");
+const touchCanvas = document.getElementById("touch-canvas");
+const touchCtx = touchCanvas.getContext("2d");
 let gamePicture = null;
 const gameToast = document.getElementById("game-toast");
 
@@ -266,6 +268,66 @@ function canvasPoint(e) {
   return [e.clientX * dpr, e.clientY * dpr];
 }
 
+function gameCanvasPoint(e) {
+  const box = gameCanvas.getBoundingClientRect();
+  if (box.width > 0 && box.height > 0 && gameCanvas.width > 0 && gameCanvas.height > 0) {
+    return [
+      (e.clientX - box.left) * (gameCanvas.width / box.width),
+      (e.clientY - box.top) * (gameCanvas.height / box.height),
+    ];
+  }
+  const dpr = window.devicePixelRatio || 1;
+  return [e.clientX * dpr, e.clientY * dpr];
+}
+
+function ensureGameCanvasSize() {
+  const box = gameCanvas.getBoundingClientRect();
+  if (box.width <= 0 || box.height <= 0) return [gameCanvas.width, gameCanvas.height];
+  const dpr = window.devicePixelRatio || 1;
+  const w = Math.max(1, Math.round(box.width * dpr));
+  const h = Math.max(1, Math.round(box.height * dpr));
+  if (gameCanvas.width !== w || gameCanvas.height !== h) {
+    gameCanvas.width = w;
+    gameCanvas.height = h;
+  }
+  return [gameCanvas.width, gameCanvas.height];
+}
+
+function syncTouchOverlay(force = false) {
+  if (!ui || !activeGame || isLoading || isPaused) {
+    touchCanvas.classList.add("hidden");
+    return;
+  }
+  const [w, h] = ensureGameCanvasSize();
+  if (!w || !h) return;
+  const len = ui.ef_touch_overlay(w, h, coreAspect || 4 / 3, squareAspect || coreAspect || 4 / 3, force ? 1 : 0);
+  if (!len) return;
+  const upd = readOutJson(len);
+  if (!upd) return;
+  if (!upd.visible) {
+    const wasVisible = !touchCanvas.classList.contains("hidden");
+    touchCanvas.classList.add("hidden");
+    if (wasVisible) gamePicture?.draw();
+    return;
+  }
+  const wasHidden = touchCanvas.classList.contains("hidden");
+  touchCanvas.classList.remove("hidden");
+  if (touchCanvas.width !== upd.w || touchCanvas.height !== upd.h) {
+    touchCanvas.width = upd.w;
+    touchCanvas.height = upd.h;
+  }
+  if (upd.full) {
+    const pixels = new Uint8ClampedArray(uiMemory.buffer, upd.ptr >>> 0, upd.len);
+    touchCtx.putImageData(new ImageData(pixels, upd.w, upd.h), 0, 0);
+  } else if (Array.isArray(upd.regions)) {
+    for (const r of upd.regions) {
+      const pixels = new Uint8ClampedArray(uiMemory.buffer, r.ptr >>> 0, r.len);
+      touchCtx.putImageData(new ImageData(pixels, r.w, r.h), r.x, r.y);
+    }
+  }
+  if (wasHidden) gamePicture?.draw();
+}
+
 // The theme's Auto is as the person's system is, as in the app.
 const lightSystem = window.matchMedia("(prefers-color-scheme: light)");
 lightSystem.addEventListener("change", resizeCanvas);
@@ -279,6 +341,11 @@ function resizeCanvas() {
   const [l, t, r, b] = safeInsets(dpr);
   ui.ef_set_insets(l, t, r, b);
   ui.ef_resize(w, h, dpr, touch ? 1 : 0, lightSystem.matches ? 0 : 1);
+  if (activeGame && !isLoading && !isPaused) {
+    ensureGameCanvasSize();
+    gamePicture?.draw();
+    syncTouchOverlay(true);
+  }
   requestDraw();
 }
 
@@ -762,6 +829,10 @@ async function doMenuAction(msg) {
       if (msg.owner === "app") applyAppSetting(msg.id, msg.value);
       else worker?.postMessage({ type: "set_setting", setting: msg.id, value: msg.value });
       break;
+    case "touch_changed":
+      gamePicture?.draw();
+      syncTouchOverlay(true);
+      break;
     case "quit":
       exitGame();
       break;
@@ -980,6 +1051,9 @@ function setPaused(next) {
   if (next) padRests = true;
   if (worker) worker.postMessage({ type: "pause", paused: next });
   if (next) {
+    ui?.ef_game_touch_clear();
+    touchCanvas.classList.add("hidden");
+    sendGameInput();
     feCanvas.classList.remove("hidden");
     feCanvas.classList.add("over-game");
     const opening = writeUtf8(JSON.stringify({
@@ -995,6 +1069,8 @@ function setPaused(next) {
     ui.ef_menu_close();
     feCanvas.classList.add("hidden");
     feCanvas.classList.remove("over-game");
+    gamePicture?.draw();
+    syncTouchOverlay(true);
   }
 }
 
@@ -1238,19 +1314,18 @@ function mapUiKey(e) {
   }
 }
 
-// How far each player presses the two triggers, for a game that reads that.
-let triggersHeld = [];
-
-// What each player holds, by the mapping of the app's Controls.
+// What each player holds, by the mapping of the app's Controls (keyboard, touch, and gamepads).
 function computeGameInput() {
   const pads = [...(navigator.getGamepads?.() || [])].filter((p) => p?.connected).map(padState);
-  triggersHeld = pads.map((pad) => pad.triggers);
-  const [left, right] = triggersHeld[0] ?? [0, 0];
-  triggersHeld[0] = [keyHeld.has("KeyQ") ? 1 : left, keyHeld.has("KeyE") ? 1 : right];
   const held = writeUtf8(JSON.stringify({ keys: [...keyHeld], pads }));
   const length = ui.ef_game_input(held.ptr, held.len);
   held.free();
-  return readOutJson(length) || [];
+  const players = readOutJson(length) || [];
+  if (players[0]) {
+    const [lt = 0, rt = 0] = players[0][2] || [0, 0];
+    players[0][2] = [keyHeld.has("KeyQ") ? 1 : lt, keyHeld.has("KeyE") ? 1 : rt];
+  }
+  return players;
 }
 
 function padState(p) {
@@ -1265,16 +1340,17 @@ function padState(p) {
 
 function sendGameInput() {
   if (!worker) return;
-  const players = blockGameInput ? lastInputs.map(() => [0, [0, 0, 0, 0]]) : computeGameInput();
+  const players = blockGameInput ? lastInputs.map(() => [0, [0, 0, 0, 0], [0, 0]]) : computeGameInput();
   // One whose gamepad is gone holds nothing any more.
-  while (players.length < lastInputs.length) players.push([0, [0, 0, 0, 0]]);
-  players.forEach(([buttons, axes], player) => {
-    const triggers = (blockGameInput ? null : triggersHeld[player]) ?? [0, 0];
-    const key = `${buttons}:${axes}:${triggers}`;
+  while (players.length < lastInputs.length) players.push([0, [0, 0, 0, 0], [0, 0]]);
+  players.forEach(([buttons, axes, triggers = [0, 0]], player) => {
+    const tr = blockGameInput ? [0, 0] : triggers;
+    const key = `${buttons}:${axes}:${tr}`;
     if (key === lastInputs[player]) return;
     lastInputs[player] = key;
-    worker.postMessage({ type: "input", player, buttons, axes, triggers });
+    worker.postMessage({ type: "input", player, buttons, axes, triggers: tr });
   });
+  syncTouchOverlay(false);
 }
 
 function attachInputListeners() {
@@ -1486,7 +1562,8 @@ function attachInputListeners() {
     requestDraw();
   }, { passive: false });
 
-  // Pointer / touch forwarding straight into cores (DS touchscreen, light-guns, mice).
+  // Pointer / touch forwarding: mouse & disabled-touch go straight to cores (DS touchscreen,
+  // light-guns, mice); multi-touch drives the shared per-console virtual touch controller.
   const sendGamePointer = (e, left, right) => {
     if (!activeGame || !worker || isPaused) return;
     worker.postMessage({
@@ -1495,11 +1572,63 @@ function attachInputListeners() {
       buttons: [Boolean(left), Boolean(right)],
     });
   };
-  gameCanvas.addEventListener("pointerdown", (e) => sendGamePointer(e, e.button === 0, e.button === 2));
-  gameCanvas.addEventListener("pointermove", (e) => sendGamePointer(e, (e.buttons & 1) !== 0, (e.buttons & 2) !== 0));
-  gameCanvas.addEventListener("pointerup", (e) => sendGamePointer(e, false, false));
-  gameCanvas.addEventListener("pointercancel", (e) => sendGamePointer(e, false, false));
+  const handleGameTouch = (phase, e) => {
+    if (!ui || !activeGame || !worker || isPaused || isLoading) return false;
+    const [w, h] = ensureGameCanvasSize();
+    const [x, y] = gameCanvasPoint(e);
+    const flags = ui.ef_game_touch(phase, e.pointerId, x, y, w, h, coreAspect || 4 / 3, squareAspect || coreAspect || 4 / 3);
+    if (flags & 8) return false; // touch controls disabled for this system: fall through to core pointer
+    if (flags & 1) {
+      sendGameInput();
+      setPaused(true);
+      return true;
+    }
+    if (flags & 4) {
+      gamePicture?.draw();
+      syncTouchOverlay(true);
+    }
+    if (flags & 2) {
+      sendGameInput();
+    }
+    return true;
+  };
+  gameCanvas.addEventListener("pointerdown", (e) => {
+    if (audioCtx?.state === "suspended") audioCtx.resume().catch(() => {});
+    if (e.pointerType === "touch") {
+      try { gameCanvas.setPointerCapture(e.pointerId); } catch {}
+      if (handleGameTouch(0, e)) return;
+    }
+    sendGamePointer(e, e.button === 0, e.button === 2);
+  });
+  gameCanvas.addEventListener("pointermove", (e) => {
+    if (e.pointerType === "touch") {
+      if (handleGameTouch(1, e)) return;
+    }
+    sendGamePointer(e, (e.buttons & 1) !== 0, (e.buttons & 2) !== 0);
+  });
+  gameCanvas.addEventListener("pointerup", (e) => {
+    if (e.pointerType === "touch") {
+      if (handleGameTouch(2, e)) return;
+    }
+    sendGamePointer(e, false, false);
+  });
+  gameCanvas.addEventListener("pointercancel", (e) => {
+    if (e.pointerType === "touch") {
+      if (handleGameTouch(3, e)) return;
+    }
+    sendGamePointer(e, false, false);
+  });
   gameCanvas.addEventListener("contextmenu", (e) => e.preventDefault());
+
+  const releaseGameTouch = () => {
+    if (!ui || !activeGame || isPaused) return;
+    ui.ef_game_touch_clear();
+    sendGameInput();
+  };
+  window.addEventListener("blur", releaseGameTouch);
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) releaseGameTouch();
+  });
 }
 
 function applyAppSetting(id, value) {
@@ -1772,10 +1901,18 @@ async function startGame(req) {
         setLoading(null);
         gameCanvas.classList.remove("hidden");
         feCanvas.classList.add("hidden");
+        ensureGameCanvasSize();
+        syncTouchOverlay(true);
         await initAudio(msg.soundRate);
       } else if (msg.type === "frame") {
         if (msg.aspect > 0) coreAspect = msg.aspect;
         gamePicture.show(new Uint8ClampedArray(msg.rgba), msg.width, msg.height);
+        syncTouchOverlay(false);
+        const tapLen = ui.ef_game_touch_tap(msg.width, msg.height);
+        if (tapLen > 0) {
+          const tap = readOutJson(tapLen);
+          if (tap) worker?.postMessage({ type: "pointer", dot: tap.dot, buttons: [Boolean(tap.pressed), false] });
+        }
         if (msg.pcm && audioNode) {
           audioNode.port.postMessage({ pcm: msg.pcm }, [msg.pcm]);
         }
@@ -1838,6 +1975,7 @@ function exitGame(errText = "") {
   blockGameInput = false;
   keyHeld.clear();
   gameCanvas.classList.add("hidden");
+  touchCanvas.classList.add("hidden");
   gamePicture?.clear();
   feCanvas.classList.remove("hidden");
   feCanvas.classList.remove("over-game");
