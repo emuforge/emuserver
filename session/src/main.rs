@@ -40,9 +40,16 @@ struct Args {
     game: PathBuf,
     data_dir: PathBuf,
     settings_json: Option<String>,
+    encoder: String,
+    rate_control: String,
+    fullcolor: bool,
+    paint_over: bool,
+    turbo: bool,
     use_cpu: bool,
+    cpu_threads: bool,
     bitrate_kbps: i32,
     crf: i32,
+    audio_bitrate: i32,
     fps: f64,
     listen: Option<String>,
     unix: Option<PathBuf>,
@@ -59,9 +66,16 @@ fn parse_args() -> Result<Args, String> {
     let mut game = None;
     let mut data_dir = None;
     let mut settings_json = None;
+    let mut encoder = "h264enc".to_owned();
+    let mut rate_control = "cbr".to_owned();
+    let mut fullcolor = false;
+    let mut paint_over = false;
+    let mut turbo = false;
     let mut use_cpu = false;
+    let mut cpu_threads = true;
     let mut bitrate_kbps = 8000;
     let mut crf = 22;
+    let mut audio_bitrate = 128_000;
     let mut fps = 60.0;
     let mut listen = None;
     let mut unix = None;
@@ -80,7 +94,16 @@ fn parse_args() -> Result<Args, String> {
             "--game" => game = Some(PathBuf::from(need("--game")?)),
             "--data-dir" => data_dir = Some(PathBuf::from(need("--data-dir")?)),
             "--settings" => settings_json = Some(need("--settings")?),
+            "--encoder" => encoder = need("--encoder")?,
+            "--rate-control" => rate_control = need("--rate-control")?,
+            "--fullcolor" => fullcolor = true,
+            "--paint-over" => paint_over = true,
+            "--turbo" => turbo = true,
             "--cpu" => use_cpu = true,
+            "--cpu-threads" => {
+                let raw = need("--cpu-threads")?;
+                cpu_threads = !matches!(raw.trim(), "0" | "false" | "off" | "no");
+            }
             "--bitrate" => {
                 bitrate_kbps = need("--bitrate")?
                     .parse()
@@ -88,6 +111,11 @@ fn parse_args() -> Result<Args, String> {
             }
             "--crf" => {
                 crf = need("--crf")?.parse().map_err(|_| "invalid --crf")?;
+            }
+            "--audio-bitrate" => {
+                audio_bitrate = need("--audio-bitrate")?
+                    .parse()
+                    .map_err(|_| "invalid --audio-bitrate")?;
             }
             "--fps" => {
                 fps = need("--fps")?.parse().map_err(|_| "invalid --fps")?;
@@ -104,7 +132,10 @@ fn parse_args() -> Result<Args, String> {
             "-h" | "--help" => {
                 return Err(
                     "usage: emuserver-session --core <lib.so> --game <rom> --data-dir <dir> \
-                     [--settings <json>] [--cpu] [--bitrate <kbps>] [--crf <n>] [--fps <f>] \
+                     [--settings <json>] [--encoder <h264enc|h265enc|vp9enc|av1enc>] \
+                     [--rate-control <cbr|crf>] [--bitrate <kbps>] [--crf <n>] [--fullcolor] \
+                     [--paint-over] [--turbo] [--cpu] [--cpu-threads <bool>] \
+                     [--audio-bitrate <bps>] [--fps <f>] \
                      [--listen <host:port> | --unix <path>] [--dump-h264 <file>] \
                      [--dump-opus <file>] [--frames <N>]"
                         .into(),
@@ -119,9 +150,16 @@ fn parse_args() -> Result<Args, String> {
         game: game.ok_or("--game is required")?,
         data_dir: data_dir.ok_or("--data-dir is required")?,
         settings_json,
+        encoder,
+        rate_control,
+        fullcolor,
+        paint_over,
+        turbo,
         use_cpu,
+        cpu_threads,
         bitrate_kbps,
         crf,
+        audio_bitrate,
         fps,
         listen,
         unix,
@@ -133,28 +171,46 @@ fn parse_args() -> Result<Args, String> {
     })
 }
 
-/// Configure Selkies' global settings table for game streaming: expose only the stream-tuning
-/// subset of the Selkies sidebar (video codec/quality/bitrate/fps, audio bitrate, stats,
-/// fullscreen) and hide desktop-only panels (clipboard, files, apps, manual desktop resize,
-/// shortcuts, Selkies webcam/gamepad panels).
+fn codec_from_encoder(name: &str) -> Codec {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "h265enc" | "h265" | "hevc" => Codec::H265,
+        "vp9enc" | "vp9" => Codec::Vp9,
+        "av1enc" | "av1" => Codec::Av1,
+        _ => Codec::H264,
+    }
+}
+
+/// Configure Selkies' global settings table for headless `selkies-web-core` game streaming driven
+/// directly by emuforge's own InGame Streaming menu and MangoHud overlay (no Selkies sidebar).
 fn install_selkies_settings(args: &Args) {
     let mut env = HashMap::<&str, String>::new();
+    let is_cbr = !args.rate_control.eq_ignore_ascii_case("crf");
+    let enc_order = match codec_from_encoder(&args.encoder) {
+        Codec::H265 => "h265enc,h264enc,vp9enc,av1enc",
+        Codec::Vp9 => "vp9enc,h264enc,h265enc,av1enc",
+        Codec::Av1 => "av1enc,h264enc,h265enc,vp9enc",
+        _ => "h264enc,h265enc,vp9enc,av1enc",
+    };
     env.insert("SELKIES_MODE", "websockets".into());
-    env.insert("SELKIES_ENCODER", "h264enc,h265enc,vp9enc,av1enc".into());
+    env.insert("SELKIES_ENCODER", enc_order.into());
     env.insert("SELKIES_VIDEO_BITRATE", args.bitrate_kbps.to_string());
     env.insert("SELKIES_VIDEO_CRF", args.crf.to_string());
+    env.insert("SELKIES_VIDEO_CBR_MODE", is_cbr.to_string());
+    env.insert("SELKIES_VIDEO_FULLCOLOR", args.fullcolor.to_string());
+    env.insert("SELKIES_USE_PAINT_OVER_QUALITY", args.paint_over.to_string());
     env.insert("SELKIES_FRAMERATE", (args.fps.round() as i32).to_string());
-    env.insert("SELKIES_VIDEO_STREAMING_MODE", "false".into());
+    env.insert("SELKIES_VIDEO_STREAMING_MODE", args.turbo.to_string());
     env.insert("SELKIES_USE_CPU", args.use_cpu.to_string());
-    env.insert("SELKIES_AUDIO_BITRATE", "128000".into());
+    env.insert("SELKIES_CPU_ENCODE_THREADING", args.cpu_threads.to_string());
+    env.insert("SELKIES_AUDIO_BITRATE", args.audio_bitrate.to_string());
     env.insert("SELKIES_AUDIO_ENABLED", "true".into());
     env.insert("SELKIES_VIDEO_ON_START", "true".into());
     env.insert("SELKIES_AUDIO_ON_START", "true".into());
     env.insert("SELKIES_USE_CSS_SCALING", "true".into());
 
-    // Limited Selkies sidebar subset: stream tuning only.
+    // Pure selkies-web-core mode: emuforge's own InGame menu and MangoHud own all UI.
     env.insert("SELKIES_UI_SHOW_LOGO", "false".into());
-    env.insert("SELKIES_UI_SHOW_SIDEBAR", "true".into());
+    env.insert("SELKIES_UI_SHOW_SIDEBAR", "false".into());
     env.insert("SELKIES_UI_SHOW_CORE_BUTTONS", "false".into());
     env.insert("SELKIES_UI_SIDEBAR_SHOW_VIDEO_SETTINGS", "true".into());
     env.insert("SELKIES_UI_SIDEBAR_SHOW_AUDIO_SETTINGS", "true".into());
@@ -236,16 +292,21 @@ async fn main() {
     };
 
     let prefer_dmabuf = !args.use_cpu;
+    let is_cbr = !args.rate_control.eq_ignore_ascii_case("crf");
     let capture = AppCaptureHost::new(prefer_dmabuf);
     let initial_capture = CaptureSettings {
         width: 640,
         height: 480,
         target_fps: args.fps,
-        codec: Codec::H264,
+        codec: codec_from_encoder(&args.encoder),
         video_crf: args.crf,
         video_bitrate_kbps: args.bitrate_kbps,
-        video_streaming_mode: false,
+        video_cbr_mode: is_cbr,
+        video_fullcolor: args.fullcolor,
+        use_paint_over_quality: args.paint_over,
+        video_streaming_mode: args.turbo,
         use_cpu: args.use_cpu,
+        cpu_encode_threading: args.cpu_threads,
         encode_node_index: if args.use_cpu { -1 } else { 0 },
         ..Default::default()
     };
@@ -257,7 +318,7 @@ async fn main() {
     let audio = match PushAudioHost::new(AudioCaptureSettings {
         sample_rate: audio::TARGET_RATE,
         channels: 2,
-        opus_bitrate: 128_000,
+        opus_bitrate: args.audio_bitrate.clamp(32_000, 510_000),
         frame_duration_ms: 20.0,
         use_silence_gate: true,
         omit_audio_header: false,

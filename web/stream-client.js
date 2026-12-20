@@ -1,15 +1,43 @@
 // StreamWorker: drop-in adapter matching `core-worker.js`'s `postMessage`/`onmessage` contract
-// for server-side streamed games.
+// for server-side streamed games driven by headless `selkies-web-core` over its `window.postMessage`
+// API bus (no Selkies dashboard/sidebar).
 //
-// Socket 1 (video, Opus audio, limited Selkies sidebar): stock `selkies-dashboard` +
-// `selkies-web-core` mounted in `#stream-frame` at `api/streams/<id>/view/`.
-// Socket 2 (canonical `forge_app::Input`, pointer, rumble, `Control` RPC): `api/streams/<id>/game`.
+// Socket 1 (video + Opus audio): pure `selkies-web-core` mounted in `#stream-frame` at
+//   `api/streams/<id>/view/`. Controlled exclusively via `window.postMessage`.
+// Socket 2 (canonical `forge_app::Input`, pointer, rumble, `Control` RPC):
+//   `api/streams/<id>/game`.
+
+const ENCODER_WIRE = {
+  "H.264": "h264enc",
+  "H.265": "h265enc",
+  "VP9": "vp9enc",
+  "AV1": "av1enc",
+};
+
+function parseBool(v) {
+  if (typeof v === "boolean") return v;
+  const s = String(v ?? "").trim().toLowerCase();
+  return s === "1" || s === "on" || s === "true" || s === "yes";
+}
+
+function parseBitrateKbps(v) {
+  const n = parseInt(String(v ?? "").trim(), 10);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  return n < 200 ? n * 1000 : n;
+}
+
+function parseAudioBps(v) {
+  const n = parseInt(String(v ?? "").trim(), 10);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  return n < 2000 ? n * 1000 : n;
+}
 
 export class StreamWorker {
-  constructor(stream, { frameEl, onStatus, onKeyBridge, invite = null, isHost = true }) {
+  constructor(stream, { frameEl, onStatus, onStats, onKeyBridge, invite = null, isHost = true }) {
     this.stream = stream;
     this.frameEl = frameEl;
     this.onStatus = onStatus;
+    this.onStats = onStats;
     this.onKeyBridge = onKeyBridge;
     this.invite = invite;
     this.isHost = isHost;
@@ -21,6 +49,13 @@ export class StreamWorker {
     this.readyPayload = null;
     this.lastShape = { width: stream.width || 640, height: stream.height || 480, shape: 4 / 3 };
     this._bridgeCleanup = null;
+    this._msgCleanup = null;
+    this._statsTimer = null;
+    this._statsKickTimer = null;
+    this._statsActive = false;
+    this._coreReady = false;
+    this._pendingStreamSettings = {};
+    this._pendingVolume = null;
 
     this.#connect();
   }
@@ -44,9 +79,173 @@ export class StreamWorker {
     }
   }
 
+  #postCore(msg) {
+    if (this.closed) return;
+    try {
+      this.frameEl?.contentWindow?.postMessage(msg, window.location.origin);
+    } catch {}
+  }
+
+  #flushPendingCore() {
+    if (!this._coreReady) return;
+    if (this._pendingVolume !== null) {
+      this.#postCore({ type: "setVolume", value: this._pendingVolume });
+    }
+    if (Object.keys(this._pendingStreamSettings).length > 0) {
+      this.#postCore({ type: "settings", settings: { ...this._pendingStreamSettings } });
+      this._pendingStreamSettings = {};
+    }
+    this.#syncStatsSubscription();
+  }
+
+  #syncStatsSubscription() {
+    if (!this._coreReady) return;
+    this.#postCore({ type: "statsOpen", open: this._statsActive });
+    if (this._statsActive) {
+      if (!this._statsTimer) {
+        this.#postCore({ type: "getStats" });
+        this._statsKickTimer = setTimeout(() => {
+          this._statsKickTimer = null;
+          if (!this.closed && this._statsActive) {
+            this.#postCore({ type: "getStats" });
+          }
+        }, 650);
+        this._statsTimer = setInterval(() => {
+          if (!this.closed && this._statsActive) {
+            this.#postCore({ type: "getStats" });
+          }
+        }, 1000);
+      }
+    } else {
+      if (this._statsKickTimer) {
+        clearTimeout(this._statsKickTimer);
+        this._statsKickTimer = null;
+      }
+      if (this._statsTimer) {
+        clearInterval(this._statsTimer);
+        this._statsTimer = null;
+      }
+    }
+  }
+
+  setStatsActive(active) {
+    this._statsActive = Boolean(active);
+    this.#syncStatsSubscription();
+  }
+
+  getVideoElement() {
+    try {
+      return this.frameEl?.contentDocument?.querySelector("video") || null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Apply an initial resolved map of `stream_*` settings once `selkies-web-core` is up. */
+  applyInitialStreamSettings(map) {
+    if (!map || typeof map !== "object") return;
+    if ("stream_volume" in map) {
+      const pct = Math.max(0, Math.min(100, Number(map.stream_volume) || 0));
+      this._pendingVolume = pct / 100;
+    }
+    if ("stream_stats_overlay" in map) {
+      this._statsActive = map.stream_stats_overlay !== "Off";
+    }
+    this.#flushPendingCore();
+  }
+
+  /** Apply one live `stream_*` setting change from `InGame -> Streaming`. */
+  applyStreamSetting(id, value) {
+    if (id === "stream_volume") {
+      const pct = Math.max(0, Math.min(100, Number(value) || 0));
+      this._pendingVolume = pct / 100;
+      this.#postCore({ type: "setVolume", value: this._pendingVolume });
+      return;
+    }
+    if (id === "stream_stats_overlay") {
+      this.setStatsActive(value !== "Off");
+      return;
+    }
+
+    const patch = {};
+    switch (id) {
+      case "stream_encoder":
+        patch.encoder = ENCODER_WIRE[value] || "h264enc";
+        break;
+      case "stream_fullcolor":
+        patch.video_fullcolor = parseBool(value);
+        break;
+      case "stream_rate_control":
+        patch.rate_control_mode = String(value).toLowerCase() === "crf" ? "crf" : "cbr";
+        break;
+      case "stream_bitrate": {
+        const kbps = parseBitrateKbps(value);
+        if (kbps) patch.video_bitrate = kbps;
+        break;
+      }
+      case "stream_crf": {
+        const crf = parseInt(String(value), 10);
+        if (Number.isFinite(crf)) patch.video_crf = Math.max(10, Math.min(51, crf));
+        break;
+      }
+      case "stream_paint_over":
+        patch.use_paint_over_quality = parseBool(value);
+        break;
+      case "stream_turbo":
+        patch.video_streaming_mode = parseBool(value);
+        break;
+      case "stream_use_cpu":
+        patch.use_cpu = parseBool(value);
+        break;
+      case "stream_cpu_threads":
+        patch.cpu_encode_threading = parseBool(value);
+        break;
+      case "stream_audio_bitrate": {
+        const bps = parseAudioBps(value);
+        if (bps) patch.audio_bitrate = bps;
+        break;
+      }
+      default:
+        return;
+    }
+    if (Object.keys(patch).length === 0) return;
+    if (this._coreReady) {
+      this.#postCore({ type: "settings", settings: patch });
+    } else {
+      Object.assign(this._pendingStreamSettings, patch);
+    }
+  }
+
   #connect() {
-    // Mount stock Selkies web client (video/audio + limited stream-tuning sidebar).
-    this.frameEl.onload = () => this.#attachIframeBridge();
+    // Listen to `selkies-web-core` postMessage events (`stats`, `serverSettings`, `pipelineStatusUpdate`).
+    const onMessage = (ev) => {
+      if (this.closed || ev.origin !== window.location.origin) return;
+      if (this.frameEl?.contentWindow && ev.source !== this.frameEl.contentWindow) return;
+      const data = ev.data;
+      if (!data || typeof data !== "object") return;
+      if (data.type === "serverSettings" || data.type === "pipelineStatusUpdate") {
+        if (!this._coreReady) {
+          this._coreReady = true;
+          this.#flushPendingCore();
+        }
+      } else if (data.type === "stats") {
+        this.onStats?.(data.data, this.getVideoElement());
+      }
+    };
+    window.addEventListener("message", onMessage);
+    this._msgCleanup = () => window.removeEventListener("message", onMessage);
+
+    // Mount headless `selkies-web-core` (video + Opus audio only, zero dashboard chrome).
+    this.frameEl.onload = () => {
+      this.#attachIframeBridge();
+      // Give selkies-web-core a moment to attach its WS/message listener if serverSettings hasn't fired yet.
+      setTimeout(() => {
+        if (!this.closed && !this._coreReady) {
+          this._coreReady = true;
+          this.#flushPendingCore();
+        }
+      }, 600);
+    };
     this.frameEl.src = this.#viewUrl();
     this.frameEl.classList.remove("hidden");
 
@@ -129,8 +328,10 @@ export class StreamWorker {
       const win = this.frameEl.contentWindow;
       if (!win) return;
       const forward = (kind) => (e) => {
-        const tag = e.target?.tagName;
-        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+        // Pure selkies-web-core has no editable UI forms (only its hidden #overlayInput IME sink),
+        // so forward every key directly to emuserver and stop selkies-web-core from capturing it.
+        e.preventDefault();
+        e.stopImmediatePropagation();
         this.onKeyBridge?.(kind, e);
       };
       const onDown = forward("keydown");
@@ -186,7 +387,6 @@ export class StreamWorker {
     if (this.closed || !msg) return;
     switch (msg.type) {
       case "start": {
-        // Apply any core settings the player customized in their profile before signaling ready.
         const entries = Object.entries(msg.coreSettings || {});
         const applyAll = async () => {
           for (const [setting, value] of entries) {
@@ -288,8 +488,18 @@ export class StreamWorker {
   terminate() {
     if (this.closed) return;
     this.closed = true;
+    if (this._statsKickTimer) {
+      clearTimeout(this._statsKickTimer);
+      this._statsKickTimer = null;
+    }
+    if (this._statsTimer) {
+      clearInterval(this._statsTimer);
+      this._statsTimer = null;
+    }
     this._bridgeCleanup?.();
     this._bridgeCleanup = null;
+    this._msgCleanup?.();
+    this._msgCleanup = null;
     if (this.isHost) {
       this.#send({ type: "quit" });
       fetch(`api/streams/${encodeURIComponent(this.stream.id)}`, {

@@ -88,7 +88,15 @@ impl WebState {
         let Some(flow) = self.menu(hear) else { return false };
         let menu = self.front.home.in_game();
         let (disc, path) = (menu.disc(), menu.disc_put_in().cloned());
+        let stream_changes = menu.take_stream_changes();
         let Some(game) = self.game.as_mut() else { return true };
+        for (id, value) in stream_changes {
+            game.actions.push(serde_json::json!({
+                "action": "stream_setting",
+                "id": id,
+                "value": value,
+            }));
+        }
         if disc != self.disc {
             let action = path.and_then(|path| game::disc_action(&path, self.disc));
             game.actions.extend(action);
@@ -881,7 +889,12 @@ pub extern "C" fn ef_game_comes(ptr: *const u8, len: usize) -> usize {
         let controls = resolve_launch_controls(&profile, Some(&data));
         let touch = resolve_launch_touch(&profile, Path::new(KEPT), canonical_system(emu_name));
         let using_touch = st.touch || st.front.settings.mobile_mode;
-        let chosen = running.choose(&profile, controls.as_deref(), touch, using_touch);
+        let stream_resolved = frontend::core_settings::resolve_stream_settings(emu_name, &profile);
+        let mut chosen = running.choose(&profile, controls.as_deref(), touch, using_touch);
+        if let Some(obj) = chosen.as_object_mut() {
+            obj.insert("stream".into(), serde_json::json!(stream_resolved));
+        }
+        st.front.home.in_game().set_streamed(comes.streamed);
         st.out_buf = chosen.to_string().into_bytes();
         st.game = Some(running);
         st.out_buf.len()
@@ -1580,12 +1593,39 @@ pub extern "C" fn ef_find() {
     });
 }
 
+/// Informs the Home UI whether the connected server supports game streaming (enables the
+/// `Stream` and `Co-op` launch buttons alongside `Play` across all shells).
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_set_server_streaming(enabled: u32) {
+    with_state(|st| {
+        let on = enabled != 0;
+        if st.front.home.server_streaming != on {
+            st.front.home.server_streaming = on;
+            st.front.mark_changed();
+        }
+    });
+}
+
+/// Cycles the persisted MangoHud stats overlay (`Off` -> `Compact` -> `Detailed` -> `Off`) for
+/// the active streamed game and returns the new mode string via `ef_out_ptr`.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_cycle_stream_stats() -> usize {
+    with_state(|st| {
+        let Some(game) = st.game.as_ref() else { return 0 };
+        let next = st.front.home.in_game().cycle_stream_stats(game);
+        st.out_buf = next.into_bytes();
+        st.out_buf.len()
+    })
+}
+
 #[derive(Serialize)]
 struct LaunchPayload {
     game_id: String,
     system: String,
     emulator_id: String,
     title: String,
+    mode: String,
+    stream_settings: std::collections::BTreeMap<String, String>,
     /// Its discs, if it has more than one.
     discs: Vec<LaunchDisc>,
 }
@@ -1596,11 +1636,12 @@ struct LaunchDisc {
     name: String,
 }
 
-/// Checks if the user pressed Play on a game.
+/// Checks if the user pressed Play/Stream on a game.
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_take_launch() -> usize {
     with_state(|st| {
-        let Some((sys_idx, emulator_id, path, title)) = st.front.home.take_pending_launch() else {
+        let Some((sys_idx, emulator_id, path, title, mode)) = st.front.home.take_pending_launch()
+        else {
             return 0;
         };
         let game_id = remote::id_of(Path::new(&path)).unwrap_or_default().to_owned();
@@ -1613,7 +1654,19 @@ pub extern "C" fn ef_take_launch() -> usize {
                 Some(LaunchDisc { game_id: remote::id_of(&at)?.to_owned(), name })
             })
             .collect();
-        let payload = LaunchPayload { game_id, system, emulator_id, title, discs };
+        let store = frontend::core_settings::CoreProfileStore::load(Path::new(KEPT), &emulator_id);
+        let profile = store.resolve_for_game(&game_id);
+        let stream_settings =
+            frontend::core_settings::resolve_stream_settings(&emulator_id, &profile);
+        let payload = LaunchPayload {
+            game_id,
+            system,
+            emulator_id,
+            title,
+            mode: mode.as_str().to_owned(),
+            stream_settings,
+            discs,
+        };
         st.out_buf = serde_json::to_vec(&payload).unwrap_or_default();
         st.out_buf.len()
     })

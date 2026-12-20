@@ -1497,6 +1497,8 @@ struct StreamLaunchReq {
     #[serde(default)]
     settings: serde_json::Map<String, serde_json::Value>,
     #[serde(default)]
+    stream_settings: serde_json::Map<String, serde_json::Value>,
+    #[serde(default)]
     multiplayer: bool,
     #[serde(default)]
     use_cpu: Option<bool>,
@@ -1597,6 +1599,7 @@ async fn api_launch_stream(
         multiplayer: req.multiplayer,
         use_cpu: req.use_cpu,
         settings: req.settings,
+        stream_settings: req.stream_settings,
         initial_save,
         now_secs: now_secs(),
     };
@@ -1760,6 +1763,10 @@ async fn api_stream_view_status(
         return resp;
     }
     Json(serde_json::json!({ "mode": "websockets", "websockets": true })).into_response()
+}
+
+async fn api_stream_view_manifest() -> Response {
+    Json(serde_json::json!({ "name": "emuforge Stream" })).into_response()
 }
 
 async fn api_stream_view_index(
@@ -2021,6 +2028,7 @@ async fn main() {
         .route("/api/streams/{id}/game", get(api_stream_game_ws))
         .route("/api/streams/{id}/view", get(api_stream_view_redirect))
         .route("/api/streams/{id}/view/", get(api_stream_view_index))
+        .route("/api/streams/{id}/view/manifest.json", get(api_stream_view_manifest))
         .route("/api/streams/{id}/view/api/status", get(api_stream_view_status))
         .route("/api/streams/{id}/view/api/websockets", get(api_stream_ws))
         .route("/api/streams/{id}/view/api/websockets/", get(api_stream_ws))

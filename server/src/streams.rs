@@ -85,6 +85,7 @@ pub struct LaunchParams {
     pub multiplayer: bool,
     pub use_cpu: Option<bool>,
     pub settings: Map<String, Value>,
+    pub stream_settings: Map<String, Value>,
     pub initial_save: Option<Vec<u8>>,
     pub now_secs: i64,
 }
@@ -233,10 +234,23 @@ impl Streams {
             let _ = std::fs::write(&save_in, bytes);
         }
 
+        let ss = &params.stream_settings;
+        let ss_str = |k: &str| ss.get(k).and_then(Value::as_str).map(str::trim);
+        let ss_bool = |k: &str| {
+            ss.get(k).and_then(|v| {
+                v.as_bool().or_else(|| {
+                    v.as_str().map(|s| matches!(s.trim(), "1" | "on" | "On" | "true" | "True"))
+                })
+            })
+        };
+
         let env_force_cpu = std::env::var("EMUSERVER_STREAM_CPU")
             .ok()
             .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
-        let use_cpu = params.use_cpu.unwrap_or(env_force_cpu || !gpu_available());
+        let use_cpu = params
+            .use_cpu
+            .or_else(|| ss_bool("stream_use_cpu"))
+            .unwrap_or(env_force_cpu || !gpu_available());
 
         let mut cmd = Command::new(&session_bin);
         cmd.arg("--core")
@@ -254,6 +268,57 @@ impl Streams {
         }
         if use_cpu {
             cmd.arg("--cpu");
+        }
+        if let Some(enc) = ss_str("stream_encoder") {
+            let mapped = match enc.to_ascii_lowercase().as_str() {
+                "h.265" | "h265" | "h265enc" | "hevc" => "h265enc",
+                "vp9" | "vp9enc" => "vp9enc",
+                "av1" | "av1enc" => "av1enc",
+                _ => "h264enc",
+            };
+            cmd.arg("--encoder").arg(mapped);
+        }
+        if let Some(rc) = ss_str("stream_rate_control") {
+            let mapped = if rc.eq_ignore_ascii_case("crf") { "crf" } else { "cbr" };
+            cmd.arg("--rate-control").arg(mapped);
+        }
+        if let Some(raw) = ss_str("stream_bitrate") {
+            let num: Option<i32> = raw
+                .split_whitespace()
+                .next()
+                .and_then(|n| n.parse::<i32>().ok());
+            if let Some(mbps) = num.filter(|&v| v > 0) {
+                let kbps = if mbps < 200 { mbps * 1000 } else { mbps };
+                cmd.arg("--bitrate").arg(kbps.to_string());
+            }
+        }
+        if let Some(crf) = ss
+            .get("stream_crf")
+            .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
+        {
+            cmd.arg("--crf").arg(crf.clamp(10, 51).to_string());
+        }
+        if ss_bool("stream_fullcolor") == Some(true) {
+            cmd.arg("--fullcolor");
+        }
+        if ss_bool("stream_paint_over") == Some(true) {
+            cmd.arg("--paint-over");
+        }
+        if ss_bool("stream_turbo") == Some(true) {
+            cmd.arg("--turbo");
+        }
+        if let Some(mt) = ss_bool("stream_cpu_threads") {
+            cmd.arg("--cpu-threads").arg(if mt { "true" } else { "false" });
+        }
+        if let Some(raw) = ss_str("stream_audio_bitrate") {
+            let num: Option<i32> = raw
+                .split_whitespace()
+                .next()
+                .and_then(|n| n.parse::<i32>().ok());
+            if let Some(kbps) = num.filter(|&v| v > 0) {
+                let bps = if kbps < 2000 { kbps * 1000 } else { kbps };
+                cmd.arg("--audio-bitrate").arg(bps.to_string());
+            }
         }
         if !params.settings.is_empty()
             && let Ok(text) = serde_json::to_string(&Value::Object(params.settings.clone()))
@@ -562,7 +627,8 @@ pub fn gpu_available() -> bool {
     })
 }
 
-/// Locates the built Selkies web client bundle (`dist/web/index.html`).
+/// Locates the built headless `selkies-web-core` client bundle (`selkies-core.js` +
+/// `index.html`), falling back to `selkies/dist/web` if only the full bundle is present.
 pub fn find_selkies_web_dir(web_dir: &Path) -> Option<PathBuf> {
     if let Some(env_dir) = std::env::var_os("EMUSERVER_SELKIES_WEB_DIR") {
         let p = PathBuf::from(env_dir);
@@ -571,6 +637,10 @@ pub fn find_selkies_web_dir(web_dir: &Path) -> Option<PathBuf> {
         }
     }
     for candidate in [
+        web_dir.join("selkies-core"),
+        PathBuf::from("./selkies-core"),
+        PathBuf::from("../selkies/web/selkies-web-core/dist"),
+        PathBuf::from("/opt/emuserver/selkies-core"),
         web_dir.join("selkies"),
         PathBuf::from("./selkies-web"),
         PathBuf::from("../selkies/dist/web"),

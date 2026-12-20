@@ -6,6 +6,9 @@ import { GamePicture } from "./game-picture.js";
 import { InterfacePicture, realGpu } from "./interface-picture.js";
 import { fetchCore, fetchRomCached, getCacheStats, clearAllCaches } from "./cache.js";
 import { StreamWorker } from "./stream-client.js";
+import { MangoHud } from "./mango-hud.js";
+
+const mangoHud = new MangoHud(document.getElementById("mango-hud"));
 
 const loginOverlay = document.getElementById("login-overlay");
 const loginForm = document.getElementById("login-form");
@@ -454,25 +457,26 @@ async function refreshLibrary() {
   const gBuf = writeUtf8(JSON.stringify(games));
   ui.ef_set_games(gBuf.ptr, gBuf.len);
   gBuf.free();
+  ui.ef_set_server_streaming(streamCaps.streaming_available ? 1 : 0);
   updateStreamDock();
   await refreshServerInfo();
   requestDraw();
 }
 
 function updateStreamDock() {
-  if (!streamCaps.streaming_available || activeGame) {
+  const pubCount = liveStreams.filter((s) => s.multiplayer).length;
+  // Home UI now renders Play, Stream, and Co-op natively across all themes; only show the
+  // floating dock when other server users have active public rooms to join.
+  if (!streamCaps.streaming_available || activeGame || pubCount === 0) {
     streamDock.classList.add("hidden");
     streamRoomsPanel.classList.add("hidden");
     return;
   }
   streamDock.classList.remove("hidden");
-  const modeLabel = streamMode === "stream" ? "Mode: Stream" : streamMode === "local" ? "Mode: Local" : "Mode: Auto";
-  streamModeBtn.textContent = modeLabel;
-  streamModeBtn.classList.toggle("on", streamMode === "stream");
-  streamMpBtn.textContent = streamMultiplayer ? "Multiplayer" : "Solo";
-  streamMpBtn.classList.toggle("on", streamMultiplayer);
-  streamRoomsBtn.textContent = `Live (${liveStreams.length})`;
-  streamRoomsBtn.classList.toggle("on", liveStreams.length > 0);
+  streamModeBtn.classList.add("hidden");
+  streamMpBtn.classList.add("hidden");
+  streamRoomsBtn.textContent = `Live (${pubCount})`;
+  streamRoomsBtn.classList.toggle("on", pubCount > 0);
   renderLiveRooms();
 }
 
@@ -570,11 +574,15 @@ function updateStreamHud(status = null) {
     streamHud.classList.add("hidden");
     return;
   }
-  streamHud.classList.remove("hidden");
+  // Keep solo streams completely chrome-free (InGame menu + MangoHud own all UI); only show the
+  // quick room HUD when multiplayer is active.
+  streamHud.classList.toggle("hidden", !activeStream.multiplayer);
   if (status) {
+    mangoHud.setStreamMeta(status);
     const zc = status.zero_copy ? " 0-copy" : "";
     streamStatus.textContent = `${status.encoder || activeStream.encoder}${zc} · ${status.width}x${status.height}`;
   } else {
+    mangoHud.setStreamMeta(activeStream);
     const zc = activeStream.zero_copy ? " 0-copy" : "";
     streamStatus.textContent = `${activeStream.encoder}${zc} · ${activeStream.width}x${activeStream.height}`;
   }
@@ -1029,6 +1037,16 @@ async function doMenuAction(msg) {
       if (msg.owner === "app") applyAppSetting(msg.id, msg.value);
       else worker?.postMessage({ type: "set_setting", setting: msg.id, value: msg.value });
       break;
+    case "stream_setting":
+      if (msg.id === "stream_stats_overlay") {
+        mangoHud.setMode(msg.value);
+        if (msg.value !== "Off") {
+          const vid = worker?.getVideoElement?.();
+          if (vid) mangoHud.attachVideo(vid);
+        }
+      }
+      worker?.applyStreamSetting?.(msg.id, msg.value);
+      break;
     case "touch_changed":
       gamePicture?.draw();
       syncTouchOverlay(true);
@@ -1248,6 +1266,7 @@ function showPictures() {
 
 function setPaused(next) {
   isPaused = next;
+  mangoHud.setPaused(next);
   if (next) padRests = true;
   if (worker) worker.postMessage({ type: "pause", paused: next });
   if (next) {
@@ -1334,6 +1353,22 @@ async function executeHotkey(action) {
       break;
     case "fullscreen":
       applyAppSetting("fullscreen", !document.fullscreenElement);
+      break;
+    case "stats_overlay":
+      if (activeStream && ui) {
+        const len = ui.ef_cycle_stream_stats();
+        if (len > 0) {
+          const next = decoder.decode(readOutBytes(len));
+          mangoHud.setMode(next);
+          worker?.setStatsActive?.(next !== "Off");
+          if (next !== "Off") {
+            const vid = worker?.getVideoElement?.();
+            if (vid) mangoHud.attachVideo(vid);
+          }
+          syncDirtyState();
+          toast(`Stats overlay: ${next}`);
+        }
+      }
       break;
   }
 }
@@ -2026,11 +2061,10 @@ function shouldStreamGame(req) {
   if (!streamCaps.streaming_available) return false;
   const nativeSet = new Set(streamCaps.native_cores || []);
   if (!nativeSet.has(req.emulator_id)) return false;
+  if (req.mode === "stream") return true;
+  if (req.mode === "local") return !wasmCoresById.has(req.emulator_id);
   const hasWasm = wasmCoresById.has(req.emulator_id);
   const defaultStream = new Set(streamCaps.default_stream_systems || ["xbox", "n64"]);
-  if (streamMultiplayer) return true;
-  if (streamMode === "stream") return true;
-  if (streamMode === "local" && hasWasm) return false;
   return !hasWasm || defaultStream.has(req.system);
 }
 
@@ -2055,7 +2089,8 @@ async function startStreamedGame(req) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         game_id: req.game_id,
-        multiplayer: streamMultiplayer,
+        stream_settings: req.stream_settings || {},
+        multiplayer: req.mode === "multi",
       }),
     });
     if (!res.ok) {
@@ -2115,6 +2150,10 @@ function attachStreamSession(req, summary, invite, isHost) {
       if (status.shape > 0) coreAspect = status.shape;
       updateStreamHud(status);
     },
+    onStats(data, videoEl) {
+      if (videoEl) mangoHud.attachVideo(videoEl);
+      mangoHud.updateStats(data);
+    },
     onKeyBridge(kind, ev) {
       const synth = new KeyboardEvent(kind, {
         code: ev.code,
@@ -2140,6 +2179,10 @@ function attachStreamSession(req, summary, invite, isHost) {
       comes.free();
       if (chosen.error) return exitGame(chosen.error);
       for (const [id, value] of Object.entries(chosen.page || {})) if (id !== "fullscreen") applyAppSetting(id, value);
+      if (chosen.stream) {
+        sw.applyInitialStreamSettings(chosen.stream);
+        mangoHud.setMode(chosen.stream.stream_stats_overlay || "Off");
+      }
       sw.postMessage({ type: "start", coreSettings: isHost ? chosen.core : {} });
     } else if (msg.type === "ready") {
       const runs = writeUtf8(JSON.stringify({
@@ -2328,6 +2371,7 @@ function exitGame(errText = "") {
   }
   activeGame = null;
   activeStream = null;
+  mangoHud.reset();
   updateStreamHud();
   streamFrame.classList.add("hidden");
   showInTab(null);

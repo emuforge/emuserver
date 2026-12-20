@@ -179,6 +179,87 @@
     }
     #stream-hud:hover { opacity: 1; }
     #stream-status { padding: 0 6px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+
+    /* MangoHud-style high-contrast streaming performance overlay */
+    #mango-hud {
+      position: fixed;
+      top: calc(10px + var(--sat));
+      left: calc(10px + var(--sal));
+      z-index: 33;
+      pointer-events: none;
+      font-family: "JetBrains Mono", "Roboto Mono", "Liberation Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-variant-numeric: tabular-nums;
+      text-shadow: 1px 1px 0 #000, -1px -1px 0 #000, 1px -1px 0 #000, -1px 1px 0 #000, 0 2px 3px rgba(0,0,0,0.85);
+      color: #ffffff;
+      user-select: none;
+    }
+    .mh-compact {
+      display: inline-flex;
+      align-items: baseline;
+      gap: 4px;
+      padding: 4px 8px;
+      background: rgba(0, 0, 0, 0.58);
+      border-radius: 2px;
+      font-size: 13px;
+      font-weight: 800;
+      letter-spacing: 0.02em;
+    }
+    .mh-c-unit { font-size: 10px; font-weight: 800; margin-left: 1px; }
+    .mh-c-sep { width: 8px; display: inline-block; }
+    .mh-detail {
+      width: 266px;
+      padding: 8px 10px 7px;
+      background: rgba(0, 0, 0, 0.56);
+      border-radius: 2px;
+    }
+    .mh-grid {
+      display: grid;
+      grid-template-columns: 56px 1fr 1fr;
+      row-gap: 2px;
+      column-gap: 8px;
+      align-items: baseline;
+      line-height: 1.12;
+    }
+    .mh-lbl {
+      font-size: 20px;
+      font-weight: 900;
+      letter-spacing: -0.02em;
+    }
+    .mh-val {
+      font-size: 20px;
+      font-weight: 800;
+      text-align: right;
+      color: #ffffff;
+      white-space: nowrap;
+    }
+    .mh-dim { font-size: 15px; color: #e2e8f0; }
+    .mh-sup {
+      font-size: 11px;
+      font-weight: 800;
+      margin-left: 2px;
+      vertical-align: super;
+      color: #e2e8f0;
+    }
+    .mh-subrow {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      margin-top: 4px;
+      font-size: 13px;
+      font-weight: 800;
+      line-height: 1.15;
+    }
+    .mh-subval { color: #ffffff; text-align: right; }
+    .mh-graph {
+      display: block;
+      width: 100%;
+      height: 38px;
+      margin-top: 6px;
+    }
+    .mh-green { color: #2ecc71; }
+    .mh-blue { color: #38bdf8; }
+    .mh-red { color: #ef5350; }
+    .mh-amber { color: #facc15; }
     #touch-canvas {
       position: fixed;
       inset: 0;
@@ -252,6 +333,7 @@
 <body>
   <canvas id="game-canvas" class="hidden"></canvas>
   <iframe id="stream-frame" class="hidden" allow="fullscreen; autoplay; gamepad"></iframe>
+  <div id="mango-hud" class="hidden"></div>
   <canvas id="touch-canvas" class="hidden"></canvas>
   <canvas id="frontend-canvas" tabindex="0"></canvas>
   <div id="stream-dock" class="hidden">
