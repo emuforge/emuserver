@@ -6,3 +6,4 @@
 /web/emuforge-wasm.mjs
 /showcase/
 /demo/
+__pycache__/

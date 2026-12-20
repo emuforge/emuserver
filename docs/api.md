@@ -1,0 +1,65 @@
+# HTTP API
+
+The page and the app use the same API, and so can a program of yours. It answers with JSON, or with a file.
+
+**Signing in.** A program sends a key with each request: `Authorization: Bearer efk_...`. A browser signs in once and has a cookie from then on. Make a key for
+your program in **Settings → Server**, as for a device, and end it there.
+
+```bash
+curl -k -H "Authorization: Bearer $KEY" https://yourhost:8443/api/games
+```
+
+`-k` is for the server's own certificate.
+
+**A part of a file** is asked for with `Range`, and answered with `206`. Files have an `ETag`.
+
+## Addresses
+
+| Method | Path | Auth | Notes |
+|---|---|---|---|
+| `GET` | `/api/me` | public | Returns active session authentication, profile ID/name, and `is_admin`. |
+| `POST` | `/api/auth/login` | public | Accepts `efr_...`, `efk_...`, or `efk_...@host`; sets `HttpOnly; SameSite=Strict` cookie. |
+| `POST` | `/api/auth/logout` | any | Clears active session. |
+| `GET` | `/api/cores` | auth | The cores that play in a browser: sizes, release (`tag`, `channel`), the releases that there are (`stable`, `nightly`), the channel that is `wanted`, and what each says of itself (`hello`). |
+| `PUT` | `/api/cores/{id}/channel` | admin | Takes a core from another channel: `{"channel": "stable"}`, `"nightly"`, or `"own"` for the one in the folder of own cores. |
+| `POST` | `/api/cores/check` | admin | Looks for newer cores now. |
+| `GET` | `/api/cores/coming` | auth | The emulators whose first core the server is still getting: a game of theirs that is started waits for it. |
+| `GET` | `/api/cores/{id}` | auth | The core, packed; `?v=` is its version, and that address never changes what it has. |
+| `GET` | `/api/games` | auth | Each game's file (`frontend::remote::RemoteGame`): its system, name, size, what it is, and how often this person played it. |
+| `GET` | `/api/events` | auth | Server-sent events: `hello` (the number to ask with), `meta` (what the metadata worker says) and `library` (the list of games is a new one). |
+| `POST` | `/api/meta/ask?client=N` | auth | Asks the metadata worker, as that number. Only an admin may change or look up anything; the others see what is known. |
+| `GET` | `/api/games/{id}/rom` | auth | Read-only ROM bytes with `Range` (`206`), `ETag`, `304`, COOP/COEP headers. |
+| `POST` | `/api/plays/{id}` | auth | Increments per-profile play count and timestamp. |
+| `GET/POST` | `/api/games/{id}/saves` | auth | A person's saves of a game, each with its device, its date and whether it is in use; or brings one (`kind`, `slot`, `device`, `session`, `core`, `build`, `at`, `use_it`). |
+| `GET` | `/api/games/{id}/saves/latest` | auth | The save in use of a `kind` (and of a memory card's `slot`), and what is known of it in the header `x-save`. `204`: there is none. |
+| `GET` | `/api/games/{id}/files` | auth | The files that a game is in, its own first: a disc's tracks, a playlist's discs. |
+| `GET` | `/api/games/{id}/files/{name}` | auth | A file beside the game, or its own, whole or in parts (`Range`): what a disc's core reads. |
+| `GET` | `/api/saves` | auth | All of a person's saves, by game. |
+| `GET/DELETE` | `/api/saves/{id}` | auth | A save's bytes; or deletes it. |
+| `POST` | `/api/saves/{id}/use` | auth | Every device plays on with this save. |
+| `POST` | `/api/library/rescan` | admin | Re-scans read-only folders and computes `frontend::identify` hashes. |
+| `GET` | `/api/server/info` | auth | Live server overview, public URL, active profile, folders, profiles, keys, scraper status. |
+| `GET/POST` | `/api/server/profiles` | auth/admin | Lists or makes profiles. |
+| `POST` | `/api/server/profiles/switch` | admin | Switches active browser session profile. |
+| `DELETE` | `/api/server/profiles/{id}` | admin | Deletes a non-admin profile and revokes its keys (`admin` is protected). |
+| `POST/DELETE` | `/api/server/folders` | admin | Adds/removes read-only ROM folders and rescans. |
+| `POST` | `/api/server/keys` | admin | Mints scoped/expiring `efk_...` key and returns `pairing_string` + `browser_url`. |
+| `DELETE` | `/api/server/keys/{id}` | admin | Revokes an application key. |
+| `GET/PUT` | `/api/settings` | auth | Per-profile persisted `settings.txt`. |
+| `GET/PUT` | `/api/files` | auth | A person's small files that the app keeps on a disk and a page keeps here: profiles of the cores, controls and layouts, by their names. `PUT` takes those that changed, with `null` for one that is gone. |
+| `GET/PUT` | `/api/hotkeys` | auth | Per-profile persisted `hotkeys.txt` (shared with `Settings -> Controllers -> Hotkeys & Combos` and live in-game tracker). |
+| `GET` | `/api/art/{*key}` | auth | Serves cached artwork with `ETag`, `304`, and `Cache-Control`. |
+
+"Auth" says who may ask: everybody (`public`), who is signed in (`auth`), or only the admin (`admin`).
+
+## Events
+
+`GET /api/events` stays open and sends server-sent events:
+
+| Event | What it says |
+|---|---|
+| `hello` | This connection's number, to ask the metadata worker with. |
+| `library` | There is a new list of games: get `/api/games`. |
+| `meta` | Something came in about a game: its texts, a picture, or how far a scan is. |
+
+The answers' forms are the frontend's own types: `frontend::remote` for games and saves, and `frontend::meta::link` for metadata.

@@ -1,29 +1,45 @@
 # Playing
 
-Choose a game and press **Play**. The emulator comes once, is kept by the browser, and runs there. A gamepad, a
-keyboard and a touch screen all work: press a button, and the page knows the gamepad.
+Choose a game and press **Play**. The emulator comes once, is kept by the browser, and runs there. The server only
+sends files.
 
 ![A game in the page](pictures/playing-dark.webp)
 
+## Gamepads, keys and touch
+
+- **Gamepads** work in the library and in games, several at a time, one for each player. A browser tells a page about a
+  gamepad only after its first button press.
+- **A keyboard** has keys for every console. Arcade games have MAME's: coins on `5` to `8`, starts on `1` to `4`.
+- **A mouse** aims light guns.
+- **Touch** works for the library and the menus, for aiming, and for a DS's lower screen. Buttons on the screen for
+  playing on a phone are in the [app](app.md) and not in the page yet.
+
+**Settings → Controllers** changes them for each console, and the menu over a game for that game only. Choose a button
+of the picture, and press what it should be.
+
+![Controls](pictures/controls-dark.webp)
+
 ## The menu over a game
 
-`F1`, `Escape`, the gamepad's guide button, or both sticks pressed at once. The browser's Back button opens it
-and goes back too.
+`F1`, `Escape`, the gamepad's guide button, or both sticks pressed at once. The browser's Back button opens it and goes
+back too. The game stops meanwhile.
 
 ![The menu over a game](pictures/menu-dark.webp)
 
-What you change there is for this game only: the volume, the picture, the controls, and what the emulator itself
-can do. **Settings → Core Settings** has the same for a whole console, and named profiles.
+What you change there is for this game only, and starts a profile for it:
 
-## Saves
+- **Volume,** in steps of five, or finer with the mouse.
+- **Save States** and **Game Saves** ([more about them](saves.md)).
+- **Controls.**
+- **Video:** scaling in whole steps, the shape of the picture, filters such as those of an old television, and what the
+  emulator itself offers.
+- **Audio,** where the emulator has more than a volume.
+- **Change Disc** for a PlayStation game with several.
 
-What a game saves by itself goes to the server, and every device plays on with it. There are ten slots of
-savestates for each game, with pictures.
+**Settings → Core Settings** has the same for a whole console, with named profiles that games can share. Your profiles are
+kept on the server and go with you.
 
-![Savestates](pictures/states-dark.webp)
-
-An older save is not gone: **Settings → Saves** lists them all, with the device and the date of each, and takes
-another one into use.
+## Shortcuts
 
 | | Gamepad | Keyboard |
 |---|---|---|
@@ -34,24 +50,19 @@ another one into use.
 | Fast forward | Select and L2 | `Tab` |
 | End the game | Select and Start | |
 
-## Controls
-
-Every button can be given another place, for one game or for a whole console.
-
-![Controls](pictures/controls-dark.webp)
-
-Arcade games have MAME's keys: coins on `5` to `8`, and starts on `1` to `4`.
-
-## More discs
-
-A game with several discs has **Change Disc** in its menu.
+**Settings → Controllers → Hotkeys & Combos** changes them.
 
 ## What plays where
 
-Every system plays in the browser but two: N64 and Xbox games play in the emuforge app, from the same library.
+| | Browser | App |
+|---|---|---|
+| N64, Xbox | no | yes |
+| All other consoles and the arcade | yes | yes |
+| Buttons on a touch screen | not yet | yes |
+| Changing discs | PlayStation | PlayStation |
 
 ## Themes
 
-The interface has the app's themes, in dark and light: **Settings → Appearance**.
+The interface has the app's themes, in dark and light: **Settings → Appearance**. Each person chooses their own.
 
 ![Another theme](pictures/themes-dark.webp)

@@ -10,10 +10,13 @@ cores for browsers (<id>.wasm), and what tools/window.py names.
 import argparse
 import json
 import multiprocessing
+import os
+import subprocess
 import pathlib
 import sys
 import tarfile
 import tempfile
+import urllib.parse
 import time
 
 from PIL import Image
@@ -24,7 +27,19 @@ import window  # noqa: E402
 from homebrew import Server, free_port  # noqa: E402
 
 SIZE = (1440, 900)
+PHONE = (860, 1864)
 CORES = ["nesemu", "snesemu", "mdemu", "gbemu", "gbaemu", "msemu"]
+
+
+def played(server):
+    """Saves of a game from a few devices, as a household has them."""
+    game = next(g for g in server.ask("/api/games") if "nova" in g["file"].lower())["id"]
+    day, now = 86_400, int(time.time())
+    for number, (device, ago) in enumerate(
+            [("Living room", 9 * day), ("Steam Deck", 3 * day), ("Pixel", day), ("Desktop", 4000)]):
+        about = {"kind": "battery", "slot": 1, "note": "", "device": device, "core": "nesemu", "build": "0.1.1",
+                 "session": f"shown-{number}", "at": now - ago, "use_it": "true"}
+        server.bring(f"/api/games/{game}/saves?" + urllib.parse.urlencode(about), bytes([number]) * 8192)
 
 
 class Scene:
@@ -138,9 +153,74 @@ def server(s):
     s.wait(1200)
 
 
+def pairing(s):
+    s.click("+ Create Key")
+    s.page.keyboard.type("Sam's phone")
+    s.key("Enter", 500)
+    # It does not end by itself.
+    s.key("Enter", 1200)
+    s.click("Enlarge QR")
+    s.wait(900)
+
+
+def saves(s):
+    s.key("Escape", 500)
+    s.click("Saves")
+    s.wait(1200)
+    s.click("Nova the Squirrel")
+    s.wait(1200)
+
+
+def console(s):
+    s.click("Core Settings")
+    s.wait(900)
+    s.click("Super Nintendo")
+    s.wait(700)
+    s.click("Edit")
+    s.wait(900)
+
+
 def cores(s):
     s.click("Cores")
     s.wait(600)
+
+
+def phone(app, server, tmp, dark, to):
+    """The app as a phone shows it, paired with the same server by a key of its own."""
+    data = pathlib.Path(tmp, "phone")
+    data.mkdir()
+    key = server.ask("/api/server/keys", {"name": "Phone", "profile_id": "admin"})["key"]
+    settings = ["view = tiles", "style = deck", "ambient_hero = on", "online = off", "mobile_mode = on",
+                f"server = home|Home|{server.url}|Admin|{key}", "active_server = home"]
+    (data / "settings.txt").write_text("\n".join(settings) + "\n", encoding="utf-8")
+    env = dict(os.environ, XDG_DATA_HOME=str(data / "cores"), EMUFORGE_SOFTWARE_UI="1")
+    agent = subprocess.Popen([app, "--cpu", "--data-dir", str(data), "--agent"], env=env, text=True, bufsize=1,
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+    def tell(**what):
+        agent.stdin.write(json.dumps(what) + "\n")
+        agent.stdin.flush()
+        said = json.loads(agent.stdout.readline())
+        if "error" in said:
+            raise SystemExit(f"the app: {said['error']}")
+        return said["ok"]
+
+    try:
+        agent.stdout.readline()
+        tell(cmd="resize", width=PHONE[0], height=PHONE[1], scale=2.0, touch=True, dark_mode=dark)
+        png = pathlib.Path(tmp, "phone.png")
+        # The list and its pictures come, and what the app said of it goes.
+        for _ in range(20):
+            tell(cmd="render_png", path=str(png), annotate=False)
+            tell(cmd="tick")
+            time.sleep(0.35)
+        seen = {e["label"].lower() for e in tell(cmd="snapshot", grid=False, include_text=True)["elements"]}
+        if not {g["title"].lower() for g in server.games} & seen:
+            raise SystemExit("the app does not show the server's games")
+        Image.open(png).convert("RGB").save(to, quality=88, method=6)
+    finally:
+        agent.kill()
+        agent.wait()
 
 
 # Each goes on from where the one before it is.
@@ -154,6 +234,10 @@ SCENES = [
     ("controls", "Gamepads and keys", "Every button can be changed, for one game or for a whole console.", controls),
     ("themes", "The app's themes", "The same four, in dark and light.", themes),
     ("server", "People and devices", "A profile for each person, and a key for each device.", server),
+    ("pairing", "A key for a phone",
+     "Scan it with the app, or open it in a browser. The server shows it once, and ends it when you say so.", pairing),
+    ("saves", "Every save, from every device", "Each with its date. An older one is taken into use again here.", saves),
+    ("console", "Settings for a console", "The emulator's own settings, with profiles that games share.", console),
     ("cores", "Emulators that stay new", "The server gets them, and an admin chooses Stable or Nightly.", cores),
 ]
 
@@ -169,6 +253,7 @@ def take(args, out, gpu, dark):
         scene = None
         try:
             server.has_cores(CORES)
+            played(server)
             scene = Scene(server, home, https, dark, gpu)
             scene.sign_in()
             for name, _, _, do in SCENES:
@@ -179,6 +264,9 @@ def take(args, out, gpu, dark):
                 print(name, mode, flush=True)
                 if name == args.only:
                     break
+            if args.app and not args.only:
+                phone(args.app, server, tmp, dark, out / f"phone-{mode}.webp")
+                print("phone", mode, flush=True)
         finally:
             if scene:
                 scene.window.close()
@@ -193,6 +281,7 @@ def main():
     args.add_argument("--cores", default=str(HERE / "cores"))
     args.add_argument("--out", default=str(HERE / "showcase"))
     args.add_argument("--tarball")
+    args.add_argument("--app", help="the emuforge app's program, for a picture of it with this server")
     args.add_argument("--only", help="up to this scene, for trying one out")
     args.add_argument("--software", action="store_true", help="draw on the CPU what a GPU would draw")
     args = args.parse_args()
@@ -211,6 +300,10 @@ def main():
     shots = [{"id": name, "title": title, "caption": caption, "kind": "desktop", "dark": f"{name}-dark.webp",
               "light": f"{name}-light.webp", "width": SIZE[0], "height": SIZE[1]}
              for name, title, caption, _ in SCENES if (out / f"{name}-light.webp").exists()]
+    if (out / "phone-light.webp").exists():
+        shots.append({"id": "phone", "title": "The app, with the same server",
+                      "caption": "The same library and the same saves, with native emulators.", "kind": "mobile",
+                      "dark": "phone-dark.webp", "light": "phone-light.webp", "width": PHONE[0], "height": PHONE[1]})
     manifest = {"generated_by": "tools/capture-showcase.py", "source": "emuforge/homebrew", "shots": shots}
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     if args.tarball:

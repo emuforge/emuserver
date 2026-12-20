@@ -1,18 +1,47 @@
 # emuserver
 
-emuserver is your own games, on your own server, in any browser. It is one container: give it your game
-folders, open its address, and play. The emuforge app on your computers and your phone pairs with it, and
-plays the same library with the same saves.
+emuserver is your own games, on your own server, in any browser. It is one container: give it your game folders,
+open its address, and play. The emuforge app on your computers and your phone pairs with it, and plays the same
+library with the same saves.
 
 ![The library in a browser's window](pictures/library-dark.webp)
 
-- **Nothing to install where you play.** The emulators run in the browser.
-- **Discs start at once.** They are read as they are needed, and not downloaded first
-  ([how](discs.md)).
-- **The same program as the app,** with the same screens, themes, menus and settings ([why](why.md)).
-- **Saves and savestates are on the server,** so you go on where you were, on another device.
-- **No games and no BIOS files** come with it, and its emulators need no BIOS.
-- **Free and open source,** and made by people and their AI agents.
+[Try it in your browser](https://emuforge.org/server/demo/): the real interface with free homebrew games, and no
+server behind it. Then [install it](install.md).
 
-[Try it in your browser](https://emuforge.org/server/demo/): the real interface with free homebrew games, and
-no server behind it. Then [install it](install.md).
+## What it does
+
+**Your library**
+
+- One library from the folders that you have, with the folder names that other front ends use.
+- Games are known by what is in them, so a wrong file name does not matter, and versions of a game are one entry.
+- Covers, banners, logos and texts, looked up when you ask for it, and changed by hand where you like.
+
+**Playing**
+
+- 20 of emuforge's emulators in the browser, with nothing to install, and all 22 in the app.
+- Discs are read as they are needed, and start at once ([how](discs.md)).
+- The same menu as in the app: volume, picture, controls, save slots and the emulator's own settings, for each game
+  or for a console.
+- Gamepads for several players, keyboards, mice, and a finger on a DS's lower screen.
+
+**On every device**
+
+- Saves and savestates are on the server. Start in the browser, go on in the app, and come back
+  ([how](sync.md)).
+- The app downloads games from the server into its own library, to play without it ([the app](app.md)).
+- A profile for each person, and a key for each device, as a QR code or as text.
+
+**Running it**
+
+- One container for x86-64 and arm64. It makes its own certificate, and gets new emulators by itself.
+- Your games are only read. Nothing about you is sent anywhere.
+- No games and no BIOS files come with it, and its emulators need no BIOS.
+
+## How it is made
+
+The page is not a web app that looks like emuforge. It [is the emuforge app](page.md), built for browsers, over an
+interface of our own to the server and to the emulators. [Why it can do this](why.md) says what that makes possible,
+and [Architecture](architecture.md) has the parts and folders.
+
+It is free and open source, under the MPL-2.0, and made by people and their AI agents. It stays that way.

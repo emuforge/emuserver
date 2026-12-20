@@ -1,21 +1,66 @@
-# Architecture and API
+# Architecture
 
-## The page
+emuserver is three repositories together: this one, the [frontend](https://github.com/emuforge/frontend) (the app) and
+[forge](https://github.com/emuforge/forge) (what all of emuforge shares). The emulators come as finished builds.
 
-Every screen is the app's own (`emuforge/frontend`), as WebAssembly: `web-ui/` becomes
-`web/emuserver_web.wasm`. HTML has only the sign-in, two canvases (the game's and the interface's) and
-short messages.
+```text
+   your browser                           the emuforge app
+  ┌──────────────────────────┐           ┌──────────────────────────┐
+  │ the app as WebAssembly   │           │ the app                  │
+  │ cores as WebAssembly     │           │ native cores             │
+  └────────────┬─────────────┘           └────────────┬─────────────┘
+               │  HTTPS: one API for both             │
+  ┌────────────┴──────────────────────────────────────┴─────────────┐
+  │ emuserver                                                       │
+  │   the library    the frontend's own code, over /roms            │
+  │   metadata       the frontend's own code, once for everybody    │
+  │   saves          versions for each person                       │
+  │   cores          fetched, checked, packed, sent                 │
+  │   people         profiles, keys, sessions                       │
+  └────────────┬───────────────────────────────┬────────────────────┘
+               │ only read                     │
+        your game folders                   /config
+```
 
-The page gives the screens and the running core what a browser hears:
+The server links the frontend as a library. Which game a file is, how versions belong together, how a name is looked up: that is the same code as in the app, so
+both always agree.
 
-- The pointer (`ef_hover`, `ef_point`, `ef_drag`, `ef_scroll`), touches, and the keyboard, also for
-  typing (`ef_typing`, `ef_text`).
-- Gamepads (`ef_pads`), for the menus, for Settings -> Controllers and for games.
-- Shortcuts: the app's own (`forge_app::hotkeys`, `ef_poll_game_hotkeys`, `ef_hotkey_for_key`). Each
-  profile has its own, kept by `/api/hotkeys`.
-- In a game, also the pointer and touches: a DS's touch screen, light guns and mice.
+## The repository
 
-## What the server keeps (`$EMUSERVER_DATA_DIR`)
+```text
+server/            the program
+  src/main.rs        the HTTP API, sending files, starting up
+  src/shelf.rs       the library on a thread of its own
+  src/live.rs        what everybody is told as it happens
+  src/saves.rs       saves and savestates
+  src/webcores.rs    the cores for browsers: channels, downloads, checks
+  src/admin.rs       folders, profiles, keys
+  src/auth.rs        signing in
+  src/web.rs         the page's own files
+  tests/             the server over HTTP, and the app's client against it
+web-ui/            the app as WebAssembly
+  src/lib.rs         the functions that a page calls
+  src/game.rs        the game in the worker, as the app's menu sees it
+  src/overlay.rs     the screen while a game loads
+web/               the page
+  app.js             what the browser hears, and what the app asks for
+  core-worker.js     runs an emulator
+  interface-picture.js, game-picture.js    draw with WebGL 2
+  picture-worker.js  unpacks covers and banners
+  audio-worklet.js   plays the sound
+  cache.js           what the browser keeps
+root/              the container's services
+tools/             building, packing, checks, the pictures and the demo
+docs/              this documentation
+```
+
+From the frontend it uses `library`, `identify` and `games` (what is there), `meta` (looking up), `remote` (the form in which server and app talk about games and
+saves) and, for the page, all of the screens. From forge it uses `forge-app` (settings, controls, menus, drawing), `forge-disc` (discs) and `forge-wasm` (cores in
+browsers).
+
+## What the server keeps
+
+In `/config`, or `EMUSERVER_DATA_DIR`:
 
 | Path | Contents |
 |---|---|
@@ -27,6 +72,14 @@ The page gives the screens and the running core what a browser hears:
 | `saves/<profile>/<system>-<game>/` | Battery saves and states. A game is known by what is in it, so its saves stay with it when its file is renamed or moved. |
 
 Game files under configured ROM folders are strictly read-only and never modified, moved, or deleted.
+
+## From a file to a game on the screen
+
+1. **The shelf** lists the folders. It is a thread with the library's database, and requests read its last list, so nobody waits for a scan.
+2. **Each new file is identified** from its content. For discs and arcade sets, the server asks the native core of that console.
+3. **The core for browsers** is fetched when the first game of its console is there.
+4. **Everybody who is connected** hears that the list is a new one, and gets it.
+5. **Play:** the page fetches the core and the save in use, opens the game, and the worker runs it. The app does the same with a native core.
 
 ## Cores for browsers
 
@@ -73,42 +126,14 @@ with more delay.
   (`efk_<id>_<secret>@<url>`), and for a browser `<url>/#key=efk_<id>_<secret>`, whose last part a
   browser does not send, so that no log has it.
 
-## HTTP API
+## What the page is told
 
-| Method | Path | Auth | Notes |
-|---|---|---|---|
-| `GET` | `/api/me` | public | Returns active session authentication, profile ID/name, and `is_admin`. |
-| `POST` | `/api/auth/login` | public | Accepts `efr_...`, `efk_...`, or `efk_...@host`; sets `HttpOnly; SameSite=Strict` cookie. |
-| `POST` | `/api/auth/logout` | any | Clears active session. |
-| `GET` | `/api/cores` | auth | The cores that play in a browser: sizes, release (`tag`, `channel`), the releases that there are (`stable`, `nightly`), the channel that is `wanted`, and what each says of itself (`hello`). |
-| `PUT` | `/api/cores/{id}/channel` | admin | Takes a core from another channel: `{"channel": "stable"}`, `"nightly"`, or `"own"` for the one in the folder of own cores. |
-| `POST` | `/api/cores/check` | admin | Looks for newer cores now. |
-| `GET` | `/api/cores/coming` | auth | The emulators whose first core the server is still getting: a game of theirs that is started waits for it. |
-| `GET` | `/api/cores/{id}` | auth | The core, packed; `?v=` is its version, and that address never changes what it has. |
-| `GET` | `/api/games` | auth | Each game's file (`frontend::remote::RemoteGame`): its system, name, size, what it is, and how often this person played it. |
-| `GET` | `/api/events` | auth | Server-sent events: `hello` (the number to ask with), `meta` (what the metadata worker says) and `library` (the list of games is a new one). |
-| `POST` | `/api/meta/ask?client=N` | auth | Asks the metadata worker, as that number. Only an admin may change or look up anything; the others see what is known. |
-| `GET` | `/api/games/{id}/rom` | auth | Read-only ROM bytes with `Range` (`206`), `ETag`, `304`, COOP/COEP headers. |
-| `POST` | `/api/plays/{id}` | auth | Increments per-profile play count and timestamp. |
-| `GET/POST` | `/api/games/{id}/saves` | auth | A person's saves of a game, each with its device, its date and whether it is in use; or brings one (`kind`, `slot`, `device`, `session`, `core`, `build`, `at`, `use_it`). |
-| `GET` | `/api/games/{id}/saves/latest` | auth | The save in use of a `kind` (and of a memory card's `slot`), and what is known of it in the header `x-save`. `204`: there is none. |
-| `GET` | `/api/games/{id}/files` | auth | The files that a game is in, its own first: a disc's tracks, a playlist's discs. |
-| `GET` | `/api/games/{id}/files/{name}` | auth | A file beside the game, or its own, whole or in parts (`Range`): what a disc's core reads. |
-| `GET` | `/api/saves` | auth | All of a person's saves, by game. |
-| `GET/DELETE` | `/api/saves/{id}` | auth | A save's bytes; or deletes it. |
-| `POST` | `/api/saves/{id}/use` | auth | Every device plays on with this save. |
-| `POST` | `/api/library/rescan` | admin | Re-scans read-only folders and computes `frontend::identify` hashes. |
-| `GET` | `/api/server/info` | auth | Live server overview, public URL, active profile, folders, profiles, keys, scraper status. |
-| `GET/POST` | `/api/server/profiles` | auth/admin | Lists or makes profiles. |
-| `POST` | `/api/server/profiles/switch` | admin | Switches active browser session profile. |
-| `DELETE` | `/api/server/profiles/{id}` | admin | Deletes a non-admin profile and revokes its keys (`admin` is protected). |
-| `POST/DELETE` | `/api/server/folders` | admin | Adds/removes read-only ROM folders and rescans. |
-| `POST` | `/api/server/keys` | admin | Mints scoped/expiring `efk_...` key and returns `pairing_string` + `browser_url`. |
-| `DELETE` | `/api/server/keys/{id}` | admin | Revokes an application key. |
-| `GET/PUT` | `/api/settings` | auth | Per-profile persisted `settings.txt`. |
-| `GET/PUT` | `/api/files` | auth | A person's small files that the app keeps on a disk and a page keeps here: profiles of the cores, controls and layouts, by their names. `PUT` takes those that changed, with `null` for one that is gone. |
-| `GET/PUT` | `/api/hotkeys` | auth | Per-profile persisted `hotkeys.txt` (shared with `Settings -> Controllers -> Hotkeys & Combos` and live in-game tracker). |
-| `GET` | `/api/art/{*key}` | auth | Serves cached artwork with `ETag`, `304`, and `Cache-Control`. |
+Every screen is the app's own ([the page is the app](page.md)). It is given what a browser hears:
+
+- The pointer (`ef_hover`, `ef_point`, `ef_drag`, `ef_scroll`), touches, and the keyboard, also for typing (`ef_typing`, `ef_text`).
+- Gamepads (`ef_pads`), for the menus, for Settings → Controllers and for games.
+- Shortcuts: the app's own (`forge_app::hotkeys`, `ef_poll_game_hotkeys`, `ef_hotkey_for_key`). Each profile has its own, kept by `/api/hotkeys`.
+- In a game, also the pointer and touches: a DS's touch screen, light guns and mice.
 
 ## Metadata
 
@@ -123,21 +148,6 @@ and what it says (`frontend::meta::link`):
 - What changes for everybody (a scan, an edit, a picture) is told to everybody who is connected. What
   one asked for is told to that one.
 - A connection that ends is made again, and what is on the screen is asked about again.
-
-## What works where
-
-| | Browser | App |
-|---|---|---|
-| Library, search, versions | yes | yes |
-| Metadata: cached, scans, search, edits, artwork | yes | yes |
-| Pairing | key or link | a pairing key from the clipboard |
-| Playing | cores as WebAssembly | downloads a cartridge once; reads a disc as it is needed |
-| Discs | CHD, and CUE with its files, are streamed; a ZIP is downloaded | the same, and CCI and XISO |
-| Changing the disc of a running game | yes | yes |
-| Saves: battery, PlayStation card, Xbox saved games | the first two | yes |
-| Savestates on the server | yes | yes, but the Xbox's, which stay on the device |
-| The list of saves, to take another into use | yes | yes |
-| Streamed sessions | no | no |
 
 ## The menu over a game
 
@@ -158,58 +168,32 @@ The browser's Back goes back in here: out of a page of the settings or a menu, f
 game, and from a game to the library. Only from the library does it leave the page. For that the page
 keeps one entry of its own in the history while there is something to go back from.
 
-## How the interface is drawn
+## Saves and discs
 
-With a GPU, the wasm paints nothing: it records a list of what to draw (`forge_app::ui_gpu`), as the
-app does, and `web/interface-picture.js` draws the list with WebGL 2 and the app's own shader. The
-animations are the app's too. Nothing is drawn while nothing changes.
+[How things stay in sync](sync.md) and [How discs are streamed](discs.md) have these. In the code:
 
-Without one, the app paints the pixels on the CPU, with no animations. A browser may offer a WebGL that
-the CPU runs (llvmpipe, SwiftShader), which costs more than that: the page knows them by their names,
-from the same list as the app, and uses WebGL neither for the interface nor for a game's picture then.
-When a GPU goes away and does not come back, the CPU goes on.
+| | App | Browser | Server |
+|---|---|---|---|
+| Saves | `frontend::server_saves` | `web/app.js` | `server/src/saves.rs` |
+| Savestates | `frontend::server_states` | `web-ui/src/game.rs` | the same |
+| Discs | `frontend::server_files` | `FileReader` in `emuforge-wasm.mjs` | `send_file` |
+| Downloads | `frontend::server_download` | | the same |
+| The cache | `frontend::server_sync` | `web/cache.js` | |
+| Discs of one game | `frontend::library::discs_of` | the same | `frontend::games::files_of` |
 
-`?draw=cpu` or `?draw=gpu` in the address chooses by hand.
+An arcade set comes with those of the same parent, as a clone's ZIP often has only the chips that differ. ROMs that are only in a device's or another game's ZIP do
+not come yet.
 
-## The game's picture
+## What works where
 
-The page draws it with the app's own shader (`forge_app::picture`, `web/game-picture.js`), where the app
-would have it for the settings Aspect and Integer scaling. The canvas has a dot for each pixel of the
-screen, so the browser scales nothing.
-
-## Saves
-
-Of what a game keeps by itself, one save is **in use**: the one that was written last, unless a
-person takes another one into use. Every device plays on with it. The others are kept, each with its
-device and its date. What is written in one time of play is one save. Savestates are each their own.
-
-The app gets the save in use before a game starts, and brings what it kept after it ended
-(`frontend::server_saves`). A save that only the device had goes to the server before another one
-takes its place. The ten slots of savestates are the same everywhere: the last state that was saved
-in a slot is in it, and one that another device saved there in the meantime is kept beside the
-slots. They come and go while the game runs, so that it does not wait for them, and each has its
-picture (`PUT /api/saves/{id}/picture`). A PlayStation's memory card is one for all of its games, as the core has it. An
-Xbox title's folders go as one `tar`.
-
-## Discs
-
-The app reads a disc's files from the server in blocks of 256 KiB, and some ahead
-(`frontend::server_files`). They are kept in the app's cache, of 64 GiB at most, and the games that
-were not played for longest make room. A read waits for its block, and so does the game. A core
-gets them through `emuforge_files` (`emuforge.h`, interface 0.3). With an older core, the app
-downloads the file first.
-
-An arcade set comes with those of the same parent, as a clone's ZIP often has only the chips that
-differ. ROMs that are only in a device's or another game's ZIP do not come yet.
-
-In the browser the core runs in a worker, which reads the disc over HTTP in the same blocks
-(`FileReader` in `emuforge-wasm.mjs`) and keeps up to 192 MiB of it in memory. The browser's own
-cache has the rest for the next time. `GET /api/games/{id}/files` says which files a game is in.
-
-The discs of a game are the files whose names differ only by "Disc 1". The menu over the game puts
-another one in: a streamed one at once, a ZIP once it is downloaded. The session is of that disc from
-then on, as its savestates are, and the game starts with it the next time.
-
-The server gets the native cores of its discs' systems from the hub, as only they know what a disc
-is. `EMUSERVER_CORE_DOWNLOADS=off` turns that off. A disc without its core is known by its first
-bytes and its size until there is one.
+| | Browser | App |
+|---|---|---|
+| Library, search, versions | yes | yes |
+| Metadata: cached, scans, search, edits, artwork | yes | yes |
+| Pairing | key or link | a pairing key from the clipboard |
+| Playing | cores as WebAssembly | downloads a cartridge once; reads a disc as it is needed |
+| Discs | CHD, and CUE with its files, are streamed; a ZIP is downloaded | the same, and CCI and XISO |
+| Changing the disc of a running game | yes | yes |
+| Saves: battery, PlayStation card, Xbox saved games | the first two | yes |
+| Savestates on the server | yes | yes, but the Xbox's, which stay on the device |
+| The list of saves, to take another into use | yes | yes |

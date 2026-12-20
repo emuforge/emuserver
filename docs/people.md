@@ -2,25 +2,41 @@
 
 ![Settings, Server](pictures/server-dark.webp)
 
-**A profile** is a person: each has their own saves, savestates, settings and controls. Make one in
-**Settings → Server → New Profile**.
+## Profiles
 
-**A key** signs in one device of a profile. **Create Key** shows it once, as a QR code and as text:
+A profile is a person. Each has their own saves, savestates, settings, controls, shortcuts and theme. What is on the
+server is the same for all: the games, their pictures and texts, and the emulators.
+
+Make one in **Settings → Server → New Profile**. The admin can switch to another profile there, to see what that person
+sees.
+
+## Keys
+
+A key signs in one device of one profile. **Create Key** asks for whom it is and when it ends, and shows it once, as a QR
+code and as text:
 
 - **A browser** opens the link in the QR code, and is signed in.
-- **The emuforge app on Android** scans the code, with the camera or from a picture.
-- **The app on a computer** takes the text: copy it, and choose **Settings → Server → Pair Server**.
+- **The app on Android** scans the code, with the camera or from a picture. The code can be saved as a picture to send it
+  to somebody.
+- **The app on a computer** takes the text ([how](app.md#pairing)).
 
-A key can end by itself after some days, and **Revoke** ends it at once. The server keeps only a fingerprint of
-it, so a key that is lost is made again and not looked up.
+The list says when each key was last used. **Revoke** ends one at once, also for a browser that is signed in with it. The
+server keeps only a fingerprint of a key, so one that is lost is made again and not looked up.
 
-Only the admin changes the server: its folders, people, keys, emulators and what is known of games.
+## Who may do what
 
-## The app
+| | Admin | Others |
+|---|---|---|
+| Play, save, change their own settings | yes | yes |
+| See what is known of a game | yes | yes |
+| Look up or change names and pictures | yes | no |
+| Folders, profiles, keys, emulators | yes | no |
 
-The [emuforge app](https://emuforge.org/frontend/) shows the server's library in place of its own, and plays
-with its native emulators, so the N64 and the Xbox are there too. It asks about the server's certificate once, as
-a browser does, and asks again if the server has another one.
+The root key is the admin's, and signs in as the admin from anywhere. It is in `/config/root_key`. To change it, delete
+that file and start the container again: it makes a new one.
 
-**Download to Local Library** in a game's actions copies a game into the app's own folder, to play without the
-server.
+## Letting people in from outside
+
+Anybody with a key can reach your library from wherever your server can be reached. Use a certificate that browsers
+trust, behind a [reverse proxy](install.md#behind-a-reverse-proxy) or with a VPN, and give each person a key of their own,
+so that you can end one without the others.

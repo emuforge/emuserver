@@ -1,0 +1,54 @@
+# When something is wrong
+
+Look at what the server says first:
+
+```bash
+docker logs -f emuserver
+```
+
+## The page does not open
+
+- It is `https://`, and port 8443. Plain `http://` gets no answer there.
+- The browser warns about the certificate, as nobody vouches for it. Accept it, or use
+  [one of your own](install.md#a-certificate-of-your-own).
+
+## There are no games
+
+- The folder needs a name that says which console it is for ([the list](games.md#folders)).
+- The user with `PUID` and `PGID` has to be able to read them. This has to list them:
+  `docker exec -u abc emuserver ls /roms`.
+- Games that came later need **Settings → Library → Rescan All Folders**.
+
+## A game is there, but does not start
+
+- **"the server has no ... for browsers yet":** it could not get the emulator. `docker logs` says why. **Settings → Cores →
+  Check Now** tries again.
+- **N64 and Xbox** games do not play in browsers. Use the [app](app.md).
+- **An arcade game** needs its whole set, with the files of its parent. A game that also needs a hard disk or CD
+  (`.chd` in a folder of its own) does not play from a server yet.
+
+[Each emulator's page](https://emuforge.org/#emulators) says how far which game runs.
+
+## It stutters
+
+- **Sound that crackles, or a slow picture:** the device is too slow for this emulator, or has no GPU. **Settings → About**
+  and the browser's own page about its GPU (`chrome://gpu`) say what it has. The [app](app.md) needs less.
+- **A disc game that stops for a moment, again and again:** the network is slow. Use `.chd`, which is smaller, or download
+  the game into the app's library.
+- **Sound with a long delay:** the page was opened over plain HTTP. Use HTTPS.
+
+## The gamepad does nothing
+
+Press a button on it while the page is open: the browser tells the page only then. It needs HTTPS too. The system may give
+a gamepad to another program, such as Steam.
+
+## A save is not the one that you expected
+
+**Settings → Saves** has all of them with their dates and devices. Take the right one into use. Nothing was overwritten by
+another device.
+
+## Say what you found
+
+[Open an issue](https://github.com/emuforge/emuserver/issues), with what you did, what you saw, and what
+`docker logs` said. Leave out your keys. Or let your agent do it: the
+[harness](https://github.com/emuforge/harness) has the way for that.

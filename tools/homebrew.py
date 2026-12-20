@@ -91,6 +91,12 @@ class Server:
             got = answer.read()
         return got if raw else json.loads(got or b"null")
 
+    def bring(self, path, body):
+        """Sends bytes, such as a save."""
+        request = urllib.request.Request(self.url + path, method="POST", data=body, headers={
+            "Authorization": f"Bearer {self.key}", "Content-Type": "application/octet-stream"})
+        urllib.request.urlopen(request).close()
+
     def identified(self):
         end = time.time() + 60
         while time.time() < end:

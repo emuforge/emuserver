@@ -1,42 +1,64 @@
 # Why it can do this
 
-emuforge makes all of it: the emulators, the app, the server and the page. So what one part needs of another can
-be put where it belongs, and is there for all of them.
+A server for games usually connects things that others made: emulators from many projects, built for a browser by somebody
+else, behind a page that knows little of them. What such an emulator cannot do, the page cannot add.
 
-## Made for browsers from the start
+emuforge makes every layer itself:
 
-An emuforge emulator is one core in Rust, and the same core is built for Linux, Windows, macOS, Android, iOS and
-WebAssembly. A browser is one of the places that a release is built for, on the same day as the others. The N64
-and the Xbox are not there yet, and play in the app.
+```text
+  the server        your folders, people, saves, emulators          emuserver
+  the interface     library, menus, settings, sync                  frontend
+  the shared parts  pictures, sound, input, discs, savestates       forge
+  the emulators     22 consoles and the arcade, in Rust             nesemu, ps1emu, xbemu, ...
+```
 
-Performance is a top priority, as many people play on small computers. A core that is made faster is faster in the
+So what one layer needs of another is put where it belongs, once, and all of them have it. These are some examples.
+
+## Discs that start at once
+
+An emulator normally opens a file. Ours ask for bytes, and whoever runs them decides where those come from. That is one
+small interface in forge, and since then a server can stream a disc to any of our emulators on any platform. Nobody could
+add that from outside. [How discs are streamed](discs.md) follows a sector all the way.
+
+## One program for the desktop and the browser
+
+The page's screens are the app's, from the same source. A theme, a menu or a fix is made once. The
+[page is the app](page.md), and JavaScript is only the thin layer between it and the browser.
+
+## Browsers are not an afterthought
+
+An emuforge emulator is one core in Rust, and that core is built for Linux, Windows, macOS, Android, iOS and WebAssembly. A
+browser is one of the places that a release is built for, on the same day as the others. There is no port that is months
+behind. N64 and Xbox are not there yet, and play in the app.
+
+Performance is a top priority, as many people play on small computers. What makes a core faster makes it faster in a
 browser too.
 
-## The same program, not a copy of it
+Everything has a fast way on a GPU and a way without one. The interface, the pictures and the filters are drawn with the
+app's shaders, and on a machine without a GPU the processor draws all of it.
 
-The page's interface is the app: the same code, as WebAssembly. A theme, a menu or a setting is written once, and is
-in both. JavaScript only brings it what a browser hears, and carries what it asks for.
+## Saves that go anywhere
 
-It is drawn on the GPU, with the app's own shaders. Where there is no GPU, the same interface is drawn on the
-processor, and a game's picture too, so it also works on a machine without one.
+A savestate from the browser loads in the app, as it is the same core that wrote it, in one format that all of our
+emulators share. Nothing is converted.
 
-## Discs as they are needed
+## No BIOS files
 
-To read a disc over a network, the emulator, the disc's reader, the page and the server have to agree on how. Here
-they are all ours: [how discs are streamed](discs.md).
+Our emulators have their own replacement for what a console had built in. So a server needs only your games, and there is
+no list of files to look for.
 
 ## Made by people and their agents
 
-That is a lot of software for a few people. It exists because people steer AI agents that write it, test it and
-repair it, in the open. Every part says how it was made, and tests that anybody can repeat say if it works.
+That is a lot of software for a few people. It exists because people steer AI agents that write it, test it and repair it,
+in the open. Every part says how it was made, and tests that anybody can repeat say if it works.
 
-You can help in the same way: [start here](https://github.com/emuforge/harness), with the agent that you have, and
-ask it what needs doing.
+You can help in the same way. Clone the [harness](https://github.com/emuforge/harness), start the agent that you have in it,
+and ask what needs doing. Testing your own games, finding what is wrong, writing and drawing all help too.
 
 emuforge is free, open source and driven by its community, and stays so.
 
 ## What comes next
 
-- Games that run on the server, with their picture streamed, for what a device cannot play itself.
-- Playing together on one couch, with several people and several screens.
-- Signing in with other services.
+- **Games that run on the server,** with their picture streamed, for what a device cannot play itself.
+- **Playing together on one couch,** with several people and several screens.
+- **Signing in with other services.**

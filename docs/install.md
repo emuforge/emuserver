@@ -1,7 +1,11 @@
 # Install it and sign in
 
-emuserver is a container for x86-64 and arm64. Choose a folder for what it keeps, and name the folder that
-your games are in. It only reads the games.
+## What you need
+
+- A computer that runs Docker or another container engine, x86-64 or arm64. The server itself has little to do: it
+  lists games and sends files, and the emulators run where you play.
+- Your own games in folders ([which names](games.md)).
+- A folder for what it keeps: a few hundred megabytes for emulators and pictures, and your saves.
 
 ## Compose
 
@@ -37,7 +41,8 @@ docker run -d \
   ghcr.io/emuforge/emuserver:latest
 ```
 
-`PUID` and `PGID` are the numbers of a user who can read your games: `id` says yours.
+`PUID` and `PGID` are the numbers of a user who can read your games: `id` says yours. `:ro` makes sure that nothing
+in the container can write to them.
 
 ## The first sign-in
 
@@ -48,24 +53,44 @@ docker run -d \
    docker exec emuserver cat /config/root_key
    ```
 
-3. Paste it into the page. Your games are there, and get their names while you look.
+3. Paste it into the page. Your games are listed at once, and get their names and emulators while you look.
 
-Keep the root key for yourself. Other people and devices get [keys of their own](people.md).
+Keep the root key for yourself. Other people and devices get [keys of their own](people.md). A browser stays signed
+in for 30 days.
+
+## What happens at the first start
+
+- **Every game file is read once,** to find out what it is. A large library takes some minutes, and you can play
+  meanwhile. The next start only reads what is new or changed.
+- **The emulators come** for the consoles that you have games of, from emuforge's releases.
+- **Pictures and texts do not come by themselves.** An admin asks for them in
+  [Settings → Metadata](games.md#names-texts-and-pictures).
 
 ## A certificate of your own
 
-Put it in place of the one in `/config/ssl`, as `cert.pem` (with its chain) and `cert.key`. It is used within
-a minute, and after it is renewed too.
+Put it in place of the one in `/config/ssl`, as `cert.pem` (with its chain) and `cert.key`. It is used within a
+minute, and after it is renewed too, without a restart.
 
-With a certificate that the browser trusts, the page can be installed as an app: **Install** in the address
-bar, or **Add to Home Screen** on a phone.
+HTTPS matters here. Browsers give a page gamepads, the clipboard and sound with little delay only over HTTPS. The
+server's own certificate is enough for that once you accepted it.
+
+With a certificate that the browser trusts, the page can also be installed as an app: **Install** in the address bar,
+or **Add to Home Screen** on a phone.
 
 ## Behind a reverse proxy
 
-A proxy that does not check the certificate can be given `https://emuserver:8443`. For another one, there is
-plain HTTP on port 8000 inside of the container: put the proxy in the same Docker network, give it
-`http://emuserver:8000`, and do not publish that port. The proxy has to send `X-Forwarded-Proto` and `Host` (or
-`X-Forwarded-Host`). emuserver can also be in a folder of a site.
+A proxy that does not check the certificate can be given `https://emuserver:8443`. For another one, there is plain
+HTTP on port 8000 inside of the container: put the proxy in the same Docker network, give it `http://emuserver:8000`,
+and do not publish that port.
+
+The proxy has to send:
+
+- `X-Forwarded-Proto`, and `Host` or `X-Forwarded-Host`: new keys are made for that address. Or set
+  `EMUSERVER_PUBLIC_URL`.
+- `Range` as it came, and no limit on the time or size of answers: discs are read in parts.
+
+It must not hold back what comes slowly: `/api/events` is a stream that stays open. emuserver can also be in a folder
+of a site, such as `https://example.com/games/`.
 
 ## Updates
 
@@ -74,7 +99,13 @@ docker compose pull emuserver && docker compose up -d emuserver
 ```
 
 Everything that is yours is in `/config` and stays. The emulators are newer by themselves
-([the emulators](cores.md)).
+([the emulators](cores.md)), so an update of the container is for the server and its page.
+
+## What to back up
+
+`/config`. It has the saves of everybody, the profiles and keys, your own names and pictures, and the settings. What
+can be had again is in `web-cores`, `cores` and `pictures`. Stop the container first, or use a snapshot, as its
+databases are written to while it runs.
 
 ## What can be set
 
@@ -84,3 +115,5 @@ Everything that is yours is in `/config` and stays. The emulators are newer by t
 | `TZ` | The time zone. |
 | `EMUSERVER_PUBLIC_URL` | The address that keys and QR codes are for. Without it, it is the one that you opened. |
 | `EMUSERVER_CORE_DOWNLOADS` | `off`: no emulators are downloaded, and those in `/config/own-cores` are used. |
+
+Each can be read from a file too: `FILE__EMUSERVER_PUBLIC_URL=/run/secrets/address`.
