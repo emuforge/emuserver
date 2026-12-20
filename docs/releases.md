@@ -1,6 +1,6 @@
 # Releases
 
-## Next
+## 0.1.0
 
 The first one.
 
@@ -13,4 +13,5 @@ The first one.
 - Several gamepads, one for each player.
 - Profiles for the people of a household, and a key for each device.
 - A key's QR code can be saved as a picture, to send to somebody.
+- The app downloads games from the server into its own library, to play without it.
 - A container for x86-64 and arm64, with HTTPS.

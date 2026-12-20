@@ -6,10 +6,10 @@
   <meta name="theme-color" content="#0d1017">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black">
-  <link rel="icon" id="page-icon" href="icons/emuforge-192.png" type="image/png">
+  <link rel="icon" id="page-icon" href="icons/emuserver-192.png" type="image/png">
   <link rel="apple-touch-icon" href="icons/apple-touch-180.png">
   <link rel="manifest" href="manifest.webmanifest" crossorigin="use-credentials">
-  <title>emuforge</title>
+  <title>emuserver</title>
   <style>
     :root {
       color-scheme: dark;
@@ -79,7 +79,7 @@
       border-radius: 16px;
       box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
     }
-    .login-card h1 { margin: 0 0 6px; font-size: 24px; letter-spacing: -0.02em; }
+    .login-card h1 { display: flex; align-items: center; gap: 10px; margin: 0 0 10px; font-size: 24px; letter-spacing: -0.02em; }
     .login-card p { margin: 0 0 20px; color: #96a2b8; font-size: 14px; line-height: 1.45; }
     .login-card input {
       width: 100%;
@@ -130,7 +130,7 @@
 
   <div id="login-overlay">
     <form class="login-card" id="login-form">
-      <h1>emuforge</h1>
+      <h1><img src="icons/emuserver-192.png" alt="" width="40" height="40">emuserver</h1>
       <p>Enter your root key (<code>efr_...</code>) or a device pairing key (<code>efk_...</code> / <code>efk_...@host</code>).</p>
       <input id="key-input" type="password" placeholder="efr_... or efk_..." autocomplete="current-password" autofocus>
       <button type="submit">Sign in</button>

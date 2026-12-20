@@ -167,11 +167,16 @@ def check(browser, url, root, game):
     admin.wait("Back goes from the menu to the game", lambda: not menu() and admin.page.evaluate(playing))
     admin.page.go_back()
     admin.wait("and from the game to the library", lambda: not admin.page.evaluate(playing))
-    assert tab() == ["emuforge", "http"], f"the tab is emuforge's again, and not {tab()}"
+    assert tab() == ["emuserver", "http"], f"the tab is emuserver's again, and not {tab()}"
     admin.click("Settings")
     admin.click("Core Settings")
     admin.wait("the cores have their settings", lambda: "CORE PROFILES" in " ".join(admin.texts()))
-    assert any(admin.core in text for text in admin.texts()), f"{admin.core} has settings"
+    # The list is longer than the window.
+    admin.page.mouse.move(900, 500)
+    def listed():
+        admin.page.mouse.wheel(0, 300)
+        return any(admin.core in text for text in admin.texts())
+    admin.wait(f"{admin.core} has settings", listed)
     admin.page.go_back()
     admin.wait("and Back goes out of them", lambda: "Back to Library" not in admin.texts())
     plays = [g["plays"] for g in admin.api("GET", "/api/games") if g["id"] == file]
