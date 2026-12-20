@@ -1,5 +1,16 @@
 # Releases
 
+## 0.1.1
+
+Full mobile touch parity in the browser: both the interface and in-game per-console touch controllers now work on phones and tablets.
+
+### What is new
+
+- **Mobile interface touch gestures**: touch-and-drag vertical and horizontal scrolling across the library, system tabs, settings, and pause menu using forge-app's shared DPI-scaled gesture recognizer, with rubber-band overscroll, kinetic fling, direct 1:1 slider dragging, tap-on-release selection, and safe-area inset handling.
+- **In-game per-console touch controller overlays**: the shared multi-touch virtual controllers from the native app now render over WebAssembly cores in the browser (Overlay and Bezel modes, portrait and landscape layouts, 8-way D-pad, thumb-rolling face buttons, analog sticks, arcade sticks and pedals, on-screen Menu button, and live WYSIWYG editing in the in-game Pause Menu, synced per profile on the server).
+- **Physical gamepad auto-hide and direct screen taps**: pressing a physical gamepad hides the on-screen buttons and expands the game picture automatically; tapping the screen brings them back. Taps on the game screen outside controls still pass through for DS touchscreens, light guns, and paddles.
+- **Dynamic controller switching support**: the browser worker now forwards initial and live mid-game controller hints (such as per-game arcade layouts and PlayStation DualShock activation) as updated emulator cores are released.
+
 ## 0.1.0 - Alpha baseline
 
 The first release of emuserver: your own games, on your own server, in any browser and in the emuforge app.

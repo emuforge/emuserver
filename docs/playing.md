@@ -11,8 +11,7 @@ sends files.
   gamepad only after its first button press.
 - **A keyboard** has keys for every console. Arcade games have MAME's: coins on `5` to `8`, starts on `1` to `4`.
 - **A mouse** aims light guns.
-- **Touch** works for the library and the menus, for aiming, and for a DS's lower screen. Buttons on the screen for
-  playing on a phone are in the [app](app.md) and not in the page yet.
+- **Touch** works across the library, menus, and games on phones and tablets: drag-to-scroll with momentum, horizontal tab and carousel swiping, direct slider dragging, per-console multi-touch controller overlays (Overlay and Bezel layouts, editable from Settings or the in-game Pause Menu), plus aiming and a DS's lower screen. Connecting and pressing a physical gamepad hides the on-screen buttons automatically; tapping the screen brings them back.
 
 **Settings → Controllers** changes them for each console, and the menu over a game for that game only. Choose a button
 of the picture, and press what it should be.
@@ -60,7 +59,7 @@ kept on the server and go with you.
 |---|---|---|
 | N64, Xbox | no | yes |
 | All other consoles and the arcade | yes | yes |
-| Buttons on a touch screen | not yet | yes |
+| Buttons on a touch screen | yes | yes |
 | Changing discs | PlayStation | PlayStation |
 
 ## Themes
