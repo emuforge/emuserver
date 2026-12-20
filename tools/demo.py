@@ -22,10 +22,7 @@ HERE = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(HERE / "tools"))
 from homebrew import Server  # noqa: E402
 
-# Their games are large, or no browser plays them yet.
-LEFT_OUT = ("n64",)
-SYSTEMS = {"nes": "nesemu", "snes": "snesemu", "md": "mdemu", "gb": "gbemu", "gba": "gbaemu", "sms": "msemu",
-           "wonderswan": "wsemu"}
+SYSTEMS = {"nes": "nesemu", "snes": "snesemu", "md": "mdemu", "gb": "gbemu", "gba": "gbaemu", "sms": "msemu"}
 
 
 class Events:
@@ -73,7 +70,7 @@ def main():
         if not (out / "data/me.json").is_file() and any(out.iterdir()):
             raise SystemExit(f"{out} has something else in it")
         shutil.rmtree(out)
-    server = Server(args.homebrew, args.server, args.web, args.cores, leave_out=LEFT_OUT)
+    server = Server(args.homebrew, args.server, args.web, args.cores)
     try:
         server.has_cores(SYSTEMS.values())
         make(server, pathlib.Path(args.web), out)

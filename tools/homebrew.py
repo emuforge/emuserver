@@ -12,6 +12,8 @@ import time
 import urllib.request
 
 HERE = pathlib.Path(__file__).resolve().parent.parent
+# What is shown to people: systems that play in a browser, and games that play well on them.
+LEFT_OUT = ("n64", "battle-4tris", "bug-witch", "harpoon-moon", "super-apocalux", "ucity")
 PICTURES = (("cover", "art_grid", "grid"), ("hero", "art_hero", "hero"), ("logo", "art_logo", "logo"))
 
 
@@ -22,16 +24,16 @@ def free_port():
 
 
 class Server:
-    """Runs until `close`. `leave_out` are systems whose games are not in its library."""
+    """Runs until `close`."""
 
-    def __init__(self, homebrew, binary, web, cores, leave_out=(), port=None, tls=None):
+    def __init__(self, homebrew, binary, web, cores, port=None, tls=None):
         self.tmp = tempfile.TemporaryDirectory(prefix="emuserver-homebrew-")
         root = pathlib.Path(self.tmp.name)
         self.data, self.roms = root / "data", root / "roms"
         self.data.mkdir()
         self.homebrew = pathlib.Path(homebrew).resolve()
         catalog = json.loads((self.homebrew / "catalog.json").read_text(encoding="utf-8"))
-        self.games = [g for g in catalog["games"] if g["system"] not in leave_out]
+        self.games = [g for g in catalog["games"] if not {g["system"], g["slug"]} & set(LEFT_OUT)]
         for game in self.games:
             to = self.roms / game["system"] / pathlib.Path(game["rom"]).name
             to.parent.mkdir(parents=True, exist_ok=True)

@@ -24,7 +24,7 @@ import window  # noqa: E402
 from homebrew import Server, free_port  # noqa: E402
 
 SIZE = (1440, 900)
-CORES = ["nesemu", "snesemu", "mdemu", "gbemu", "gbaemu", "msemu", "wsemu"]
+CORES = ["nesemu", "snesemu", "mdemu", "gbemu", "gbaemu", "msemu"]
 
 
 class Scene:
@@ -164,7 +164,7 @@ def take(args, out, gpu, dark):
     with tempfile.TemporaryDirectory(prefix="emuserver-showcase-") as tmp:
         cert, key, home = window.certificate(tmp)
         https = free_port()
-        server = Server(args.homebrew, args.server, args.web, args.cores, leave_out=("n64",),
+        server = Server(args.homebrew, args.server, args.web, args.cores,
                         tls=(https, cert, key, f"https://{window.HOST}"))
         scene = None
         try:
