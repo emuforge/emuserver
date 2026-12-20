@@ -1,0 +1,453 @@
+//! `emuserver-session`: one isolated child process per streamed game.
+//!
+//! Loads a `forge-c` dynamic core, runs it headlessly (supporting both `Pace::Steps` and
+//! `Pace::Own` cores), encodes zero-copy GPU DMA-BUFs (VA-API / NVENC) or CPU frames (`x264`),
+//! encodes Opus audio via `pcmflux::PushAudioEncoder`, and serves Selkies' WebSockets stream at
+//! `/api/websockets` alongside canonical game input and `Control` RPC at `/api/game`.
+
+mod audio;
+mod game_ws;
+mod runner;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+
+use axum::Router;
+use axum::routing::{get, post};
+use parking_lot::Mutex;
+use pcmflux::AudioCaptureSettings;
+use pixelflux::CaptureSettings;
+use pixelflux::encoders::Codec;
+use selkies::settings::Settings;
+use selkies::stats::StreamSource;
+use selkies::ws::app::{
+    AppCaptureHost, AppDisplay, AppSupervisor, DynamicTokens, NoopClipboard, NoopInput, NoopStats,
+    NoopWebcam, PushAudioHost, SingleCaptureFactory, app_websocket_handler,
+};
+use selkies::ws::host::{CaptureHandle, WsDeps};
+use selkies::ws::WsService;
+use serde_json::{Map, Value};
+use tokio::sync::{broadcast, mpsc};
+
+use crate::game_ws::{GameWsState, game_ws_handler, health_handler, save_handler, tokens_handler};
+use crate::runner::{RunnerConfig, SessionEvent, SessionMeta, run_session};
+
+struct Args {
+    core: PathBuf,
+    game: PathBuf,
+    data_dir: PathBuf,
+    settings_json: Option<String>,
+    use_cpu: bool,
+    bitrate_kbps: i32,
+    crf: i32,
+    fps: f64,
+    listen: Option<String>,
+    unix: Option<PathBuf>,
+    dump_h264: Option<PathBuf>,
+    dump_opus: Option<PathBuf>,
+    frames: Option<u64>,
+}
+
+fn parse_args() -> Result<Args, String> {
+    let mut it = std::env::args().skip(1);
+    let mut core = None;
+    let mut game = None;
+    let mut data_dir = None;
+    let mut settings_json = None;
+    let mut use_cpu = false;
+    let mut bitrate_kbps = 8000;
+    let mut crf = 22;
+    let mut fps = 60.0;
+    let mut listen = None;
+    let mut unix = None;
+    let mut dump_h264 = None;
+    let mut dump_opus = None;
+    let mut frames = None;
+
+    while let Some(arg) = it.next() {
+        let mut need = |name: &str| -> Result<String, String> {
+            it.next().ok_or_else(|| format!("missing value for {name}"))
+        };
+        match arg.as_str() {
+            "--core" => core = Some(PathBuf::from(need("--core")?)),
+            "--game" => game = Some(PathBuf::from(need("--game")?)),
+            "--data-dir" => data_dir = Some(PathBuf::from(need("--data-dir")?)),
+            "--settings" => settings_json = Some(need("--settings")?),
+            "--cpu" => use_cpu = true,
+            "--bitrate" => {
+                bitrate_kbps = need("--bitrate")?
+                    .parse()
+                    .map_err(|_| "invalid --bitrate")?;
+            }
+            "--crf" => {
+                crf = need("--crf")?.parse().map_err(|_| "invalid --crf")?;
+            }
+            "--fps" => {
+                fps = need("--fps")?.parse().map_err(|_| "invalid --fps")?;
+            }
+            "--listen" => listen = Some(need("--listen")?),
+            "--unix" => unix = Some(PathBuf::from(need("--unix")?)),
+            "--dump-h264" => dump_h264 = Some(PathBuf::from(need("--dump-h264")?)),
+            "--dump-opus" => dump_opus = Some(PathBuf::from(need("--dump-opus")?)),
+            "--frames" => {
+                frames = Some(need("--frames")?.parse().map_err(|_| "invalid --frames")?);
+            }
+            "-h" | "--help" => {
+                return Err(
+                    "usage: emuserver-session --core <lib.so> --game <rom> --data-dir <dir> \
+                     [--settings <json>] [--cpu] [--bitrate <kbps>] [--crf <n>] [--fps <f>] \
+                     [--listen <host:port> | --unix <path>] [--dump-h264 <file>] \
+                     [--dump-opus <file>] [--frames <N>]"
+                        .into(),
+                );
+            }
+            other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+
+    Ok(Args {
+        core: core.ok_or("--core is required")?,
+        game: game.ok_or("--game is required")?,
+        data_dir: data_dir.ok_or("--data-dir is required")?,
+        settings_json,
+        use_cpu,
+        bitrate_kbps,
+        crf,
+        fps,
+        listen,
+        unix,
+        dump_h264,
+        dump_opus,
+        frames,
+    })
+}
+
+/// Configure Selkies' global settings table for game streaming: expose only the stream-tuning
+/// subset of the Selkies sidebar (video codec/quality/bitrate/fps, audio bitrate, stats,
+/// fullscreen) and hide desktop-only panels (clipboard, files, apps, manual desktop resize,
+/// shortcuts, Selkies webcam/gamepad panels).
+fn install_selkies_settings(args: &Args) {
+    let mut env = HashMap::<&str, String>::new();
+    env.insert("SELKIES_MODE", "websockets".into());
+    env.insert("SELKIES_ENCODER", "h264enc,h265enc,vp9enc,av1enc".into());
+    env.insert("SELKIES_VIDEO_BITRATE", args.bitrate_kbps.to_string());
+    env.insert("SELKIES_VIDEO_CRF", args.crf.to_string());
+    env.insert("SELKIES_FRAMERATE", (args.fps.round() as i32).to_string());
+    env.insert("SELKIES_VIDEO_STREAMING_MODE", "true".into());
+    env.insert("SELKIES_USE_CPU", args.use_cpu.to_string());
+    env.insert("SELKIES_AUDIO_BITRATE", "128000".into());
+    env.insert("SELKIES_AUDIO_ENABLED", "true".into());
+    env.insert("SELKIES_VIDEO_ON_START", "true".into());
+    env.insert("SELKIES_AUDIO_ON_START", "true".into());
+    env.insert("SELKIES_USE_CSS_SCALING", "true".into());
+
+    // Limited Selkies sidebar subset: stream tuning only.
+    env.insert("SELKIES_UI_SHOW_LOGO", "false".into());
+    env.insert("SELKIES_UI_SHOW_SIDEBAR", "true".into());
+    env.insert("SELKIES_UI_SHOW_CORE_BUTTONS", "false".into());
+    env.insert("SELKIES_UI_SIDEBAR_SHOW_VIDEO_SETTINGS", "true".into());
+    env.insert("SELKIES_UI_SIDEBAR_SHOW_AUDIO_SETTINGS", "true".into());
+    env.insert("SELKIES_UI_SIDEBAR_SHOW_STATS", "true".into());
+    env.insert("SELKIES_UI_SIDEBAR_SHOW_FULLSCREEN", "true".into());
+    env.insert("SELKIES_UI_SIDEBAR_SHOW_GAMING_MODE", "true".into());
+
+    // Hide desktop-specific Selkies sidebar panels (emuforge InGame menu and Room Hub own these).
+    env.insert("SELKIES_UI_SIDEBAR_SHOW_SCREEN_SETTINGS", "false".into());
+    env.insert("SELKIES_UI_SIDEBAR_SHOW_CLIPBOARD", "false".into());
+    env.insert("SELKIES_UI_SIDEBAR_SHOW_FILES", "false".into());
+    env.insert("SELKIES_UI_SIDEBAR_SHOW_APPS", "false".into());
+    env.insert("SELKIES_UI_SIDEBAR_SHOW_SHARING", "false".into());
+    env.insert("SELKIES_UI_SIDEBAR_SHOW_GAMEPADS", "false".into());
+    env.insert("SELKIES_UI_SIDEBAR_SHOW_SHORTCUTS", "false".into());
+    env.insert("SELKIES_UI_SIDEBAR_SHOW_WEBCAM", "false".into());
+    env.insert("SELKIES_UI_SIDEBAR_SHOW_TRACKPAD", "false".into());
+    env.insert("SELKIES_UI_SIDEBAR_SHOW_KEYBOARD_BUTTON", "false".into());
+    env.insert("SELKIES_UI_SIDEBAR_SHOW_SOFT_BUTTONS", "false".into());
+    env.insert("SELKIES_MICROPHONE_ENABLED", "false".into());
+    env.insert("SELKIES_MICROPHONE_ON_START", "false".into());
+    env.insert("SELKIES_GAMEPAD_ENABLED", "false".into());
+    env.insert("SELKIES_GAMEPAD_ON_START", "false".into());
+    env.insert("SELKIES_WEBCAM_ENABLED", "false".into());
+    env.insert("SELKIES_WEBCAM_ON_START", "false".into());
+    env.insert("SELKIES_ENABLE_CLIPBOARD", "false".into());
+    env.insert("SELKIES_ENABLE_SHARING", "false".into());
+    env.insert("SELKIES_ENABLE_RESIZE", "false".into());
+    env.insert("SELKIES_ENABLE_CURSORS", "false".into());
+    env.insert("SELKIES_USE_BROWSER_CURSORS", "false".into());
+    env.insert("SELKIES_FILE_TRANSFERS", "".into());
+    env.insert("SELKIES_MEDIA_PLAYER", "false".into());
+
+    let parsed = Settings::parse(&[], &|key| env.get(key).cloned());
+    selkies::settings::install(parsed);
+}
+
+struct StderrLogger;
+
+impl log::Log for StderrLogger {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.level() <= log::Level::Warn
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if self.enabled(record.metadata()) {
+            eprintln!("[{} {}] {}", record.level(), record.target(), record.args());
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+static LOGGER: StderrLogger = StderrLogger;
+
+#[tokio::main]
+async fn main() {
+    let _ = log::set_logger(&LOGGER);
+    log::set_max_level(log::LevelFilter::Warn);
+    let args = match parse_args() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+    };
+
+    install_selkies_settings(&args);
+
+    let settings_map: Map<String, Value> = match &args.settings_json {
+        Some(raw) => match serde_json::from_str::<Value>(raw) {
+            Ok(Value::Object(map)) => map,
+            _ => {
+                eprintln!("--settings must be a JSON object");
+                std::process::exit(2);
+            }
+        },
+        None => Map::new(),
+    };
+
+    let prefer_dmabuf = !args.use_cpu;
+    let capture = AppCaptureHost::new(prefer_dmabuf);
+    let initial_capture = CaptureSettings {
+        width: 640,
+        height: 480,
+        target_fps: args.fps,
+        codec: Codec::H264,
+        video_crf: args.crf,
+        video_bitrate_kbps: args.bitrate_kbps,
+        video_streaming_mode: true,
+        use_cpu: args.use_cpu,
+        encode_node_index: if args.use_cpu { -1 } else { 0 },
+        ..Default::default()
+    };
+    if let Err(e) = capture.start(initial_capture) {
+        eprintln!("failed to start encoder pipeline: {e}");
+        std::process::exit(1);
+    }
+
+    let audio = match PushAudioHost::new(AudioCaptureSettings {
+        sample_rate: audio::TARGET_RATE,
+        channels: 2,
+        opus_bitrate: 128_000,
+        frame_duration_ms: 20.0,
+        use_silence_gate: true,
+        omit_audio_header: false,
+        ..Default::default()
+    }) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("failed to initialize audio encoder: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    let display = AppDisplay::new(640, 480);
+    let tokens = DynamicTokens::open();
+    let supervisor = AppSupervisor::new();
+
+    let ws_service = WsService::new(WsDeps {
+        tokens: tokens.clone(),
+        clipboard: Arc::new(NoopClipboard),
+        display: display.clone(),
+        captures: SingleCaptureFactory::new(Arc::clone(&capture)),
+        audio: audio.clone(),
+        webcam: Arc::new(NoopWebcam),
+        stats: Arc::new(NoopStats),
+        supervisor: supervisor.clone(),
+        metrics: None,
+    });
+    ws_service.attach_input(Arc::new(NoopInput));
+
+    let meta = Arc::new(Mutex::new(SessionMeta {
+        hello: Value::Null,
+        info: Value::Null,
+        width: 640,
+        height: 480,
+        shape: 4.0 / 3.0,
+        encoder: capture
+            .stream_info()
+            .map_or_else(|| "unknown".into(), |i| i.info.encoder),
+        hardware: capture
+            .stream_info()
+            .is_some_and(|i| i.info.hardware),
+        zero_copy: capture.supports_dmabuf(),
+    }));
+
+    let (cmd_tx, cmd_rx) = mpsc::channel(256);
+    let (event_tx, _) = broadcast::channel::<SessionEvent>(128);
+    let stop_flag = Arc::new(AtomicBool::new(false));
+
+    let rt_handle = tokio::runtime::Handle::current();
+    let ws_for_resize = Arc::clone(&ws_service);
+    let on_resize: Arc<dyn Fn(u32, u32) + Send + Sync> = Arc::new(move |w, h| {
+        let ws = Arc::clone(&ws_for_resize);
+        rt_handle.spawn(async move {
+            ws.set_stream_resolution("primary", w as i32, h as i32)
+                .await;
+        });
+    });
+
+    let runner_cfg = RunnerConfig {
+        core_path: args.core.clone(),
+        game_path: args.game.clone(),
+        data_dir: args.data_dir.clone(),
+        settings: settings_map,
+        use_cpu: args.use_cpu,
+        dump_h264: args.dump_h264.clone(),
+        dump_opus: args.dump_opus.clone(),
+        max_frames: args.frames,
+    };
+
+    // Pure CLI dump/benchmark mode when no network listener is requested.
+    if args.listen.is_none() && args.unix.is_none() {
+        let res = tokio::task::spawn_blocking(move || {
+            run_session(
+                runner_cfg,
+                capture,
+                audio,
+                display,
+                meta,
+                cmd_rx,
+                event_tx,
+                Some(on_resize),
+                stop_flag,
+            )
+        })
+        .await;
+        match res {
+            Ok(Ok(summary)) => {
+                let secs = summary.elapsed.as_secs_f64().max(0.001);
+                let fps = summary.frames_presented as f64 / secs;
+                println!(
+                    "emuserver-session done: {} frames ({} encoded: {} dmabuf, {} host), \
+                     last {}x{}, encoder={}, {:.1}s ({:.1} fps)",
+                    summary.frames_presented,
+                    summary.frames_encoded,
+                    summary.dmabuf_frames,
+                    summary.host_frames,
+                    summary.last_size.0,
+                    summary.last_size.1,
+                    summary.encoder,
+                    secs,
+                    fps
+                );
+            }
+            Ok(Err(e)) => {
+                eprintln!("session error: {e}");
+                std::process::exit(1);
+            }
+            Err(e) => {
+                eprintln!("session task panicked: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    // Live server mode: spawn emulator on a dedicated OS thread and serve HTTP/WS.
+    let shutdown_notify = Arc::new(tokio::sync::Notify::new());
+    let emu_done = Arc::clone(&shutdown_notify);
+    let emu_stop = Arc::clone(&stop_flag);
+    let emu_meta = Arc::clone(&meta);
+    let emu_event_tx = event_tx.clone();
+    let emu_thread = thread::Builder::new()
+        .name("emuserver-core".into())
+        .spawn(move || {
+            let res = run_session(
+                runner_cfg,
+                capture,
+                audio,
+                display,
+                emu_meta,
+                cmd_rx,
+                emu_event_tx,
+                Some(on_resize),
+                emu_stop,
+            );
+            if let Err(e) = res {
+                eprintln!("[emuserver-session] core stopped with error: {e}");
+            }
+            emu_done.notify_waiters();
+        })
+        .expect("spawn emulator thread");
+
+    let game_state = GameWsState {
+        cmd_tx: cmd_tx.clone(),
+        event_tx,
+        meta,
+        tokens,
+        supervisor,
+    };
+
+    let selkies_router = Router::new()
+        .route("/api/websockets", get(app_websocket_handler))
+        .route("/api/websockets/", get(app_websocket_handler))
+        .with_state(ws_service);
+
+    let game_router = Router::new()
+        .route("/api/game", get(game_ws_handler))
+        .route("/api/health", get(health_handler))
+        .route("/internal/tokens", post(tokens_handler))
+        .route("/internal/save", post(save_handler))
+        .with_state(game_state);
+
+    let app = selkies_router.merge(game_router);
+
+    let make_shutdown = |stop: Arc<AtomicBool>, done: Arc<tokio::sync::Notify>| async move {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                stop.store(true, Ordering::Release);
+            }
+            _ = done.notified() => {}
+        }
+    };
+
+    if let Some(sock_path) = args.unix {
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = tokio::net::UnixListener::bind(&sock_path).unwrap_or_else(|e| {
+            eprintln!("bind {}: {e}", sock_path.display());
+            std::process::exit(1);
+        });
+        eprintln!("[emuserver-session] listening on unix:{}", sock_path.display());
+        let shutdown = make_shutdown(Arc::clone(&stop_flag), Arc::clone(&shutdown_notify));
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown)
+            .await;
+        let _ = std::fs::remove_file(&sock_path);
+    } else if let Some(addr) = args.listen {
+        let listener = tokio::net::TcpListener::bind(&addr).await.unwrap_or_else(|e| {
+            eprintln!("bind {addr}: {e}");
+            std::process::exit(1);
+        });
+        eprintln!("[emuserver-session] listening on http://{addr}");
+        let shutdown = make_shutdown(Arc::clone(&stop_flag), Arc::clone(&shutdown_notify));
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown)
+            .await;
+    }
+
+    stop_flag.store(true, Ordering::Release);
+    let _ = cmd_tx.send(runner::SessionCommand::Quit).await;
+    let _ = emu_thread.join();
+}

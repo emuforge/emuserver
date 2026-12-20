@@ -1,0 +1,44 @@
+[workspace]
+
+[package]
+name = "emuserver-session"
+description = "Per-session headless emulator runner and Selkies streaming child process for emuserver."
+version = "0.1.1"
+edition = "2024"
+rust-version = "1.90"
+license = "MPL-2.0"
+publish = false
+
+[[bin]]
+name = "emuserver-session"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.8", features = ["ws"] }
+base64 = "0.23"
+forge-app = { path = "../../forge/crates/forge-app" }
+forge-c = { path = "../../forge/crates/forge-c" }
+futures = "0.3"
+log = "0.4"
+parking_lot = "0.12"
+pcmflux = { path = "../../selkies/crates/pcmflux", default-features = false, features = ["pulse"] }
+pixelflux = { path = "../../selkies/crates/pixelflux", default-features = false, features = ["gpl"] }
+selkies = { path = "../../selkies/crates/selkies" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+
+[patch."https://github.com/emuforge/forge"]
+forge-app = { path = "../../forge/crates/forge-app" }
+forge-c = { path = "../../forge/crates/forge-c" }
+forge-disc = { path = "../../forge/crates/forge-disc" }
+forge-menu = { path = "../../forge/crates/forge-menu" }
+forge-state = { path = "../../forge/crates/forge-state" }
+forge-zip = { path = "../../forge/crates/forge-zip" }
+
+[patch.crates-io]
+rtc-dtls = { path = "../../selkies/crates/selkies-rtc/vendor/rtc-dtls" }
+rtc-ice = { path = "../../selkies/crates/selkies-rtc/vendor/rtc-ice" }
+rtc-sctp = { path = "../../selkies/crates/selkies-rtc/vendor/rtc-sctp" }
+rtc-srtp = { path = "../../selkies/crates/selkies-rtc/vendor/rtc-srtp" }
+rtc-turn = { path = "../../selkies/crates/selkies-rtc/vendor/rtc-turn" }
