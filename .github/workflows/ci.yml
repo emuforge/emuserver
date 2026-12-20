@@ -154,6 +154,8 @@ jobs:
           sudo apt-get -o Acquire::Retries=5 install -y -qq xvfb libnss3-tools imagemagick python3-pil python3-pip unzip libasound2t64 libudev1 fonts-noto-core
           pip install --break-system-packages --quiet playwright==1.62.0
           python3 -m playwright install --with-deps chromium
+          # Ubuntu keeps a browser that is not its own from using its sandbox.
+          sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Pictures and demo
         run: emuserver/tools/release-media.sh dist/emuserver-x86_64-linux.tar.gz media
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
