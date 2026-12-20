@@ -24,7 +24,7 @@ use pixelflux::encoders::Codec;
 use selkies::settings::Settings;
 use selkies::stats::StreamSource;
 use selkies::ws::app::{
-    AppCaptureHost, AppDisplay, AppSupervisor, DynamicTokens, NoopClipboard, NoopInput, NoopStats,
+    AppCaptureHost, AppDisplay, AppStats, AppSupervisor, DynamicTokens, NoopClipboard, NoopInput,
     NoopWebcam, PushAudioHost, SingleCaptureFactory, app_websocket_handler,
 };
 use selkies::ws::host::{CaptureHandle, WsDeps};
@@ -144,7 +144,7 @@ fn install_selkies_settings(args: &Args) {
     env.insert("SELKIES_VIDEO_BITRATE", args.bitrate_kbps.to_string());
     env.insert("SELKIES_VIDEO_CRF", args.crf.to_string());
     env.insert("SELKIES_FRAMERATE", (args.fps.round() as i32).to_string());
-    env.insert("SELKIES_VIDEO_STREAMING_MODE", "true".into());
+    env.insert("SELKIES_VIDEO_STREAMING_MODE", "false".into());
     env.insert("SELKIES_USE_CPU", args.use_cpu.to_string());
     env.insert("SELKIES_AUDIO_BITRATE", "128000".into());
     env.insert("SELKIES_AUDIO_ENABLED", "true".into());
@@ -244,7 +244,7 @@ async fn main() {
         codec: Codec::H264,
         video_crf: args.crf,
         video_bitrate_kbps: args.bitrate_kbps,
-        video_streaming_mode: true,
+        video_streaming_mode: false,
         use_cpu: args.use_cpu,
         encode_node_index: if args.use_cpu { -1 } else { 0 },
         ..Default::default()
@@ -281,7 +281,7 @@ async fn main() {
         captures: SingleCaptureFactory::new(Arc::clone(&capture)),
         audio: audio.clone(),
         webcam: Arc::new(NoopWebcam),
-        stats: Arc::new(NoopStats),
+        stats: AppStats::new(),
         supervisor: supervisor.clone(),
         metrics: None,
     });
@@ -452,7 +452,7 @@ async fn main() {
         });
         eprintln!("[emuserver-session] listening on http://{addr}");
         let shutdown = make_shutdown(Arc::clone(&stop_flag), Arc::clone(&shutdown_notify));
-        let _ = axum::serve(listener, app)
+        let _ = axum::serve(NoDelayTcpListener(listener), app)
             .with_graceful_shutdown(shutdown)
             .await;
     }
@@ -460,4 +460,33 @@ async fn main() {
     stop_flag.store(true, Ordering::Release);
     let _ = cmd_tx.send(runner::SessionCommand::Quit).await;
     let _ = emu_thread.join();
+}
+
+/// [`axum::serve::Listener`] wrapper that sets `TCP_NODELAY` on every accepted socket so small
+/// low-resolution video WebSocket frames flush immediately instead of stalling for Linux's 40 ms
+/// Nagle + delayed-ACK timer.
+struct NoDelayTcpListener(tokio::net::TcpListener);
+
+impl axum::serve::Listener for NoDelayTcpListener {
+    type Io = tokio::net::TcpStream;
+    type Addr = std::net::SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            match self.0.accept().await {
+                Ok((stream, addr)) => {
+                    let _ = stream.set_nodelay(true);
+                    return (stream, addr);
+                }
+                Err(err) => {
+                    log::warn!("tcp accept error: {err}");
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.0.local_addr()
+    }
 }

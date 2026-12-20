@@ -205,16 +205,18 @@ export class StreamWorker {
           ? [msg.axes[0] | 0, msg.axes[1] | 0, msg.axes[2] | 0, msg.axes[3] | 0]
           : [0, 0, 0, 0];
         const [lt = 0, rt = 0] = msg.triggers || [0, 0];
-        // Map analog trigger pressures [L, R] to indices 6 & 7 (Xbox / analog cores).
+        const ltByte = Math.round(Math.max(0, Math.min(1, lt)) * 255);
+        const rtByte = Math.round(Math.max(0, Math.min(1, rt)) * 255);
+        // Core button bits 0..8 map 1:1 to analog pressure slots 0..8 (e.g. Xbox A/B/X/Y/Black/White/LT/RT).
         const pressure = [
+          (buttons & (1 << 0)) ? 255 : 0,
+          (buttons & (1 << 1)) ? 255 : 0,
+          (buttons & (1 << 2)) ? 255 : 0,
+          (buttons & (1 << 3)) ? 255 : 0,
           (buttons & (1 << 4)) ? 255 : 0,
           (buttons & (1 << 5)) ? 255 : 0,
-          (buttons & (1 << 6)) ? 255 : 0,
-          (buttons & (1 << 7)) ? 255 : 0,
-          (buttons & (1 << 8)) ? 255 : 0,
-          (buttons & (1 << 9)) ? 255 : 0,
-          Math.round(Math.max(0, Math.min(1, lt)) * 255),
-          Math.round(Math.max(0, Math.min(1, rt)) * 255),
+          ltByte > 0 ? ltByte : ((buttons & (1 << 6)) ? 255 : 0),
+          rtByte > 0 ? rtByte : ((buttons & (1 << 7)) ? 255 : 0),
         ];
         this.#send({
           type: "input",

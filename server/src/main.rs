@@ -2039,11 +2039,40 @@ async fn main() {
     }
     let listener = tokio::net::TcpListener::bind(bind).await.expect("failed to bind");
     tokio::select! {
-        done = async { axum::serve(listener, app).await } => done.expect("server error"),
+        done = async { axum::serve(NoDelayTcpListener(listener), app).await } => done.expect("server error"),
         () = told_to_stop() => {
             eprintln!("emuserver stops");
             streams_reg.stop_all();
         }
+    }
+}
+
+/// [`axum::serve::Listener`] wrapper that enables `TCP_NODELAY` on every accepted connection so
+/// low-resolution game stream WebSocket frames flush immediately without hitting Linux's 40 ms
+/// Nagle + delayed-ACK stall.
+struct NoDelayTcpListener(tokio::net::TcpListener);
+
+impl axum::serve::Listener for NoDelayTcpListener {
+    type Io = tokio::net::TcpStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            match self.0.accept().await {
+                Ok((stream, addr)) => {
+                    let _ = stream.set_nodelay(true);
+                    return (stream, addr);
+                }
+                Err(err) => {
+                    log::warn!("tcp accept error: {err}");
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.0.local_addr()
     }
 }
 
