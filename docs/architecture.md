@@ -130,7 +130,7 @@ with more delay.
 
 Every screen is the app's own ([the page is the app](page.md)). It is given what a browser hears:
 
-- The pointer (`ef_hover`, `ef_point`, `ef_drag`, `ef_scroll`), touches, and the keyboard, also for typing (`ef_typing`, `ef_text`).
+- The pointer (`ef_hover`, `ef_point`, `ef_drag`, `ef_scroll`), touch gestures (`ef_touch` with DPI-scaled slop, axis-locked vertical/horizontal scroll, elastic overscroll and fling, and 1:1 slider/editor drags), and the keyboard, also for typing (`ef_typing`, `ef_text`).
 - Gamepads (`ef_pads`), for the menus, for Settings → Controllers and for games.
 - Shortcuts: the app's own (`forge_app::hotkeys`, `ef_poll_game_hotkeys`, `ef_hotkey_for_key`). Each profile has its own, kept by `/api/hotkeys`.
 - In a game, also the pointer and touches: a DS's touch screen, light guns and mice.

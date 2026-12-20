@@ -110,6 +110,8 @@ function drawOnCpu() {
 
 let started = false;
 let dragging = false;
+let lastPointerType = "mouse";
+let lastTouchAt = 0;
 let activeGame = null;
 let discAnswer = null;
 let isLoading = false;
@@ -230,13 +232,38 @@ function hideLogin() {
   feCanvas.focus();
 }
 
+const coarsePointer = window.matchMedia("(pointer: coarse)");
+coarsePointer.addEventListener("change", resizeCanvas);
+
 function viewport() {
   // The CPU has to paint each pixel, and beyond this nobody sees the difference for the cost.
   const dpr = onGpu ? window.devicePixelRatio || 1 : Math.min(window.devicePixelRatio || 1, 2);
-  const w = Math.max(320, Math.round(window.innerWidth * dpr));
-  const h = Math.max(240, Math.round(window.innerHeight * dpr));
-  const touch = window.matchMedia("(pointer: coarse)").matches;
+  const rect = feCanvas.getBoundingClientRect();
+  const cssW = rect.width || window.innerWidth;
+  const cssH = rect.height || window.innerHeight;
+  const w = Math.max(320, Math.round(cssW * dpr));
+  const h = Math.max(240, Math.round(cssH * dpr));
+  const touch = coarsePointer.matches;
   return { w, h, dpr, touch };
+}
+
+function safeInsets(dpr) {
+  const s = getComputedStyle(document.documentElement);
+  const px = (name) => Math.max(0, (parseFloat(s.getPropertyValue(name)) || 0) * dpr);
+  return [px("--sal"), px("--sat"), px("--sar"), px("--sab")];
+}
+
+function canvasPoint(e) {
+  const canvas = onCpu?.canvas ?? feCanvas;
+  const rect = feCanvas.getBoundingClientRect();
+  if (rect.width > 0 && rect.height > 0) {
+    return [
+      (e.clientX - rect.left) * (canvas.width / rect.width),
+      (e.clientY - rect.top) * (canvas.height / rect.height),
+    ];
+  }
+  const { dpr } = viewport();
+  return [e.clientX * dpr, e.clientY * dpr];
 }
 
 // The theme's Auto is as the person's system is, as in the app.
@@ -249,6 +276,8 @@ function resizeCanvas() {
   const canvas = onCpu?.canvas ?? feCanvas;
   canvas.width = w;
   canvas.height = h;
+  const [l, t, r, b] = safeInsets(dpr);
+  ui.ef_set_insets(l, t, r, b);
   ui.ef_resize(w, h, dpr, touch ? 1 : 0, lightSystem.matches ? 0 : 1);
   requestDraw();
 }
@@ -1250,6 +1279,7 @@ function sendGameInput() {
 
 function attachInputListeners() {
   window.addEventListener("resize", resizeCanvas);
+  window.visualViewport?.addEventListener("resize", resizeCanvas);
 
   window.addEventListener("keydown", (e) => {
     if (!loginOverlay.classList.contains("hidden") || !promptOverlay.classList.contains("hidden")) return;
@@ -1356,9 +1386,12 @@ function attachInputListeners() {
 
   feCanvas.addEventListener("pointermove", (e) => {
     if (!ui || (activeGame && !isPaused && !isLoading)) return;
-    const { dpr } = viewport();
-    const x = e.clientX * dpr;
-    const y = e.clientY * dpr;
+    const [x, y] = canvasPoint(e);
+    if (e.pointerType === "touch") {
+      syncClock();
+      if (ui.ef_touch(1, e.pointerId, x, y)) requestDraw();
+      return;
+    }
     if (dragging) {
       ui.ef_drag(1, x, y);
       requestDraw();
@@ -1369,8 +1402,8 @@ function attachInputListeners() {
     if (ui.ef_changed()) requestDraw();
   });
 
-  feCanvas.addEventListener("pointerleave", () => {
-    if (!ui) return;
+  feCanvas.addEventListener("pointerleave", (e) => {
+    if (!ui || e.pointerType === "touch") return;
     ui.ef_hover_leave();
     feCanvas.style.cursor = "default";
     if (ui.ef_changed()) requestDraw();
@@ -1378,46 +1411,63 @@ function attachInputListeners() {
 
   feCanvas.addEventListener("pointerdown", (e) => {
     if (!ui || (activeGame && !isPaused && !isLoading)) return;
-    feCanvas.focus();
-    const { dpr } = viewport();
-    const x = e.clientX * dpr;
-    const y = e.clientY * dpr;
+    syncClock();
+    lastPointerType = e.pointerType;
+    feCanvas.focus({ preventScroll: true });
+    const [x, y] = canvasPoint(e);
+    if (e.pointerType === "touch") {
+      lastTouchAt = performance.now();
+      try { feCanvas.setPointerCapture(e.pointerId); } catch {}
+      if (ui.ef_touch(0, e.pointerId, x, y)) requestDraw();
+      return;
+    }
     if (e.button === 0 && ui.ef_drag(0, x, y)) {
       dragging = true;
-      feCanvas.setPointerCapture(e.pointerId);
+      try { feCanvas.setPointerCapture(e.pointerId); } catch {}
       requestDraw();
       return;
     }
-    const how = e.button === 2 ? 2 : e.pointerType === "touch" ? 3 : 0;
+    const how = e.button === 2 ? 2 : 0;
     ui.ef_point(x, y, how);
     requestDraw();
   });
 
   feCanvas.addEventListener("pointerup", (e) => {
     if (!ui) return;
+    const [x, y] = canvasPoint(e);
+    if (e.pointerType === "touch") {
+      syncClock();
+      lastTouchAt = performance.now();
+      if (ui.ef_touch(2, e.pointerId, x, y)) requestDraw();
+      return;
+    }
     if (dragging) {
       dragging = false;
-      const { dpr } = viewport();
-      ui.ef_drag(2, e.clientX * dpr, e.clientY * dpr);
-      requestDraw();
-    }
-    if (e.pointerType === "touch") {
-      ui.ef_scroll_end();
+      ui.ef_drag(2, x, y);
       requestDraw();
     }
   });
 
-  feCanvas.addEventListener("pointercancel", () => {
+  feCanvas.addEventListener("pointercancel", (e) => {
     if (!ui) return;
-    dragging = false;
-    ui.ef_scroll_end();
-    requestDraw();
+    const [x, y] = canvasPoint(e);
+    if (e.pointerType === "touch") {
+      syncClock();
+      if (ui.ef_touch(3, e.pointerId, x, y)) requestDraw();
+      return;
+    }
+    if (dragging) {
+      dragging = false;
+      ui.ef_drag(2, x, y);
+      requestDraw();
+    }
   });
 
   feCanvas.addEventListener("dblclick", (e) => {
     if (!ui || (activeGame && !isPaused && !isLoading)) return;
-    const { dpr } = viewport();
-    ui.ef_point(e.clientX * dpr, e.clientY * dpr, 1);
+    if (lastPointerType === "touch" || performance.now() - lastTouchAt < 500) return;
+    const [x, y] = canvasPoint(e);
+    ui.ef_point(x, y, 1);
     requestDraw();
   });
 
@@ -1427,8 +1477,9 @@ function attachInputListeners() {
     if (!ui || (activeGame && !isPaused && !isLoading)) return;
     e.preventDefault();
     const { dpr } = viewport();
+    const [x, y] = canvasPoint(e);
     if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
-      ui.ef_scroll_x(e.clientX * dpr, e.clientY * dpr, e.deltaX * dpr);
+      ui.ef_scroll_x(x, y, e.deltaX * dpr);
     } else {
       ui.ef_scroll(e.deltaY * dpr);
     }
@@ -1447,6 +1498,7 @@ function attachInputListeners() {
   gameCanvas.addEventListener("pointerdown", (e) => sendGamePointer(e, e.button === 0, e.button === 2));
   gameCanvas.addEventListener("pointermove", (e) => sendGamePointer(e, (e.buttons & 1) !== 0, (e.buttons & 2) !== 0));
   gameCanvas.addEventListener("pointerup", (e) => sendGamePointer(e, false, false));
+  gameCanvas.addEventListener("pointercancel", (e) => sendGamePointer(e, false, false));
   gameCanvas.addEventListener("contextmenu", (e) => e.preventDefault());
 }
 

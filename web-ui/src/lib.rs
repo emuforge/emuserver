@@ -17,7 +17,10 @@ use forge_app::standalone::Waker;
 use forge_app::ui_gpu::{UiBatches, UiFrame};
 use forge_app::control::Control;
 use forge_app::mirror::Game;
-use forge_app::shell::{GameMenu, InputSource, MenuFlow, Button, DisplayMetrics, DragPhase, Ended, Held, PadSnapshot, Point, View};
+use forge_app::shell::{
+    Button, DisplayMetrics, DragPhase, Ended, GameMenu, Held, InputSource, MenuFlow, PadSnapshot,
+    Point, Touch, Touched, View,
+};
 use frontend::core_settings::resolve_launch_controls;
 use frontend::draw::{Canvas, Text};
 use frontend::front::Front;
@@ -50,7 +53,12 @@ struct WebState {
     ui_text: Text,
     size: (u32, u32),
     scale: f32,
+    insets: [f32; 4],
     touch: bool,
+    dark: bool,
+    touch_gesture: Touch,
+    touch_id: Option<i32>,
+    touch_dragging: bool,
     rgba: Vec<u8>,
     frame: UiFrame,
     batches: UiBatches,
@@ -94,6 +102,38 @@ impl WebState {
     /// The player does not want the game that is loading.
     fn cancel_loading(&mut self) {
         self.front.pending_actions.push(r#"{"action":"cancel_loading"}"#.into());
+    }
+
+    /// Pushes current viewport scale, safe-area insets, touch mode, and theme preference into the
+    /// touch recognizer, `Front`, and active pause menu.
+    fn apply_metrics(&mut self) {
+        self.touch_gesture.set_scale(self.scale);
+        let metrics = DisplayMetrics {
+            scale: self.scale,
+            insets: self.insets,
+            touch: self.touch,
+            dark_mode: Some(self.dark),
+        };
+        self.front.display_metrics(metrics);
+        self.front.mark_changed();
+        self.loading_changed = true;
+        self.menu(|menu, _| menu.display_metrics(metrics));
+    }
+
+    /// Cancels any active touch gesture so state never leaks across screen transitions.
+    fn cancel_touch(&mut self) {
+        self.touch_id = None;
+        if self.touch_dragging {
+            self.touch_dragging = false;
+            if self.menu(|menu, game| menu.drag(DragPhase::End, (0.0, 0.0), game)).is_none() {
+                let _ = self.front.drag(DragPhase::End, (0.0, 0.0));
+            }
+        } else if self.touch_gesture.cancel()
+            && self.loading.is_none()
+            && self.menu(|menu, _| menu.scroll_end()).is_none()
+        {
+            self.front.scroll_end();
+        }
     }
 }
 
@@ -219,6 +259,9 @@ pub extern "C" fn ef_init(width: u32, height: u32, scale: f32, touch: u32) {
         dark_mode: Some(true),
     });
     let size = (width.max(320), height.max(240));
+    let scale = scale.max(1.0);
+    let mut touch_gesture = Touch::default();
+    touch_gesture.set_scale(scale);
     let hotkeys = Hotkeys::default();
     STATE.with(|cell| {
         *cell.borrow_mut() = Some(WebState {
@@ -232,8 +275,13 @@ pub extern "C" fn ef_init(width: u32, height: u32, scale: f32, touch: u32) {
             hotkey_tracker: HotkeyTracker::default(),
             ui_text: Text::new(),
             size,
-            scale: scale.max(1.0),
+            scale,
+            insets: [0.0; 4],
             touch: is_touch,
+            dark: true,
+            touch_gesture,
+            touch_id: None,
+            touch_dragging: false,
             rgba: Vec::new(),
             frame: UiFrame::default(),
             batches: UiBatches::default(),
@@ -254,16 +302,20 @@ pub extern "C" fn ef_resize(width: u32, height: u32, scale: f32, touch: u32, dar
         st.size = (width.max(320), height.max(240));
         st.scale = scale.max(1.0);
         st.touch = touch != 0;
-        let metrics = DisplayMetrics {
-            scale: st.scale,
-            insets: [0.0; 4],
-            touch: st.touch,
-            dark_mode: Some(dark != 0),
-        };
-        st.front.display_metrics(metrics);
-        st.front.mark_changed();
-        st.loading_changed = true;
-        st.menu(|menu, _| menu.display_metrics(metrics));
+        st.dark = dark != 0;
+        st.apply_metrics();
+    });
+}
+
+/// Updates safe-area insets in physical canvas pixels (`left, top, right, bottom`).
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_set_insets(left: f32, top: f32, right: f32, bottom: f32) {
+    with_state(|st| {
+        let next = [left.max(0.0), top.max(0.0), right.max(0.0), bottom.max(0.0)];
+        if st.insets != next {
+            st.insets = next;
+            st.apply_metrics();
+        }
     });
 }
 
@@ -733,7 +785,7 @@ pub extern "C" fn ef_inspect() -> usize {
         }
         let display = DisplayMetrics {
             scale: st.scale,
-            insets: [0.0; 4],
+            insets: st.insets,
             touch: st.touch,
             dark_mode: None,
         };
@@ -777,6 +829,9 @@ pub extern "C" fn ef_qr_png(ptr: *const u8, len: usize) -> usize {
 pub extern "C" fn ef_set_loading(ptr: *const u8, len: usize) {
     if let Ok(state) = serde_json::from_str::<LoadingState>(read_str(ptr, len)) {
         with_state(|st| {
+            if st.loading.is_none() {
+                st.cancel_touch();
+            }
             st.loading = Some(state);
             st.loading_changed = true;
         });
@@ -787,6 +842,9 @@ pub extern "C" fn ef_set_loading(ptr: *const u8, len: usize) {
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_clear_loading() {
     with_state(|st| {
+        if st.loading.is_some() {
+            st.cancel_touch();
+        }
         st.loading = None;
         st.front.mark_changed();
     });
@@ -896,6 +954,7 @@ pub extern "C" fn ef_game_place(
 pub extern "C" fn ef_menu_open(ptr: *const u8, len: usize) {
     let Ok(opening) = serde_json::from_str(read_str(ptr, len)) else { return };
     with_state(|st| {
+        st.cancel_touch();
         let Some(running) = st.game.as_mut() else { return };
         running.opens(&opening);
         let menu = st.front.home.in_game();
@@ -908,7 +967,10 @@ pub extern "C" fn ef_menu_open(ptr: *const u8, len: usize) {
 /// Closes it: the game goes on.
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_menu_close() {
-    with_state(|st| st.menu_open = false);
+    with_state(|st| {
+        st.cancel_touch();
+        st.menu_open = false;
+    });
 }
 
 /// The states that the server has in the slots: those whose pictures are still to come.
@@ -1207,6 +1269,132 @@ pub extern "C" fn ef_scroll_x(ox: f64, oy: f64, by: f64) {
     });
 }
 
+/// Delivers a touch gesture event (`phase`: 0=Start, 1=Move, 2=End, 3=Cancel), matching the
+/// native Android and desktop touch state machine: direct 1:1 drags (sliders, touch editor) take
+/// precedence, otherwise drags beyond DPI-scaled slop lock onto vertical or horizontal scroll with
+/// kinetic fling on release, and short touches become `Point::Touch` taps on finger-up.
+/// Returns `1` when the event updated view state and warrants a redraw.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_touch(phase: u32, id: i32, x: f64, y: f64) -> u32 {
+    with_state(|st| {
+        let at = (x, y);
+        match phase {
+            0 => {
+                if st.touch_id.is_some() {
+                    return 0;
+                }
+                st.touch_id = Some(id);
+                st.front.input_source(InputSource::MouseKeyboard);
+                st.menu(|menu, _| menu.input_source(InputSource::MouseKeyboard));
+                if st.loading.is_some() {
+                    st.touch_gesture.down(at);
+                    return 0;
+                }
+                let started_drag = st
+                    .menu(|menu, game| menu.drag(DragPhase::Start, at, game))
+                    .unwrap_or_else(|| st.front.drag(DragPhase::Start, at));
+                if started_drag {
+                    st.touch_dragging = true;
+                    1
+                } else {
+                    st.touch_gesture.down(at);
+                    1
+                }
+            }
+            1 => {
+                if st.touch_id != Some(id) {
+                    return 0;
+                }
+                if st.loading.is_some() {
+                    let _ = st.touch_gesture.moved(at);
+                    return 0;
+                }
+                if st.touch_dragging {
+                    if st.menu(|menu, game| menu.drag(DragPhase::Move, at, game)).is_none() {
+                        let _ = st.front.drag(DragPhase::Move, at);
+                    }
+                    return 1;
+                }
+                match st.touch_gesture.moved(at) {
+                    Touched::Scroll(by) => {
+                        if !st.menu_hears(|menu, game| menu.scroll(by, game)) {
+                            let _ = st.front.scroll(by);
+                        }
+                        1
+                    }
+                    Touched::ScrollX(down, by) => {
+                        if !st.menu_hears(|menu, game| menu.scroll_x(down, by, game)) {
+                            let _ = st.front.scroll_x(down, by);
+                        }
+                        1
+                    }
+                    _ => 0,
+                }
+            }
+            2 => {
+                if st.touch_id != Some(id) {
+                    return 0;
+                }
+                st.touch_id = None;
+                if st.touch_dragging {
+                    st.touch_dragging = false;
+                    if st.menu(|menu, game| menu.drag(DragPhase::End, at, game)).is_none() {
+                        let _ = st.front.drag(DragPhase::End, at);
+                    }
+                    return 1;
+                }
+                match st.touch_gesture.up(at) {
+                    Touched::Tap(pt) => {
+                        if !st.menu_hears(|menu, game| menu.point(pt, Point::Touch, game)) {
+                            if st.loading.is_some() {
+                                if overlay::loading_cancel(st.size)
+                                    .contains((pt.0 as f32, pt.1 as f32))
+                                {
+                                    st.cancel_loading();
+                                }
+                            } else {
+                                let _ = st.front.point(pt, Point::Touch);
+                            }
+                        }
+                        1
+                    }
+                    Touched::ScrollEnd => {
+                        if st.loading.is_none()
+                            && st.menu(|menu, _| menu.scroll_end()).is_none()
+                        {
+                            st.front.scroll_end();
+                        }
+                        1
+                    }
+                    _ => 0,
+                }
+            }
+            _ => {
+                if st.touch_id != Some(id) {
+                    return 0;
+                }
+                st.touch_id = None;
+                if st.touch_dragging {
+                    st.touch_dragging = false;
+                    if st.menu(|menu, game| menu.drag(DragPhase::End, at, game)).is_none() {
+                        let _ = st.front.drag(DragPhase::End, at);
+                    }
+                    1
+                } else if st.touch_gesture.cancel() {
+                    if st.loading.is_none()
+                        && st.menu(|menu, _| menu.scroll_end()).is_none()
+                    {
+                        st.front.scroll_end();
+                    }
+                    1
+                } else {
+                    0
+                }
+            }
+        }
+    })
+}
+
 /// Notifies the view that a touch drag ended.
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_scroll_end() {
@@ -1337,6 +1525,7 @@ pub extern "C" fn ef_out_ptr() -> *const u8 {
 pub extern "C" fn ef_back_from_game(err_ptr: *const u8, err_len: usize) {
     let err = read_str(err_ptr, err_len);
     with_state(|st| {
+        st.cancel_touch();
         st.loading = None;
         st.menu_open = false;
         st.game = None;
