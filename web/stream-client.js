@@ -220,6 +220,9 @@ export class StreamWorker {
     if ("stream_stats_overlay" in map) {
       this._statsActive = map.stream_stats_overlay !== "Off";
     }
+    if ("stream_prescale" in map && map.stream_prescale && map.stream_prescale !== "Off") {
+      this.#send({ type: "prescale", mode: String(map.stream_prescale) });
+    }
     this._antiAliasing = "stream_antialiasing" in map ? parseBool(map.stream_antialiasing) : false;
     this.#applyAntiAliasing(this._antiAliasing);
     this.#flushPendingCore();

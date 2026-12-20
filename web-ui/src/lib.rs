@@ -1667,8 +1667,14 @@ pub extern "C" fn ef_take_launch() -> usize {
                 Some(LaunchDisc { game_id: remote::id_of(&at)?.to_owned(), name })
             })
             .collect();
+        let profile_key = st
+            .front
+            .home
+            .in_game()
+            .active_profile_key()
+            .unwrap_or_else(|| frontend::report::slugify_title(&title));
         let store = frontend::core_settings::CoreProfileStore::load(Path::new(KEPT), &emulator_id);
-        let profile = store.resolve_for_game(&game_id);
+        let profile = store.resolve_for_game(&profile_key);
         let stream_settings =
             frontend::core_settings::resolve_stream_settings(&emulator_id, &profile);
         let payload = LaunchPayload {
