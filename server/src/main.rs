@@ -1667,6 +1667,91 @@ async fn api_stream_flush_save(
     }
 }
 
+#[derive(Deserialize)]
+struct StreamSaveStateReq {
+    slot: usize,
+    #[serde(default)]
+    replaces: Option<i64>,
+}
+
+async fn api_stream_save_state(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<StreamSaveStateReq>,
+) -> Response {
+    let ident = match check_auth(&state, &headers) {
+        Ok(i) => i,
+        Err(resp) => return resp,
+    };
+    let (host_profile, save_key, emu, play_session, bytes) =
+        match state.streams.save_state_bytes(&id, &ident.profile_id, ident.is_admin, req.slot).await
+        {
+            Ok(v) => v,
+            Err((code, msg)) => {
+                return (
+                    StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY),
+                    Json(serde_json::json!({ "error": msg })),
+                )
+                    .into_response();
+            }
+        };
+    let note = format!("slot-{}", req.slot);
+    let new = saves::NewSave {
+        profile: &host_profile,
+        game: &save_key,
+        kind: "state",
+        note: &note,
+        device: "stream",
+        core: &emu,
+        build: "",
+        session: &play_session,
+        at: now_secs(),
+        use_it: false,
+        replaces: req.replaces,
+    };
+    let saved = {
+        let db = state.db();
+        saves::keep(&db, &state.saves_dir, &new, &bytes)
+    };
+    match saved {
+        Ok(save) => (StatusCode::CREATED, Json(save)).into_response(),
+        Err(e) => failed(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct StreamLoadStateReq {
+    save_id: i64,
+}
+
+async fn api_stream_load_state(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<StreamLoadStateReq>,
+) -> Response {
+    let ident = match check_auth(&state, &headers) {
+        Ok(i) => i,
+        Err(resp) => return resp,
+    };
+    let path = {
+        let db = state.db();
+        saves::path_of(&db, &state.saves_dir, &ident.profile_id, req.save_id)
+    };
+    let Some(path) = path else {
+        return not_found("save state not found");
+    };
+    match state.streams.load_state_file(&id, &ident.profile_id, ident.is_admin, &path).await {
+        Ok(loaded) => Json(serde_json::json!({ "ok": true, "loaded": loaded })).into_response(),
+        Err((code, msg)) => (
+            StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY),
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+    }
+}
+
 async fn api_delete_stream(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -2024,6 +2109,8 @@ async fn main() {
         .route("/api/streams/{id}", patch(api_patch_stream).delete(api_delete_stream))
         .route("/api/streams/{id}/invite", post(api_stream_invite))
         .route("/api/streams/{id}/save", post(api_stream_flush_save))
+        .route("/api/streams/{id}/state/save", post(api_stream_save_state))
+        .route("/api/streams/{id}/state/load", post(api_stream_load_state))
         .route("/api/streams/{id}/ws", get(api_stream_ws))
         .route("/api/streams/{id}/game", get(api_stream_game_ws))
         .route("/api/streams/{id}/view", get(api_stream_view_redirect))

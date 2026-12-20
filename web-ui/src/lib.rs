@@ -1594,13 +1594,26 @@ pub extern "C" fn ef_find() {
 }
 
 /// Informs the Home UI whether the connected server supports game streaming (enables the
-/// `Stream` and `Co-op` launch buttons alongside `Play` across all shells).
+/// `Stream` and `Co-op` launch buttons across all shells).
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_set_server_streaming(enabled: u32) {
     with_state(|st| {
         let on = enabled != 0;
         if st.front.home.server_streaming != on {
             st.front.home.server_streaming = on;
+            st.front.mark_changed();
+        }
+    });
+}
+
+/// Sets the exact native emulator IDs the connected server can stream (JSON array of strings).
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_set_server_stream_cores(ptr: *const u8, len: usize) {
+    let Ok(list) = serde_json::from_str::<Vec<String>>(read_str(ptr, len)) else { return };
+    let next: std::collections::HashSet<String> = list.into_iter().collect();
+    with_state(|st| {
+        if st.front.home.server_stream_cores != next {
+            st.front.home.server_stream_cores = next;
             st.front.mark_changed();
         }
     });

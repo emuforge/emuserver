@@ -86,6 +86,53 @@ pub async fn save_handler(State(state): State<GameWsState>) -> impl IntoResponse
     }
 }
 
+#[derive(Deserialize)]
+pub struct StatePathPayload {
+    pub path: String,
+}
+
+/// `POST /internal/state/save`: write a savestate directly to `path` on local disk.
+pub async fn state_save_handler(
+    State(state): State<GameWsState>,
+    Json(payload): Json<StatePathPayload>,
+) -> impl IntoResponse {
+    let (tx, rx) = oneshot::channel();
+    if state
+        .cmd_tx
+        .send(SessionCommand::SaveStateFile { path: std::path::PathBuf::from(payload.path), reply: tx })
+        .await
+        .is_err()
+    {
+        return Json(json!({ "ok": false, "error": "session ended" }));
+    }
+    match rx.await {
+        Ok(Ok(())) => Json(json!({ "ok": true })),
+        Ok(Err(e)) => Json(json!({ "ok": false, "error": e })),
+        Err(_) => Json(json!({ "ok": false, "error": "session closed" })),
+    }
+}
+
+/// `POST /internal/state/load`: load a savestate directly from `path` on local disk.
+pub async fn state_load_handler(
+    State(state): State<GameWsState>,
+    Json(payload): Json<StatePathPayload>,
+) -> impl IntoResponse {
+    let (tx, rx) = oneshot::channel();
+    if state
+        .cmd_tx
+        .send(SessionCommand::LoadStateFile { path: std::path::PathBuf::from(payload.path), reply: tx })
+        .await
+        .is_err()
+    {
+        return Json(json!({ "ok": false, "error": "session ended" }));
+    }
+    match rx.await {
+        Ok(Ok(loaded)) => Json(json!({ "ok": true, "loaded": loaded })),
+        Ok(Err(e)) => Json(json!({ "ok": false, "error": e })),
+        Err(_) => Json(json!({ "ok": false, "error": "session closed" })),
+    }
+}
+
 /// `GET /api/game`: WebSocket for canonical `forge_app::Input`, rumble, and `Control` JSON RPC.
 pub async fn game_ws_handler(
     State(state): State<GameWsState>,

@@ -56,6 +56,7 @@ export class StreamWorker {
     this._coreReady = false;
     this._pendingStreamSettings = {};
     this._pendingVolume = null;
+    this._antiAliasing = false;
 
     this.#connect();
   }
@@ -86,11 +87,32 @@ export class StreamWorker {
     } catch {}
   }
 
+  #applyAntiAliasing(enabled) {
+    this._antiAliasing = Boolean(enabled);
+    if (this._coreReady) {
+      this.#postCore({ type: "setAntiAliasing", value: this._antiAliasing });
+    }
+    try {
+      const doc = this.frameEl?.contentDocument;
+      if (!doc || !doc.head) return;
+      let style = doc.getElementById("ef-aa-style");
+      if (!style) {
+        style = doc.createElement("style");
+        style.id = "ef-aa-style";
+        doc.head.appendChild(style);
+      }
+      style.textContent = this._antiAliasing
+        ? "video, canvas { image-rendering: auto !important; }"
+        : "video, canvas { image-rendering: pixelated !important; }";
+    } catch {}
+  }
+
   #flushPendingCore() {
     if (!this._coreReady) return;
     if (this._pendingVolume !== null) {
       this.#postCore({ type: "setVolume", value: this._pendingVolume });
     }
+    this.#applyAntiAliasing(this._antiAliasing);
     if (Object.keys(this._pendingStreamSettings).length > 0) {
       this.#postCore({ type: "settings", settings: { ...this._pendingStreamSettings } });
       this._pendingStreamSettings = {};
@@ -151,6 +173,8 @@ export class StreamWorker {
     if ("stream_stats_overlay" in map) {
       this._statsActive = map.stream_stats_overlay !== "Off";
     }
+    this._antiAliasing = "stream_antialiasing" in map ? parseBool(map.stream_antialiasing) : false;
+    this.#applyAntiAliasing(this._antiAliasing);
     this.#flushPendingCore();
   }
 
@@ -164,6 +188,10 @@ export class StreamWorker {
     }
     if (id === "stream_stats_overlay") {
       this.setStatsActive(value !== "Off");
+      return;
+    }
+    if (id === "stream_antialiasing") {
+      this.#applyAntiAliasing(parseBool(value));
       return;
     }
 
@@ -238,6 +266,7 @@ export class StreamWorker {
     // Mount headless `selkies-web-core` (video + Opus audio only, zero dashboard chrome).
     this.frameEl.onload = () => {
       this.#attachIframeBridge();
+      this.#applyAntiAliasing(this._antiAliasing);
       // Give selkies-web-core a moment to attach its WS/message listener if serverSettings hasn't fired yet.
       setTimeout(() => {
         if (!this.closed && !this._coreReady) {

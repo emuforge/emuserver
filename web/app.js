@@ -440,15 +440,6 @@ async function refreshLibrary() {
   if (Array.isArray(streams)) liveStreams = streams;
   wasmCoresById = new Map(ready.map((c) => [c.id, c]));
   const cores = [...coming.map((id) => ({ id, coming: true })), ...ready];
-  const seen = new Set(cores.map((c) => c.id));
-  if (streamCaps.streaming_available) {
-    for (const id of streamCaps.native_cores || []) {
-      if (!seen.has(id)) {
-        seen.add(id);
-        cores.push({ id, version: "stream", stream: true });
-      }
-    }
-  }
   coresById = new Map(cores.map((c) => [c.id, c]));
   gamesById = new Map(games.map((g) => [g.id, g]));
   const cBuf = writeUtf8(JSON.stringify([...coresById.values()]));
@@ -458,6 +449,9 @@ async function refreshLibrary() {
   ui.ef_set_games(gBuf.ptr, gBuf.len);
   gBuf.free();
   ui.ef_set_server_streaming(streamCaps.streaming_available ? 1 : 0);
+  const scBuf = writeUtf8(JSON.stringify(streamCaps.native_cores || []));
+  ui.ef_set_server_stream_cores(scBuf.ptr, scBuf.len);
+  scBuf.free();
   updateStreamDock();
   await refreshServerInfo();
   requestDraw();
@@ -945,7 +939,79 @@ async function bringSlotPicture(game, id) {
   requestDraw();
 }
 
+async function captureStreamThumbnail() {
+  try {
+    const doc = streamFrame?.contentDocument;
+    if (!doc) return null;
+    const video = doc.querySelector("video");
+    const canvas = doc.querySelector("canvas");
+    const src =
+      video && video.videoWidth > 0 && video.videoHeight > 0
+        ? { el: video, w: video.videoWidth, h: video.videoHeight }
+        : canvas && canvas.width > 0 && canvas.height > 0
+          ? { el: canvas, w: canvas.width, h: canvas.height }
+          : null;
+    if (!src) return null;
+    const small = document.createElement("canvas");
+    small.width = Math.min(480, src.w);
+    small.height = Math.max(1, Math.round(small.width / (coreAspect || src.w / src.h)));
+    small.getContext("2d")?.drawImage(src.el, 0, 0, small.width, small.height);
+    return await new Promise((done) => small.toBlob(done, "image/png"));
+  } catch {
+    return null;
+  }
+}
+
+async function saveStreamSlot(slot) {
+  if (!activeStream) return;
+  const existing = slotStates.find((s) => s.slot === slot);
+  const res = await fetch(`api/streams/${encodeURIComponent(activeStream.id)}/state/save`, {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ slot, replaces: existing ? existing.id : null }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error || `Save state failed (${res.status})`);
+  }
+  const saved = await res.json();
+  if (saved?.id) {
+    const pic = await captureStreamThumbnail();
+    if (pic) {
+      await fetch(`api/saves/${saved.id}/picture`, {
+        method: "PUT",
+        credentials: "same-origin",
+        body: pic,
+      }).catch(() => {});
+    }
+  }
+  await refreshSlots();
+  if (isPaused) menuTold(`Saved slot ${slot}`);
+  else toast(`Saved slot ${slot}`);
+}
+
+async function loadStreamSlot(slot) {
+  if (!activeStream) return;
+  if (!slotStates.length) await refreshSlots();
+  const state = slotStates.find((s) => s.slot === slot);
+  if (!state) throw new Error(`Slot ${slot} is empty`);
+  const res = await fetch(`api/streams/${encodeURIComponent(activeStream.id)}/state/load`, {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ save_id: state.id }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error || `Load state failed (${res.status})`);
+  }
+  if (isPaused) menuTold(`Loaded slot ${slot}`);
+  else toast(`Loaded slot ${slot}`);
+}
+
 async function loadSlot(slot) {
+  if (activeStream) return loadStreamSlot(slot);
   const state = slotStates.find((s) => s.slot === slot);
   if (!state) throw new Error(`Slot ${slot} is empty`);
   const res = await fetch(`api/saves/${state.id}`, { credentials: "same-origin" });
@@ -1003,7 +1069,8 @@ async function doMenuAction(msg) {
       break;
     case "save_slot":
       activeStateSlot = msg.slot;
-      await stateIsSaved(() => worker?.postMessage({ type: "save_state", note: `slot-${msg.slot}` }));
+      if (activeStream) await saveStreamSlot(msg.slot);
+      else await stateIsSaved(() => worker?.postMessage({ type: "save_state", note: `slot-${msg.slot}` }));
       break;
     case "load_slot":
       activeStateSlot = msg.slot;
@@ -1318,8 +1385,13 @@ async function executeHotkey(action) {
       exitGame();
       break;
     case "save_state":
-      worker?.postMessage({ type: "save_state", note: `slot-${activeStateSlot}` });
-      toast(`Saving state slot ${activeStateSlot}...`);
+      if (activeStream) {
+        toast(`Saving state slot ${activeStateSlot}...`);
+        saveStreamSlot(activeStateSlot).catch((e) => toast(e.message));
+      } else {
+        worker?.postMessage({ type: "save_state", note: `slot-${activeStateSlot}` });
+        toast(`Saving state slot ${activeStateSlot}...`);
+      }
       break;
     case "load_state":
       try {

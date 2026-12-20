@@ -32,7 +32,10 @@ use selkies::ws::WsService;
 use serde_json::{Map, Value};
 use tokio::sync::{broadcast, mpsc};
 
-use crate::game_ws::{GameWsState, game_ws_handler, health_handler, save_handler, tokens_handler};
+use crate::game_ws::{
+    GameWsState, game_ws_handler, health_handler, save_handler, state_load_handler,
+    state_save_handler, tokens_handler,
+};
 use crate::runner::{RunnerConfig, SessionEvent, SessionMeta, run_session};
 
 struct Args {
@@ -481,6 +484,8 @@ async fn main() {
         .route("/api/health", get(health_handler))
         .route("/internal/tokens", post(tokens_handler))
         .route("/internal/save", post(save_handler))
+        .route("/internal/state/save", post(state_save_handler))
+        .route("/internal/state/load", post(state_load_handler))
         .with_state(game_state);
 
     let app = selkies_router.merge(game_router);

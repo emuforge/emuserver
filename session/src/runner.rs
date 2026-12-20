@@ -43,6 +43,14 @@ pub enum SessionCommand {
     SaveNow {
         reply: oneshot::Sender<Result<(), String>>,
     },
+    SaveStateFile {
+        path: PathBuf,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    LoadStateFile {
+        path: PathBuf,
+        reply: oneshot::Sender<Result<bool, String>>,
+    },
     Quit,
 }
 
@@ -539,6 +547,14 @@ pub fn run_session(
                         let _ = std::fs::write(save_out, bytes);
                     }
                     let _ = reply.send(Ok(()));
+                }
+                SessionCommand::SaveStateFile { path, reply } => {
+                    let res = session.save_file(&path);
+                    let _ = reply.send(res);
+                }
+                SessionCommand::LoadStateFile { path, reply } => {
+                    let res = session.load_file(&path);
+                    let _ = reply.send(res);
                 }
                 SessionCommand::Quit => {
                     quit = true;

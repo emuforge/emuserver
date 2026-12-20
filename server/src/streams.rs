@@ -58,6 +58,7 @@ struct StreamEntry {
     save_key: String,
     play_session: String,
     socket_path: PathBuf,
+    session_dir: PathBuf,
     save_out: PathBuf,
     invite_token: Option<String>,
     stop_tx: Option<oneshot::Sender<()>>,
@@ -386,6 +387,7 @@ impl Streams {
                     save_key: params.save_key.clone(),
                     play_session: play_session.clone(),
                     socket_path: socket_path.clone(),
+                    session_dir: session_dir.clone(),
                     save_out: save_out.clone(),
                     invite_token: None,
                     stop_tx: Some(stop_tx),
@@ -463,6 +465,89 @@ impl Streams {
             (self.on_save)(&host_profile, &save_key, &emu, &play_session, &bytes);
         }
         Ok(())
+    }
+
+    /// Captures a savestate directly from a running `emuserver-session` via local disk and
+    /// returns `(host_profile, save_key, emulator_id, play_session, state_bytes)`.
+    pub async fn save_state_bytes(
+        &self,
+        id: &str,
+        profile_id: &str,
+        is_admin: bool,
+        slot: usize,
+    ) -> Result<(String, String, String, String, Vec<u8>), (u16, String)> {
+        let (sock, session_dir, host_profile, save_key, emu, play_session) = {
+            let map = self.lock();
+            let Some(entry) = map.get(id) else {
+                return Err((404, "stream session not found".into()));
+            };
+            if entry.summary.host_profile_id != profile_id && !is_admin {
+                return Err((403, "only the session host can save state".into()));
+            }
+            (
+                entry.socket_path.clone(),
+                entry.session_dir.clone(),
+                entry.summary.host_profile_id.clone(),
+                entry.save_key.clone(),
+                entry.summary.emulator_id.clone(),
+                entry.play_session.clone(),
+            )
+        };
+        let nonce = random_hex(4).unwrap_or_else(|_| "tmp".into());
+        let tmp_path = session_dir.join(format!("state_slot_{slot}_{nonce}.state"));
+        let body = serde_json::json!({ "path": tmp_path.to_string_lossy() });
+        let (status, resp_body) = unix_http_post_json(&sock, "/internal/state/save", &body)
+            .await
+            .map_err(|e| (502, e))?;
+        if status != 200 {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err((502, format!("session state save returned HTTP {status}")));
+        }
+        let parsed: Value = serde_json::from_slice(&resp_body).unwrap_or_default();
+        if parsed["ok"] != true {
+            let _ = std::fs::remove_file(&tmp_path);
+            let err = parsed["error"].as_str().unwrap_or("failed to save state").to_owned();
+            return Err((500, err));
+        }
+        let bytes = std::fs::read(&tmp_path).map_err(|e| (500, format!("read state file: {e}")))?;
+        let _ = std::fs::remove_file(&tmp_path);
+        if bytes.is_empty() {
+            return Err((500, "core produced an empty save state".into()));
+        }
+        Ok((host_profile, save_key, emu, play_session, bytes))
+    }
+
+    /// Loads an on-disk savestate file directly into a running `emuserver-session`.
+    pub async fn load_state_file(
+        &self,
+        id: &str,
+        profile_id: &str,
+        is_admin: bool,
+        state_path: &Path,
+    ) -> Result<bool, (u16, String)> {
+        let sock = {
+            let map = self.lock();
+            let Some(entry) = map.get(id) else {
+                return Err((404, "stream session not found".into()));
+            };
+            if entry.summary.host_profile_id != profile_id && !is_admin {
+                return Err((403, "only the session host can load state".into()));
+            }
+            entry.socket_path.clone()
+        };
+        let body = serde_json::json!({ "path": state_path.to_string_lossy() });
+        let (status, resp_body) = unix_http_post_json(&sock, "/internal/state/load", &body)
+            .await
+            .map_err(|e| (502, e))?;
+        if status != 200 {
+            return Err((502, format!("session state load returned HTTP {status}")));
+        }
+        let parsed: Value = serde_json::from_slice(&resp_body).unwrap_or_default();
+        if parsed["ok"] != true {
+            let err = parsed["error"].as_str().unwrap_or("failed to load state").to_owned();
+            return Err((500, err));
+        }
+        Ok(parsed["loaded"].as_bool().unwrap_or(true))
     }
 
     /// Stops a running session (host or admin only).
@@ -659,16 +744,45 @@ async fn unix_http_request(
     method: &str,
     path: &str,
 ) -> Result<(u16, Vec<u8>), String> {
+    unix_http_send(sock_path, method, path, None).await
+}
+
+/// Lightweight HTTP/1.1 POST with JSON body over a local Unix domain socket.
+async fn unix_http_post_json(
+    sock_path: &Path,
+    path: &str,
+    body: &Value,
+) -> Result<(u16, Vec<u8>), String> {
+    let bytes = serde_json::to_vec(body).map_err(|e| format!("encode JSON: {e}"))?;
+    unix_http_send(sock_path, "POST", path, Some(&bytes)).await
+}
+
+async fn unix_http_send(
+    sock_path: &Path,
+    method: &str,
+    path: &str,
+    json_body: Option<&[u8]>,
+) -> Result<(u16, Vec<u8>), String> {
     let mut stream = UnixStream::connect(sock_path)
         .await
         .map_err(|e| format!("connect {}: {e}", sock_path.display()))?;
+    let payload = json_body.unwrap_or(&[]);
+    let content_type =
+        if json_body.is_some() { "Content-Type: application/json\r\n" } else { "" };
     let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{content_type}Content-Length: {}\r\n\r\n",
+        payload.len()
     );
     stream
         .write_all(req.as_bytes())
         .await
         .map_err(|e| format!("write request: {e}"))?;
+    if !payload.is_empty() {
+        stream
+            .write_all(payload)
+            .await
+            .map_err(|e| format!("write body: {e}"))?;
+    }
     let mut raw = Vec::new();
     stream
         .read_to_end(&mut raw)

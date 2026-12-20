@@ -264,6 +264,12 @@ pub fn bytes(conn: &Connection, dir: &Path, profile: &str, id: i64) -> Option<Ve
     std::fs::read(dir.join(file_of(conn, profile, id)?)).ok()
 }
 
+/// Full on-disk path of one of a person's saved files, if it exists.
+pub fn path_of(conn: &Connection, dir: &Path, profile: &str, id: i64) -> Option<std::path::PathBuf> {
+    let p = dir.join(file_of(conn, profile, id)?);
+    p.is_file().then_some(p)
+}
+
 fn file_of(conn: &Connection, profile: &str, id: i64) -> Option<String> {
     conn.query_row(
         "SELECT file FROM saves WHERE profile_id = ?1 AND id = ?2",
