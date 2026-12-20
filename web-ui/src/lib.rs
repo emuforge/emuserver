@@ -6,7 +6,7 @@ mod game;
 mod overlay;
 
 use std::cell::RefCell;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -29,7 +29,6 @@ use frontend::meta::link::{Ask, Remote, Tell};
 use frontend::remote::{self, RemoteGame, Save, SavedGame};
 use frontend::settings::Settings;
 use frontend::setup::{ServerInfo, ServerKeyInfo, ServerProfileSummary};
-use frontend::theme::{ThemeMode, UiStyle};
 use game::Running;
 use overlay::LoadingState;
 use serde::{Deserialize, Serialize};
@@ -248,19 +247,18 @@ pub extern "C" fn ef_init(width: u32, height: u32, scale: f32, touch: u32) {
     });
 }
 
-/// Updates viewport dimensions, scale factor, and touch mode.
+/// Updates viewport dimensions, scale factor, touch mode, and whether the person's system is dark.
 #[unsafe(no_mangle)]
-pub extern "C" fn ef_resize(width: u32, height: u32, scale: f32, touch: u32) {
+pub extern "C" fn ef_resize(width: u32, height: u32, scale: f32, touch: u32, dark: u32) {
     with_state(|st| {
         st.size = (width.max(320), height.max(240));
         st.scale = scale.max(1.0);
         st.touch = touch != 0;
-        let dark = st.front.home.theme_spec().mode != Some(ThemeMode::Light);
         let metrics = DisplayMetrics {
             scale: st.scale,
             insets: [0.0; 4],
             touch: st.touch,
-            dark_mode: Some(dark),
+            dark_mode: Some(dark != 0),
         };
         st.front.display_metrics(metrics);
         st.front.mark_changed();

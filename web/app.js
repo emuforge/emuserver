@@ -236,13 +236,17 @@ function viewport() {
   return { w, h, dpr, touch };
 }
 
+// The theme's Auto is as the person's system is, as in the app.
+const lightSystem = window.matchMedia("(prefers-color-scheme: light)");
+lightSystem.addEventListener("change", resizeCanvas);
+
 function resizeCanvas() {
   if (!ui) return;
   const { w, h, dpr, touch } = viewport();
   const canvas = onCpu?.canvas ?? feCanvas;
   canvas.width = w;
   canvas.height = h;
-  ui.ef_resize(w, h, dpr, touch ? 1 : 0);
+  ui.ef_resize(w, h, dpr, touch ? 1 : 0, lightSystem.matches ? 0 : 1);
   requestDraw();
 }
 
@@ -687,7 +691,8 @@ async function doMenuAction(msg) {
       if (isPaused) setPaused(false);
       break;
     case "say":
-      toast(msg.text);
+      // The menu says it itself.
+      if (!isPaused) toast(msg.text);
       break;
     case "save_slot":
       activeStateSlot = msg.slot;
@@ -1544,8 +1549,8 @@ async function uploadSave(gameId, kind, bytes, note = "auto") {
       } else {
         saveSize = bytes.byteLength;
       }
-      if (note !== "auto") toast(msg);
       if (isPaused) menuTold(msg);
+      else if (note !== "auto") toast(msg);
     }
   } catch (e) {
     toast(`Save failed: ${e.message}`);
@@ -1729,8 +1734,8 @@ async function startGame(req) {
         discAnswer?.(msg.error);
         discAnswer = null;
       } else if (msg.type === "toast") {
-        toast(msg.text);
         if (isPaused) menuTold(msg.text);
+        else toast(msg.text);
       } else if (msg.type === "export") {
         const link = document.createElement("a");
         link.href = URL.createObjectURL(new Blob([msg.bytes]));
