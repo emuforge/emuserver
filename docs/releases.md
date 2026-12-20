@@ -1,17 +1,66 @@
 # Releases
 
-## 0.1.0
+## 0.1.0 - Alpha baseline
 
-The first one.
+The first release of emuserver: your own games, on your own server, in any browser and in the emuforge app.
 
-- Your game folders as one library, in a browser and in the emuforge app, with pictures and facts.
-- Games play in the browser, discs too, which are read as they are needed.
-- Saves and savestates are the same on every device, each with its device and its date, and an older
-  save can be taken into use again.
-- The app's own menu over a game: save slots with pictures, settings and controls for each game, its
-  themes, and changing discs.
-- Several gamepads, one for each player.
-- Profiles for the people of a household, and a key for each device.
-- A key's QR code can be saved as a picture, to send to somebody.
+### What alpha means
+
+emuserver works, and is tested by people and by programs. It is also new, and has run on few computers so far.
+
+- **Expect rough edges.** Some browsers, networks and libraries will show what we have not seen.
+- **Screens, settings and the API can still change** from one release to the next.
+- **Back up `/config`** before an update. It has everybody's saves. Your games are only read, and never changed.
+- **Keep it at home for now,** or behind a VPN or a proxy with a trusted certificate. Signing in is by key, and there is no
+  lockout after wrong ones yet.
+- **The emulators have their own versions.** [Each one's page](https://emuforge.org/#emulators) says which games run, and how far.
+
+What you find helps most now: [tell us](https://github.com/emuforge/emuserver/issues), or point your agent at the
+[harness](https://github.com/emuforge/harness).
+
+### What it does
+
+**Library**
+
+- Your game folders as one library, with the folder names that other front ends use. They are only read.
+- Games are known by what is in them. Regions, revisions and discs of a game are one entry.
+- Names, texts and pictures are looked up when an admin asks for it, once for everybody, and can be changed by hand.
+
+**Playing**
+
+- 20 emulators play in the browser, and the two others, for the N64 and the Xbox, in the app.
+- The page is the emuforge app itself, as WebAssembly: its themes, menus and settings. It is drawn on the GPU, or on the
+  processor where there is none.
+- Discs are streamed, in a browser and in the app: PlayStation, Mega CD, PC Engine CD and Neo Geo CD, and Xbox games in the app.
+- The app's menu over a game: volume, picture, controls, save slots, and the emulator's own settings, for a game or a console.
+- Gamepads for several players, keyboards, mice, light guns, and a DS's touch screen.
+
+**Saves**
+
+- Saves and savestates are the same on every device. Each has its device and its date, and an older one can be taken into
+  use again.
+- Ten slots of savestates with pictures, the same ten everywhere.
+
+**People and devices**
+
+- A profile for each person, and a key for each device, as a QR code or as text.
+- The app pairs by scanning the code, or with the key's text.
 - The app downloads games from the server into its own library, to play without it.
-- A container for x86-64 and arm64, with HTTPS.
+
+**The server**
+
+- One container for x86-64 and arm64, with HTTPS from the first start, and with a certificate of your own if you have one.
+- It gets the emulators by itself, and looks for newer ones each day. An admin chooses Stable or Nightly for each.
+
+### Not yet
+
+- Buttons on a touch screen in the browser. The app has them.
+- The N64 and the Xbox in the browser.
+- Changing discs while a game runs, but for the PlayStation.
+- Arcade games with a hard disk or CD of their own.
+- Discs in a `.zip` are fetched whole before they start. Use `.chd`.
+
+### What comes next
+
+Games that run on the server with their picture streamed, playing together with several people and screens, and signing in with
+other services.

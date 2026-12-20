@@ -9,6 +9,8 @@ library with the same saves.
 [Try it in your browser](https://emuforge.org/server/demo/): the real interface with free homebrew games, and no
 server behind it. Then [install it](install.md).
 
+**It is in alpha:** it works, and it is new. [The release notes](releases.md#what-alpha-means) say what to expect.
+
 ## What it does
 
 **Your library**

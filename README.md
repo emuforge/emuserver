@@ -10,6 +10,10 @@ any browser, plays them there, and keeps your saves and savestates for every dev
 [emuforge](https://github.com/emuforge/frontend) app pairs with it, and plays the same library with
 its native cores. Discs are read as they are needed, and not downloaded first.
 
+> [!NOTE]
+> **emuserver is in alpha.** It works, and it is new: expect rough edges, and back up `/config` before an update.
+> [The release notes](docs/releases.md) say what that means, what is there and what is not yet.
+
 It comes with no games, and its emulators need no BIOS.
 
 ## Supported Architectures
