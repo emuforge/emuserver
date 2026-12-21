@@ -417,6 +417,7 @@ impl Room {
                 Self::changed(&mut inner);
                 return Some(game_id);
             }
+            ToRoom::Admit { .. } => {}
             ToRoom::End => {
                 inner.ended = true;
                 Self::broadcast(&inner, &FromRoom::Ended { reason: format!("{} ended the room", me.name) });
