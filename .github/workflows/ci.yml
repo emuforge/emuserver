@@ -105,6 +105,7 @@ jobs:
           libdrm-dev libva-dev libopus-dev libvpx-dev
           libx264-dev libx265-dev libsvtav1enc-dev libpulse-dev
           libdav1d-dev libde265-dev
+          libgbm-dev libinput-dev libpixman-1-dev libxkbcommon-dev
       - name: Build and package
         working-directory: emuserver
         run: |
