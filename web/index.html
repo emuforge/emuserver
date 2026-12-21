@@ -321,6 +321,7 @@
     /* A guest whose room is over: over everything, as the page has nothing else for them. */
     #ended-overlay { z-index: 70; }
     .login-card button.quiet { background: #202736; color: #d6deeb; }
+    #oidc-signin { margin-bottom: 18px; }
     .login-card button.quiet:hover { background: #2a3346; }
     #game-toast {
       position: fixed;
@@ -365,9 +366,14 @@
   <div id="login-overlay">
     <form class="login-card" id="login-form">
       <h1><img src="icons/emuserver-192.png" alt="" width="40" height="40">emuserver</h1>
-      <p>Enter your root key (<code>efr_...</code>) or a device pairing key (<code>efk_...</code> / <code>efk_...@host</code>).</p>
-      <input id="key-input" type="password" placeholder="efr_... or efk_..." autocomplete="current-password" autofocus>
-      <button type="submit">Sign in</button>
+      <p id="login-wait" class="hidden"></p>
+      <button type="button" id="oidc-signin" class="hidden">Sign in</button>
+      <div id="key-signin">
+        <p id="key-intro">Enter your root key (<code>efr_...</code>) or a device pairing key (<code>efk_...</code> / <code>efk_...@host</code>).</p>
+        <input id="key-input" type="password" placeholder="efr_... or efk_..." autocomplete="current-password" autofocus>
+        <button type="submit">Sign in</button>
+      </div>
+      <button type="button" id="login-again" class="quiet hidden">Sign out</button>
       <div id="login-error"></div>
     </form>
   </div>

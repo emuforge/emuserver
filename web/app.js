@@ -14,6 +14,10 @@ const loginOverlay = document.getElementById("login-overlay");
 const loginForm = document.getElementById("login-form");
 const keyInput = document.getElementById("key-input");
 const loginError = document.getElementById("login-error");
+const loginWait = document.getElementById("login-wait");
+const oidcSignIn = document.getElementById("oidc-signin");
+const keySignIn = document.getElementById("key-signin");
+const loginAgain = document.getElementById("login-again");
 const endedOverlay = document.getElementById("ended-overlay");
 const endedReason = document.getElementById("ended-reason");
 const endedSignIn = document.getElementById("ended-signin");
@@ -254,9 +258,80 @@ async function apiJson(url, opts = {}) {
   return res.json();
 }
 
-function showLogin() {
+// The ways in that the server offers (`api/auth/config`): the root key, an OpenID Connect provider,
+// a proxy that signs people in. `#root` at the end of the address asks for the root key's field where
+// a provider would be offered alone.
+let signinConfig = null;
+let rootAsked = false;
+let signinError = "";
+
+const SIGNIN_ERRORS = {
+  denied: "The provider did not let you in.",
+  bound: "That login belongs to another account of the provider. Ask an admin of this server.",
+  disabled: "Your login is switched off. Ask an admin of this server.",
+  no_account: "There is no login of yours on this server. Ask its admin for one.",
+  flow: "The sign-in took too long, or was started in another tab. Try again.",
+  token: "The provider's answer could not be checked. Ask an admin of this server.",
+  claim: "The provider did not say who you are. Ask an admin of this server.",
+  provider: "The provider could not be reached. Try again later.",
+};
+
+async function loadSigninConfig() {
+  try {
+    signinConfig = await fetch("api/auth/config", { credentials: "same-origin" }).then((r) => r.json());
+  } catch {
+    signinConfig = null;
+  }
+  return signinConfig;
+}
+
+function showLogin(wait = "") {
+  const oidc = signinConfig?.oidc;
+  // A browser that is not signed in goes to the provider at once where the server says so, unless it
+  // just came back from there with a refusal, or asked for the root key.
+  if (!wait && oidc && signinConfig.auto === "oidc" && !rootAsked && !signinError && !lockedOut) {
+    window.location.assign("api/auth/oidc/login");
+    return;
+  }
   loginOverlay.classList.remove("hidden");
-  keyInput.focus();
+  loginWait.textContent = wait;
+  loginWait.classList.toggle("hidden", !wait);
+  loginAgain.classList.toggle("hidden", !wait);
+  oidcSignIn.textContent = oidc ? `Sign in with ${oidc.label}` : "Sign in";
+  oidcSignIn.classList.toggle("hidden", !oidc || !!wait);
+  // With a provider, the key's field is for the root key when it is asked for.
+  keySignIn.classList.toggle("hidden", !!wait || (!!oidc && !rootAsked));
+  if (signinError) loginError.textContent = signinError;
+  (wait ? loginAgain : oidc && !rootAsked ? oidcSignIn : keyInput).focus();
+}
+
+oidcSignIn.addEventListener("click", () => window.location.assign("api/auth/oidc/login"));
+loginAgain.addEventListener("click", async () => {
+  const out = await fetch("api/auth/logout", { method: "POST", credentials: "same-origin" })
+    .then((r) => r.json())
+    .catch(() => ({}));
+  if (out.logout_url) window.location.assign(out.logout_url);
+  else window.location.replace(window.location.pathname);
+});
+
+// What a login that may not do anything yet is told.
+function waitingText(me) {
+  if (me.shut_out === "held") return `You are signed in as ${me.user}. An admin of this server has to let you in first.`;
+  if (me.shut_out === "disabled") return `Your login, ${me.user}, is switched off. Ask an admin of this server.`;
+  return "";
+}
+
+// The browser's half of the check of a proxy that signs people in: a request whose sign-in headers
+// this page wrote itself. A proxy that sets them replaces them on the way; the server refuses the
+// proxy's sign-ins while one arrives as it was sent.
+async function sendForgedSignIn() {
+  try {
+    const seen = await fetch("api/auth/proxy", { credentials: "same-origin", cache: "no-store" }).then((r) => r.json());
+    const headers = Object.fromEntries((seen.headers || []).map((name) => [name, "emuserver forged"]));
+    if (Object.keys(headers).length) await fetch("api/auth/proxy", { credentials: "same-origin", cache: "no-store", headers });
+  } catch {
+    // Nothing to learn from a request that did not arrive.
+  }
 }
 
 function hideLogin() {
@@ -905,7 +980,14 @@ async function dispatchFrontAction(raw) {
     await apiJson(`api/server/keys/${encodeURIComponent(msg.id)}`, { method: "DELETE" });
     await refreshServerInfo();
   } else if (msg.action === "server_signout") {
-    await fetch("api/auth/logout", { method: "POST", credentials: "same-origin" });
+    const out = await fetch("api/auth/logout", { method: "POST", credentials: "same-origin" })
+      .then((r) => r.json())
+      .catch(() => ({}));
+    // A sign-in from elsewhere ends there too, where the server says where.
+    if (out.logout_url) {
+      window.location.assign(out.logout_url);
+      return;
+    }
     const none = writeUtf8("[]");
     ui.ef_set_games(none.ptr, none.len);
     none.free();
@@ -3146,6 +3228,16 @@ window.__emuserver = {
       linkedRoom = { room: linked.get("room"), invite: linked.get("invite") };
       history.replaceState(null, "", window.location.pathname + window.location.search);
     }
+    // Back from the provider with a refusal, or asked for the root key.
+    if (linked.has("signin-error")) {
+      signinError = SIGNIN_ERRORS[linked.get("signin-error")] || "The sign-in did not work. Try again.";
+      history.replaceState(null, "", window.location.pathname + window.location.search);
+    }
+    if (window.location.hash === "#root") {
+      rootAsked = true;
+      history.replaceState(null, "", window.location.pathname + window.location.search);
+    }
+    await loadSigninConfig();
     // Support QR auto-sign-in via URL fragment (#key=efk_...) without sending the secret in HTTP logs.
     if (window.location.hash && window.location.hash.includes("key=")) {
       const m = window.location.hash.match(/key=([^&]+)/);
@@ -3166,9 +3258,10 @@ window.__emuserver = {
       }
     }
     const me = await fetch("api/me", { credentials: "same-origin" }).then((r) => r.json());
+    if (me.via === "proxy") sendForgedSignIn();
     if (me.authenticated) await bootFrontend();
     else if (linkedRoom) await bootFrontend(true);
-    else showLogin();
+    else showLogin(waitingText(me));
   } catch {
     showLogin();
   }
