@@ -273,7 +273,8 @@ function lockOut(reason) {
   lockedOut = true;
   linkedRoom = null;
   endedReason.textContent = reason || "You left the co-op session.";
-  for (const el of [feCanvas, gameCanvas, touchCanvas, document.getElementById("cpu-canvas")]) el?.classList.add("hidden");
+  const others = ["cpu-canvas", "bar-canvas", "picker-canvas", "mango-hud"].map((id) => document.getElementById(id));
+  for (const el of [feCanvas, gameCanvas, touchCanvas, ...others]) el?.classList.add("hidden");
   loginOverlay.classList.add("hidden");
   promptOverlay.classList.add("hidden");
   endedOverlay.classList.remove("hidden");
