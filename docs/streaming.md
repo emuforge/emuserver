@@ -44,32 +44,37 @@ Every setting is in the menu over a streamed game, under **Streaming**, and each
   to 4x are there too.
 - **Video bitrate** follows the stream's size, frame rate and codec: about a tenth of a bit for each pixel of each frame
   in H.264, less in the newer codecs, from 6 to 40 Mbps. 1440 by 1080 at 60 frames is about 9.5 Mbps.
-- **Encoder**, **rate control**, **full color** and **CPU encoding** are Selkies' own.
+- **Encoder**, **rate control**, **full color** and **CPU encoding** start the stream again with the new setting, for
+  everyone who watches it.
 
 The line under **Stream scaling** says what the stream runs at, for example `256x224 to 1440x1080 for this screen, 9.5 Mbps`,
 and the server's log says the same each time it changes.
 
-**Stats overlay** (`F3`, or Select and Down on a gamepad) shows the stream's frame rate, latency, bitrate and frame times
-over the game: compact, detailed, or off.
+**Stats overlay** (`F3`, or Select and Down on a gamepad) shows over the game what the server says of the stream (frames
+encoded, its processors, GPU and memory) and what your device measured (frames shown, bitrate, round trip, decode time):
+compact, detailed, or off, in the browser and in the app.
 
 ## Playing together
 
 Every streamed game is in a **room**. **Stream** starts one that only you are in; **Co-op** starts one that every
-profile of the server sees in its list of live rooms. The menu over the game has a **Room** page, in the theme you
-chose, in the browser and in the app alike:
+profile of the server sees in its list of live rooms. A co-op room has its **bar** over the game, in the theme you
+chose, the same in the browser and in the app. Folded, it is a pill at the top: the seats' colours, the game, and
+what was said. A click on it, **F8**, or **Select and Up** on a controller opens it:
 
-- **Seats**, one for each controller port, each with a colour of your theme. The host is in the first. Someone who
-  comes to play takes the next free seat; the host puts people in seats and takes them out, and a player can move to
-  a free seat. Your controllers drive the seats you hold, in order, so two pads on one device can hold two seats.
-- **Two links.** **Invite Players** gives a link that lets someone in to play, and **Invite Viewers** one that lets
-  someone in to watch and chat. Hand each to whom it is for. Anyone with a link comes in from a browser, without a
-  profile on the server.
-- **Chat**, with phrases that a controller can say.
-- **Change Game**, for the host: the next game starts in the same room, and everyone stays in it and in their seats.
+- **Seats**, one chip for each controller port, each in a colour of your theme. The host is in the first. Someone who
+  comes to play takes the next free seat; the host clicks a seat to put someone in it or to free it, and a player
+  clicks a free seat to move there. Your controllers drive the seats you hold, in order, so two pads on one device can
+  hold two seats.
+- **Invite**, for the host: a link and its QR code to **play**, and another to **watch and chat**. Hand each to whom it
+  is for. Anyone with a link comes in from a browser, without a profile on the server.
+- **Chat**: who is in the room, what was said, a line to type into, and phrases for a controller.
+- **Games**, for the host: the next game starts in the same room, and everyone stays in it and in their seats.
+- **Leave**, or **End** for the host, which ends it for everyone.
 
-The host's saves are the game's, as when they play alone, and the menu's other pages are the host's: a guest's menu
-has their controls, the volume and **Leave Room**. The host's menu holds the game only while nobody else is in the
-room; once others are there, the game goes on while any menu is open. **End Room** ends it for everyone.
+What the room says (who came, a line of chat) shows a moment under the pill. While the bar is open, the keys and the
+controller are its, and the game sees nothing held. The host's saves are the game's, as when they play alone, and the
+menu's other pages are the host's: a guest's menu has their controls, the volume and **Leave Room**. The host's menu
+holds the game only while nobody else is in the room.
 
 ## What it needs
 
@@ -87,12 +92,13 @@ room; once others are there, the game goes on while any menu is open. **End Room
   (`forge_app::stream`, the one rule for sizes and bitrates), and says how much of it changed.
 - `server/src/streams.rs`: starts and ends sessions.
 - `server/src/rooms.rs`: rooms, their links and seats, and each person's sockets to the game; what each may drive is
-  decided there.
+  decided there. `GET` and `PUT /api/rooms/{id}/state` give the host the game's state and load one, for the app's own
+  Save States.
 - `web/stream-worker.js` and `web/stream-client.js`: the page's worker, with the sockets and WebCodecs, and the game as
   the page sees it.
 - forge's `forge-stream`: the game's and the room's messages, and the stream's receiving side (Selkies'
-  `selkies-client`), for the page and the app. The frontend's `room_menu` is the Room page, and `stream_play` the game
-  in the app.
+  `selkies-client`), for the page and the app. The frontend's `coop_bar` is the bar, `room_menu` the room as it is
+  shown, and `stream_play` the game in the app.
 - `tools/stream-check.py`, `tools/room-check.py`, `tools/coop-check.py` and `tools/app-coop-check.py` play a stream, a
   room, a room in two browsers, and a room hosted by the app, on a server of their own.
 - Selkies' side is `ws::app` in the `selkies` crate, and `AppPipeline` in pixelflux ([its documentation](https://github.com/selkies-project/selkies/blob/main/docs/embedding.md)).
