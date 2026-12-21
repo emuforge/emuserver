@@ -24,8 +24,9 @@ The page plays them with the app's own code, the same that the native app plays 
    settings, which costs a lot more of it.
 4. **The player.** Selkies sends the frames and the Opus sound over a socket of their own. In the browser a worker of
    the page reads it with forge-stream (the app's own code for a streamed game, as WebAssembly) and decodes with the
-   browser's WebCodecs; the picture is drawn by the same WebGL picture as a game that runs in the page, and the sound
-   by its player. The app does the same with its own decoders. Your buttons, the stick and the menu go back over a
+   browser's WebCodecs, configured from each key frame as Selkies' own page does; the picture is drawn by the same WebGL picture as a game that runs in the page, and the sound
+   by its player. The app does the same with its own decoders. The page asks the browser's decoder which codecs it
+   takes, and the Streaming settings offer only those: the app decodes H.264. Your buttons, the stick and the menu go back over a
    second socket to the emulator.
 
 A frame that is the same as the one before is not sent again. A paused game or a still screen is sharpened for a moment
@@ -70,7 +71,9 @@ the left:
 - The **controllers** no one holds, for the host, who drags one onto someone's tile to give it to them, or back into the
   box to free it. Someone who comes to play is given the next free one. Your controllers drive the ones you hold, in
   order, so two pads on one device can hold two.
-- Your own tile and each other player's, with the controllers they hold.
+- Your own tile and each other player's, with the controllers they hold. Someone whose browser or app cannot decode
+  the stream's encoder is tagged on their tile, and in the People list for a viewer, who has none: they have no
+  picture until the host chooses another encoder in the Streaming settings.
 - The **invite card**, for the host: it turns over to the **Player Invite Link** and the **Viewer Invite Link**, which
   it copies. Hand each to whom it is for. Anyone with a link comes in from a browser, without a profile on the server,
   and chooses a name; someone signed in goes by their profile's name. The link says what one is in the room, even
@@ -96,16 +99,20 @@ holds the game only while nobody else is in the room.
 ## In the code
 
 - `session/`: `emuserver-session`, one emulator and one Selkies stream. `runner.rs` runs the emulator, sizes each frame
-  (`forge_app::stream`, the one rule for sizes and bitrates), and says how much of it changed.
+  (`forge_app::stream`, the one rule for sizes and bitrates), and says how much of it changed. `capture.rs` stands for
+  Selkies' capture, and keeps the encoder settings the game's menu chose when Selkies starts it again. Selkies comes
+  from its own repository at the commit `session/Cargo.toml` pins.
 - `server/src/streams.rs`: starts and ends sessions.
 - `server/src/rooms.rs`: rooms, their links and seats, and each person's sockets to the game; what each may drive is
   decided there. `GET` and `PUT /api/rooms/{id}/state` give the host the game's state and load one, for the app's own
   Save States.
 - `web/stream-worker.js` and `web/stream-client.js`: the page's worker, with the sockets and WebCodecs, and the game as
   the page sees it.
-- forge's `forge-stream`: the game's and the room's messages, and the stream's receiving side (Selkies'
-  `selkies-client`), for the page and the app. The frontend's `room_ui` is the room's bar, `room_menu` the room as a
+- forge's `forge-stream`: the game's and the room's messages, the stream's receiving side (`selkies`), what a
+  player decodes (`caps`), and the codec string a decoder is configured with (`codecs`), for the page and the app. The frontend's `room_ui` is the room's bar, `room_menu` the room as a
   front end has it, and `stream_play` the game in the app.
 - `tools/stream-check.py`, `tools/room-check.py`, `tools/coop-check.py` and `tools/app-coop-check.py` play a stream, a
-  room, a room in two browsers, and a room hosted by the app, on a server of their own.
+  room, a room in two browsers, and a room hosted by the app, on a server of their own. `tools/codec-check.py` plays
+  every encoder the page offers. `room-check.py` and `codec-check.py` take `--url` and `--key` for a server that runs,
+  such as an image's.
 - Selkies' side is `ws::app` in the `selkies` crate, and `AppPipeline` in pixelflux ([its documentation](https://github.com/selkies-project/selkies/blob/main/docs/embedding.md)).
