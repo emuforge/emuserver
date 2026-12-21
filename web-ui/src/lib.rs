@@ -73,10 +73,12 @@ struct WebState {
     asks: Vec<Ask>,
     /// Set when something arrived that the view has to look at.
     woken: Arc<AtomicBool>,
-    /// The co-op bar over a game that several play.
-    bar: frontend::coop_bar::CoopBar,
-    /// What the bar asked, for the page.
-    bar_does: Vec<frontend::coop_bar::BarDoes>,
+    /// The room over a game that several play.
+    bar: frontend::room_ui::RoomUi,
+    /// What the room's UI asked, for the page.
+    bar_does: Vec<frontend::room_ui::UiDoes>,
+    /// The size the room's UI was drawn at last, and whether it showed then.
+    bar_drawn: ((u32, u32), bool),
 }
 
 impl WebState {
@@ -312,8 +314,9 @@ pub extern "C" fn ef_init(width: u32, height: u32, scale: f32, touch: u32) {
             remote,
             asks: Vec::new(),
             woken,
-            bar: frontend::coop_bar::CoopBar::new(),
+            bar: frontend::room_ui::RoomUi::new(),
             bar_does: Vec::new(),
+            bar_drawn: ((0, 0), false),
         });
     });
 }
@@ -1109,6 +1112,7 @@ pub extern "C" fn ef_room_heard(ptr: *const u8, len: usize) -> usize {
     let Ok(heard) = serde_json::from_str::<Heard>(read_str(ptr, len)) else { return 0 };
     with_state(|st| {
         let menu = st.front.home.in_game();
+        let mut beep = false;
         let toast = match heard.message {
             forge_stream::room::FromRoom::Welcome { ref room, .. } => {
                 let id = room.id.clone();
@@ -1118,74 +1122,123 @@ pub extern "C" fn ef_room_heard(ptr: *const u8, len: usize) -> usize {
                     return 0;
                 };
                 view.games = heard.games;
+                st.bar.welcome(&view);
                 menu.set_room(Some(view));
                 None
             }
             message => {
+                let before = menu.room().map(|room| room.state.game.generation);
                 let words = menu.room_mut().and_then(|room| room.hear(message.clone()));
-                st.bar.hear(&message, words.clone());
+                let you = menu.room().map_or(0, |room| room.you);
+                if let forge_stream::room::FromRoom::State { room } = &message
+                    && before.is_some_and(|b| b != room.game.generation)
+                {
+                    st.bar.swapped(&room.game.title);
+                }
+                beep = st.bar.hear(&message, you);
                 words
             }
         };
-        st.bar.room_changed();
-        let Some(toast) = toast else { return 0 };
-        st.out_buf = serde_json::json!({ "toast": toast }).to_string().into_bytes();
+        st.out_buf = serde_json::json!({ "toast": toast, "beep": beep }).to_string().into_bytes();
         st.out_buf.len()
     })
 }
 
-/// Whether the co-op bar shows over the game: in a room started for co-op, or one that others
-/// joined.
+/// Whether the room shows over the game: one started for co-op, or one that others joined.
 fn bar_shows(st: &mut WebState) -> bool {
     st.front.home.in_game().room().is_some_and(|room| room.state.listed || room.state.members.len() > 1)
 }
 
-/// Draws the co-op bar into the out buffer at the window's size when it changed, and gives its
-/// length; 0 when it is as before. A bar that does not show is drawn empty, once.
+/// Draws the room's UI into the out buffer at the window's size and the page's pixel ratio when it
+/// changed, and gives its length; 0 when it is as before. A room that does not show is drawn
+/// empty, once.
 #[unsafe(no_mangle)]
-pub extern "C" fn ef_bar_draw(width: u32, height: u32) -> usize {
+pub extern "C" fn ef_bar_draw(width: u32, height: u32, scale: f32) -> usize {
     with_state(|st| {
         let shows = bar_shows(st);
-        let resized = st.out_buf.len() != (width * height * 4) as usize;
-        if !st.bar.changed() && !resized {
+        st.bar.set_scale(scale);
+        let ((dw, dh), was) = st.bar_drawn;
+        let same = (dw, dh) == (width, height) && was == shows;
+        if same && (!shows || !st.bar.changed()) {
             return 0;
         }
-        st.out_buf.clear();
-        st.out_buf.resize((width * height * 4) as usize, 0);
-        let theme = st.front.home.active_theme();
-        let room = st.front.home.in_game().room().cloned();
+        st.bar_drawn = ((width, height), shows);
         let mut pixels = std::mem::take(&mut st.out_buf);
-        {
+        pixels.clear();
+        pixels.resize((width * height * 4) as usize, 0);
+        if shows && let Some(room) = st.front.home.in_game().room().cloned() {
+            let theme = st.front.home.active_theme();
             let mut canvas = Canvas::new(&mut pixels, (width, height));
-            match room.filter(|_| shows) {
-                Some(room) => st.bar.draw(&mut canvas, &theme, &room),
-                None => st.bar.drawn_empty(),
-            }
+            st.bar.draw(&mut canvas, &theme, &room);
         }
         st.out_buf = pixels;
         st.out_buf.len()
     })
 }
 
-/// A point of the page, in its pixels: whether the co-op bar took it.
+/// The pointer at a point of the page, in its pixels: pressed (0), moved (1) or let go (2).
+/// Whether the room's UI took it.
 #[unsafe(no_mangle)]
-pub extern "C" fn ef_bar_point(x: f32, y: f32) -> u32 {
+pub extern "C" fn ef_bar_pointer(x: f32, y: f32, kind: u32) -> u32 {
+    use forge_app::shell::Pointer;
     with_state(|st| {
         if !bar_shows(st) {
             return 0;
         }
         let Some(room) = st.front.home.in_game().room().cloned() else { return 0 };
-        match st.bar.point((x, y), &room) {
-            Some(does) => {
-                st.bar_does.extend(does);
-                1
-            }
-            None => 0,
-        }
+        let what = match kind {
+            0 => Pointer::Down,
+            2 => Pointer::Up,
+            _ => Pointer::Move,
+        };
+        let (taken, does) = st.bar.pointer((x, y), what, &room);
+        st.bar_does.extend(does);
+        u32::from(taken)
     })
 }
 
-/// What can be chosen on the co-op bar, as JSON: `[{"name": ..., "rect": [x, y, w, h]}]`.
+/// The wheel at a point of the page, by lines (down is positive): whether the room's UI took it.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_bar_wheel(x: f32, y: f32, lines: f32) -> u32 {
+    with_state(|st| u32::from(bar_shows(st) && st.bar.wheel((x, y), lines)))
+}
+
+/// The page's pixels at its bottom that the room's bar takes from the game.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_bar_inset() -> u32 {
+    with_state(|st| if bar_shows(st) { st.bar.inset() } else { 0 })
+}
+
+/// When the room's UI changes by itself next, in milliseconds from now; 0 for never.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_bar_next_ms() -> u32 {
+    with_state(|st| {
+        st.bar.next().map_or(0, |at| {
+            at.saturating_duration_since(forge_app::clock::Instant::now()).as_millis().clamp(1, 60_000) as u32
+        })
+    })
+}
+
+/// The stream's volume as the page has it, from 0 to 1, and whether its sound is off.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_bar_volume(volume: f32, muted: u32) {
+    with_state(|st| st.bar.set_volume(volume, muted != 0));
+}
+
+/// The local time's distance from UTC, in minutes, for the chat's times.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_bar_utc_offset(minutes: i32) {
+    with_state(|st| st.bar.set_utc_offset(minutes));
+}
+
+/// Asks the person for their name before they join in, with a suggestion.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_bar_ask_name(ptr: *const u8, len: usize) {
+    let suggested = read_str(ptr, len).to_owned();
+    with_state(|st| st.bar.ask_name(&suggested));
+}
+
+/// What can be chosen on the room's UI, as JSON: `[{"name": ..., "rect": [x, y, w, h]}]`.
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_bar_hits() -> usize {
     with_state(|st| {
@@ -1197,7 +1250,7 @@ pub extern "C" fn ef_bar_hits() -> usize {
     })
 }
 
-/// Opens or folds the co-op bar.
+/// Gives a controller the room's UI, or the game back.
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_bar_toggle() {
     with_state(|st| {
@@ -1207,21 +1260,21 @@ pub extern "C" fn ef_bar_toggle() {
     });
 }
 
-/// Whether the co-op bar is open, and takes the keys and the buttons (1), and is being typed in (2).
+/// Whether the room's UI takes the keys and the buttons (1), and is being typed in (2).
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_bar_state() -> u32 {
     with_state(|st| {
-        if !bar_shows(st) || !st.bar.is_open() {
+        if !bar_shows(st) {
             0
         } else if st.bar.typing() {
             2
         } else {
-            1
+            u32::from(st.bar.is_open())
         }
     })
 }
 
-/// Text typed into the co-op bar (Enter as `\r`, Backspace as `\u{8}`, Escape as `\u{1b}`).
+/// Text typed into the room's UI (Enter as `\r`, Backspace as `\u{8}`, Escape as `\u{1b}`).
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_bar_text(ptr: *const u8, len: usize) {
     let typed = read_str(ptr, len).to_owned();
@@ -1231,7 +1284,7 @@ pub extern "C" fn ef_bar_text(ptr: *const u8, len: usize) {
     });
 }
 
-/// A button for the open co-op bar, by its code ([`Button`]'s place).
+/// A button for the room's UI, by its code ([`Button`]'s place).
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_bar_press(code: u32) {
     let Some(button) = btn_from_code(code) else { return };
@@ -1242,10 +1295,11 @@ pub extern "C" fn ef_bar_press(code: u32) {
     });
 }
 
-/// What the co-op bar asked since the last call, as JSON: `{"room": message}`, `{"copy": text}`
-/// or `"leave"`.
+/// What the room's UI asked since the last call, as JSON: `{"room": message}`, `{"copy": text}`,
+/// `{"volume": v}`, `{"mute": bool}`, `"reload"` or `"fullscreen"`.
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_bar_take() -> usize {
+    use frontend::room_ui::UiDoes;
     with_state(|st| {
         if st.bar_does.is_empty() {
             return 0;
@@ -1253,14 +1307,24 @@ pub extern "C" fn ef_bar_take() -> usize {
         let does: Vec<serde_json::Value> = std::mem::take(&mut st.bar_does)
             .into_iter()
             .map(|does| match does {
-                frontend::coop_bar::BarDoes::Room(ask) => serde_json::json!({ "room": ask }),
-                frontend::coop_bar::BarDoes::Copy(text) => serde_json::json!({ "copy": text }),
-                frontend::coop_bar::BarDoes::Leave => serde_json::json!("leave"),
+                UiDoes::Room(ask) => serde_json::json!({ "room": ask }),
+                UiDoes::Copy(text) => serde_json::json!({ "copy": text }),
+                UiDoes::Volume(v) => serde_json::json!({ "volume": v }),
+                UiDoes::Mute(off) => serde_json::json!({ "mute": off }),
+                UiDoes::Reload => serde_json::json!("reload"),
+                UiDoes::Fullscreen => serde_json::json!("fullscreen"),
             })
             .collect();
         st.out_buf = serde_json::to_vec(&does).unwrap_or_default();
         st.out_buf.len()
     })
+}
+
+/// Says a few words on the room's UI (the clipboard's answer: "Link copied").
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_bar_say(ptr: *const u8, len: usize) {
+    let words = read_str(ptr, len).to_owned();
+    with_state(|st| st.bar.say(words));
 }
 
 /// The room is left: the menu has none.

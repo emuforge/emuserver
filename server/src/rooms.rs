@@ -84,6 +84,7 @@ struct Inner {
     people: Vec<Person>,
     chat: VecDeque<Line>,
     next_id: u32,
+    next_line: u64,
     listed: bool,
     ended: bool,
 }
@@ -228,7 +229,7 @@ impl Room {
         if let Some(seat) = seat {
             inner.state.seats[seat] = Some(id);
         }
-        let joined = format!("{} came to {}", member.name, if role == Role::Viewer { "watch" } else { "play" });
+        let joined = format!("{} has joined the room.", member.name);
         inner.people.push(Person { member, ticket: ticket.clone(), out: out.clone() });
         inner.state.members = inner.people.iter().map(|p| p.member.clone()).collect();
         let links = (role == Role::Host)
@@ -251,13 +252,18 @@ impl Room {
         let mut inner = self.lock();
         let Some(at) = inner.people.iter().position(|p| p.member.id == id) else { return };
         let person = inner.people.remove(at);
+        let freed = inner.state.seats_of(id);
         for seat in &mut inner.state.seats {
             if *seat == Some(id) {
                 *seat = None;
             }
         }
         Self::changed(&mut inner);
-        Self::notice(&inner, format!("{} left", person.member.name));
+        Self::notice(&inner, format!("{} has left the room.", person.member.name));
+        if !freed.is_empty() {
+            let name = &person.member.name;
+            Self::notice(&inner, format!("{name} disconnected and was unassigned from {}.", gamepads(&freed)));
+        }
     }
 
     /// What someone asks of the room. A game to change to is given back, for the caller to start.
@@ -270,12 +276,17 @@ impl Room {
             return None;
         }
         match ask {
-            ToRoom::Chat { text } => {
+            ToRoom::Chat { text, reply_to } => {
                 let text: String = text.trim().chars().take(MAX_LINE).collect();
                 if text.is_empty() {
                     return None;
                 }
-                let line = Line { from: id, name: me.name, text };
+                let reply_to = reply_to.filter(|r| inner.chat.iter().any(|l| l.id == *r));
+                let at = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis() as u64);
+                let line = Line { id: inner.next_line, at, from: id, name: me.name, text, reply_to };
+                inner.next_line += 1;
                 inner.chat.push_back(line.clone());
                 while inner.chat.len() > CHAT_KEPT {
                     inner.chat.pop_front();
@@ -287,8 +298,11 @@ impl Room {
                 if let (false, Some(person)) =
                     (name.is_empty(), inner.people.iter_mut().find(|p| p.member.id == id))
                 {
-                    person.member.name = name;
+                    let old = std::mem::replace(&mut person.member.name, name.clone());
                     Self::changed(&mut inner);
+                    if old != name {
+                        Self::notice(&inner, format!("{old} is now known as {name}."));
+                    }
                 }
             }
             ToRoom::Sit { seat } => {
@@ -316,17 +330,38 @@ impl Room {
                 if target.member.role == Role::Viewer && seat.is_some() {
                     return None;
                 }
+                let name = target.member.name.clone();
                 match seat.filter(|&s| s < PLAYERS) {
-                    Some(seat) => inner.state.seats[seat] = Some(member),
+                    Some(seat) => {
+                        if inner.state.seats[seat] == Some(member) {
+                            return None;
+                        }
+                        inner.state.seats[seat] = Some(member);
+                        Self::changed(&mut inner);
+                        Self::notice(&inner, format!("Gamepad {} was assigned to {name}.", seat + 1));
+                    }
                     None => {
+                        let freed = inner.state.seats_of(member);
                         for held in &mut inner.state.seats {
                             if *held == Some(member) {
                                 *held = None;
                             }
                         }
+                        Self::changed(&mut inner);
+                        if !freed.is_empty() {
+                            Self::notice(&inner, format!("{name} was unassigned from {}.", gamepads(&freed)));
+                        }
                     }
                 }
+            }
+            ToRoom::Release { seat } => {
+                let Some(holder) = inner.state.seats.get(seat).copied().flatten() else { return None };
+                inner.state.seats[seat] = None;
+                let name = inner.people.iter().find(|p| p.member.id == holder).map(|p| p.member.name.clone());
                 Self::changed(&mut inner);
+                if let Some(name) = name {
+                    Self::notice(&inner, format!("{name} was unassigned from Gamepad {}.", seat + 1));
+                }
             }
             ToRoom::Kick { member } => {
                 if member == id {
@@ -354,6 +389,16 @@ impl Room {
     /// Which controller ports have someone in them now.
     fn plugged(&self) -> [bool; PLAYERS] {
         self.lock().state.plugged()
+    }
+}
+
+/// Seats in words: "Gamepad 2", "Gamepads 1, 2 and 3".
+fn gamepads(seats: &[usize]) -> String {
+    let numbers: Vec<String> = seats.iter().map(|s| (s + 1).to_string()).collect();
+    match numbers.as_slice() {
+        [one] => format!("Gamepad {one}"),
+        [rest @ .., last] => format!("Gamepads {} and {last}", rest.join(", ")),
+        [] => String::new(),
     }
 }
 
@@ -409,6 +454,7 @@ impl Rooms {
                 people: Vec::new(),
                 chat: VecDeque::new(),
                 next_id: 1,
+                next_line: 1,
                 listed,
                 ended: false,
             }),
@@ -430,7 +476,7 @@ impl Rooms {
     /// What someone asks of a room, with the game changes that it starts.
     pub fn hear(self: &Arc<Self>, room: &Arc<Room>, id: u32, ask: ToRoom) {
         let ending = matches!(ask, ToRoom::End);
-        let seats = matches!(ask, ToRoom::Sit { .. } | ToRoom::Seat { .. } | ToRoom::Kick { .. });
+        let seats = matches!(ask, ToRoom::Sit { .. } | ToRoom::Seat { .. } | ToRoom::Release { .. } | ToRoom::Kick { .. });
         if let Some(game_id) = room.hear(id, ask) {
             self.change_game(room, game_id);
         }

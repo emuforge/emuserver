@@ -114,24 +114,39 @@ def main():
                 assert hits, f"the app's bar has no {name!r}: {[h['name'] for h in bar()['hits']]}"
                 x, y, w, h = hits[0]["rect"]
                 return app.cmd(cmd="bar_click", x=x + w / 2, y=y + h / 2)["ok"]
-            app.until("the app's co-op bar shows over the game", lambda: bar().get("shows"))
-            app_bar_click("Pill")
-            app.until("a click on the pill opens the app's bar", lambda: bar().get("open"))
-            app_bar_click("Open(Invite)")
-            assert any(h["name"] == "Copy(true)" for h in bar()["hits"]), "the app's bar offers the link to play"
+            app.until("the app's room shows over the game", lambda: bar().get("shows"))
+            app.until("the app's bar has the invite card", lambda: any(h["name"] == "InviteFront" for h in bar()["hits"]))
+            app_bar_click("InviteFront")
+            time.sleep(0.6)
+            app.until("the card turns over to the two links", lambda: any(h["name"] == "InviteLink(true)" for h in bar()["hits"]))
             if args.shots:
                 app.cmd(cmd="render_png", path=shot("app-bar-invite.png"), annotate=False)
-            players = lambda: admin.evaluate(f"fetch('/api/rooms').then(r => r.json()).then(l => l.find(r => r.id === '{room}').players)")
             wait(admin, "the guest sits in the app's room", f"fetch('/api/rooms').then(r => r.json()).then(l => l.find(r => r.id === '{room}').players === 2)")
-            app_bar_click("Open(Social)")
-            app_bar_click("Type")
+            me = guest.evaluate("window.__emuserver.room().members.find(m => m.role !== 'host').id")
+            free = guest.evaluate("window.__emuserver.room().seats.findIndex(s => s === null)")
+            tile = app.until("the app's bar has a tile for the guest",
+                             lambda: next((h["rect"] for h in bar()["hits"] if h["name"] == f"Tile({me})"), None))
+            pad = next(h["rect"] for h in bar()["hits"] if h["name"] == f"Pad({free})")
+            centre = lambda r: (r[0] + r[2] / 2, r[1] + r[3] / 2)
+            app.cmd(cmd="bar_pointer", what="move", x=centre(pad)[0], y=centre(pad)[1])
+            app.cmd(cmd="bar_pointer", what="down", x=centre(pad)[0], y=centre(pad)[1])
+            for step in range(1, 9):
+                x = centre(pad)[0] + (centre(tile)[0] - centre(pad)[0]) * step / 8
+                y = centre(pad)[1] + (centre(tile)[1] - centre(pad)[1]) * step / 8
+                app.cmd(cmd="bar_pointer", what="move", x=x, y=y)
+            app.cmd(cmd="bar_pointer", what="up", x=centre(tile)[0], y=centre(tile)[1])
+            wait(guest, f"the app's host drags controller {free + 1} onto the guest",
+                 f"window.__emuserver.room().seats[{free}] === {me}")
+            app_bar_click("Chat")
             app.cmd(cmd="bar_text", text="hello from the app\r")
             wait(guest, "the app's typed line reaches the guest",
                  "window.__emuserver.room().chat.includes('hello from the app')")
             if args.shots:
-                app.cmd(cmd="render_png", path=shot("app-bar-social.png"), annotate=False)
-            app_bar_click("Open(Games)")
+                app.cmd(cmd="render_png", path=shot("app-bar-chat.png"), annotate=False)
+            app_bar_click("Games")
             game = [h["name"] for h in bar()["hits"] if h["name"].startswith("Game(")][-1]
+            if args.shots:
+                app.cmd(cmd="render_png", path=shot("app-bar-games.png"), annotate=False)
             app_bar_click(game)
             wait(guest, "the app's change of game reaches the guest", "window.__emuserver.room()?.generation === 2", 40)
             first = guest.evaluate("window.__emuserver.streamed()?.frames || 0")

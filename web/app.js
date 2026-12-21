@@ -1462,7 +1462,10 @@ async function executeHotkey(action) {
       applyAppSetting("fullscreen", !document.fullscreenElement);
       break;
     case "coop_bar":
-      if (activeRoom && ui) ui.ef_bar_toggle();
+      if (activeRoom && ui) {
+        ui.ef_bar_toggle();
+        drawBar();
+      }
       break;
     case "stats_overlay":
       if (activeStream && ui) {
@@ -1625,21 +1628,28 @@ window.addEventListener("popstate", () => {
   requestDraw();
 });
 
-// --- The co-op bar: drawn by the app's own code over a game that several play (`coop_bar`) ---
+// --- The room over a game that several play: drawn by the app's own code (`room_ui`), laid out as
+// SealSkin's room. Its bar takes the bottom of the window from the game. ---
 
 const barCanvas = document.getElementById("bar-canvas");
 let barShown = false;
+let barInset = 0;
+let barTimer = 0;
+// The stream's own volume in a room, and whether its sound is off.
+const roomSound = { volume: 1, muted: false };
 
 function drawBar() {
+  if (!ui) return;
   if (!activeRoom) {
     if (barShown) {
       barShown = false;
       barCanvas.classList.add("hidden");
     }
+    setBarInset(0);
     return;
   }
-  const { w, h } = viewport();
-  const len = ui.ef_bar_draw(w, h);
+  const { w, h, dpr } = viewport();
+  const len = ui.ef_bar_draw(w, h, dpr);
   if (len) {
     if (barCanvas.width !== w || barCanvas.height !== h) [barCanvas.width, barCanvas.height] = [w, h];
     const pixels = new Uint8ClampedArray(readOutBytes(len).slice().buffer);
@@ -1648,39 +1658,101 @@ function drawBar() {
       barShown = true;
       barCanvas.classList.remove("hidden");
     }
+    setBarInset(ui.ef_bar_inset() / dpr);
+    clearTimeout(barTimer);
+    const next = ui.ef_bar_next_ms();
+    if (next) barTimer = setTimeout(drawBar, next);
   }
   takeBar();
 }
 
-// Does what the bar asked.
+// The game is fitted above the room's bar.
+function setBarInset(css) {
+  if (css === barInset) return;
+  barInset = css;
+  gameCanvas.style.height = css ? `calc(100% - ${css}px)` : "";
+}
+
+function barSay(words) {
+  const said = writeUtf8(words);
+  ui.ef_bar_say(said.ptr, said.len);
+  said.free();
+}
+
+function applyRoomSound() {
+  if (gainNode) gainNode.gain.value = roomSound.muted ? 0 : roomSound.volume;
+}
+
+// Does what the room's UI asked.
 function takeBar() {
   const len = ui.ef_bar_take();
   if (!len) return;
   for (const does of readOutJson(len) || []) {
-    if (does === "leave") exitGame();
-    else if (does.room) sendRoom(does.room);
-    else if (does.copy !== undefined) {
-      navigator.clipboard?.writeText(does.copy).then(
-        () => toast("Link copied"),
-        () => toast(does.copy),
+    if (does === "reload") {
+      if (activeRoom?.game) openRoomGame(activeRoom, activeRoom.game);
+    } else if (does === "fullscreen") {
+      applyAppSetting("fullscreen", !document.fullscreenElement);
+    } else if (does.room) {
+      sendRoom(does.room);
+      if (does.room.type === "name") {
+        localStorage.setItem("emuserver_room_name", does.room.name);
+        if (activeRoom) sessionStorage.setItem(`emuserver_room_joined_${activeRoom.id}`, "1");
+      }
+    } else if (does.copy !== undefined) {
+      const copied = navigator.clipboard?.writeText(does.copy) ?? Promise.reject();
+      copied.then(
+        () => barSay("Link copied"),
+        () => barSay("Could not copy the link"),
       );
+    } else if (does.volume !== undefined) {
+      roomSound.volume = does.volume;
+      applyRoomSound();
+    } else if (does.mute !== undefined) {
+      roomSound.muted = does.mute;
+      applyRoomSound();
     }
   }
 }
 
-// A click or a touch on the bar is the bar's; anywhere else it is the game's.
-window.addEventListener("pointerdown", (e) => {
+// A line of chat from someone else: SealSkin's short beep.
+function chatBeep() {
+  if (!audioCtx) return;
+  const osc = audioCtx.createOscillator();
+  const gain = audioCtx.createGain();
+  osc.type = "sine";
+  osc.frequency.value = 880;
+  gain.gain.value = 0.1;
+  osc.connect(gain).connect(audioCtx.destination);
+  osc.start();
+  osc.stop(audioCtx.currentTime + 0.1);
+}
+
+// The pointer on the room's UI is its own: a press there is not the game's.
+for (const [type, kind] of [["pointerdown", 0], ["pointermove", 1], ["pointerup", 2]]) {
+  window.addEventListener(type, (e) => {
+    if (!activeRoom || !ui || isPaused) return;
+    const { dpr } = viewport();
+    const taken = ui.ef_bar_pointer(e.clientX * dpr, e.clientY * dpr, kind);
+    if (taken && kind !== 1) {
+      e.stopPropagation();
+      e.preventDefault();
+    }
+    drawBar();
+  }, true);
+}
+window.addEventListener("wheel", (e) => {
   if (!activeRoom || !ui || isPaused) return;
   const { dpr } = viewport();
-  if (ui.ef_bar_point(e.clientX * dpr, e.clientY * dpr)) {
+  const lines = e.deltaMode === 1 ? e.deltaY : e.deltaY / 40;
+  if (ui.ef_bar_wheel(e.clientX * dpr, e.clientY * dpr, lines)) {
     e.stopPropagation();
     e.preventDefault();
-    takeBar();
+    drawBar();
   }
-}, true);
+}, { capture: true, passive: false });
 
-// While the bar is open the keys are its, and its line takes the text typed. Its hotkey (`coop_bar`,
-// F8 and Select + Up by default) opens and folds it.
+// While the room's UI has the keys they are its, and a line being written takes the text typed. Its
+// hotkey (`coop_bar`, F8 and Select + Up by default) gives a controller the UI, and the game back.
 window.addEventListener("keydown", (e) => {
   if (!activeRoom || !ui || isPaused) return;
   {
@@ -1700,7 +1772,7 @@ window.addEventListener("keydown", (e) => {
   }
   e.stopPropagation();
   e.preventDefault();
-  takeBar();
+  drawBar();
 }, true);
 
 // While the bar is open, a controller's buttons are the bar's.
@@ -1714,7 +1786,7 @@ function barPad(pad) {
   if (open && !b(8)) {
     const buttons = [BTN.Up, BTN.Down, BTN.Left, BTN.Right, BTN.South, BTN.East, BTN.Start];
     buttons.forEach((button, i) => edge(i) && ui.ef_bar_press(button));
-    takeBar();
+    drawBar();
   }
   barPadHeld = held;
   return open;
@@ -1725,6 +1797,8 @@ function loop() {
     keepBack();
     syncClock();
     pollGamepad();
+    // The room's UI is drawn again only when it changed (`ef_bar_draw` gives 0 otherwise).
+    if (activeRoom || barShown) drawBar();
     if (!activeGame || isPaused) showPictures();
     if (((!activeGame || isPaused || isLoading) && ui.ef_changed()) || drawWanted) drawInterface();
   }
@@ -2391,13 +2465,24 @@ function roomHeard(room, text) {
     const len = ui.ef_room_heard(heard.ptr, heard.len);
     heard.free();
     const said = len ? readOutJson(len) : null;
-    // The bar shows what the room says; the menu says it while it is open.
+    // The room's UI shows what the room says; the menu says it while it is open.
     if (said?.toast && msg.type !== "ended" && isPaused) menuTold(said.toast);
+    if (said?.beep) chatBeep();
+    // Someone who came by a link chooses their name once in a tab, as in SealSkin's room.
+    if (msg.type === "welcome" && room.invite && !sessionStorage.getItem(`emuserver_room_joined_${room.id}`)) {
+      const me = msg.room.members.find((m) => m.id === msg.you);
+      const suggested = writeUtf8(localStorage.getItem("emuserver_room_name") || me?.name || "");
+      ui.ef_bar_ask_name(suggested.ptr, suggested.len);
+      suggested.free();
+    }
+    if (msg.type === "welcome") ui.ef_bar_utc_offset(-new Date().getTimezoneOffset());
     syncDirtyState();
+    drawBar();
   }
   if (msg.room) {
     room.people = msg.room.members.length;
     room.seats = msg.room.seats;
+    room.members = msg.room.members;
   }
   if (msg.type === "chat") (room.chat ||= []).push(msg.text);
   if (msg.type === "welcome") {
@@ -2424,6 +2509,7 @@ function roomHeard(room, text) {
 
 // Opens the room's game now, in place of the one before.
 async function openRoomGame(room, game) {
+  room.game = game;
   if (worker) {
     const old = worker;
     worker = null;
@@ -2485,7 +2571,9 @@ function attachStreamSession(req, summary, invite, isHost) {
       audioNode?.port.postMessage({ pcm }, [pcm]);
     },
     onVolume(volume) {
-      if (gainNode) gainNode.gain.value = volume;
+      roomSound.volume = volume;
+      applyRoomSound();
+      ui?.ef_bar_volume(roomSound.volume, roomSound.muted ? 1 : 0);
     },
     alone: () => !activeRoom || activeRoom.people <= 1,
     onStats(data) {
@@ -2525,7 +2613,9 @@ function attachStreamSession(req, summary, invite, isHost) {
       syncStreamViewport();
       syncTouchOverlay(true);
       initAudio(48000).then(() => {
-        if (gainNode && sw.volume !== undefined) gainNode.gain.value = sw.volume;
+        if (sw.volume !== undefined) roomSound.volume = sw.volume;
+        if (activeRoom) applyRoomSound();
+        else if (gainNode && sw.volume !== undefined) gainNode.gain.value = sw.volume;
       });
     } else if (msg.type === "toast") {
       if (isPaused) menuTold(msg.text);
@@ -2824,7 +2914,7 @@ window.__emuserver = {
   connected: () => clientNumber !== null,
   playing: () => (activeGame ? { ...activeGame, core: coreHello?.emulator || null } : null),
   // A streamed game: the pictures that came, and the size of the last.
-  room: () => (activeRoom ? { id: activeRoom.id, generation: activeRoom.generation, host: activeRoom.isHost, chat: activeRoom.chat || [], seats: activeRoom.seats || [] } : null),
+  room: () => (activeRoom ? { id: activeRoom.id, generation: activeRoom.generation, host: activeRoom.isHost, chat: activeRoom.chat || [], seats: activeRoom.seats || [], members: activeRoom.members || [] } : null),
   // The co-op bar's places, in CSS pixels.
   bar: () => {
     if (!ui) return [];

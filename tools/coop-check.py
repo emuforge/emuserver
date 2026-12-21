@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Plays a room in two browsers on this machine's GPU: the host starts Co-op, a guest with no profile on
-the server comes in by the link to play from the host's menu, both see the game, and the host changes the
-game from the menu while the guest stays in their seat.
+"""Plays a room in two browsers on this machine's GPU, through the room's bar: the host starts Co-op and
+copies the link to play from the invite card, a guest with no profile on the server comes in by it and
+chooses a name, the host drags a controller onto the guest, the guest writes in the chat, and the host
+changes the game from the games menu while the guest keeps their controllers.
 
     tools/coop-check.py --roms FOLDER --cores FOLDER [--shots FOLDER]
 
@@ -56,13 +57,15 @@ def main():
                  "window.__emuserver.inspect().elements.some(e => e.label === 'Co-op')")
             click(host, "Co-op")
             wait(host, "the host's game is shown", "window.__emuserver.streamed()?.picture", 30)
-            wait(host, "the co-op bar shows its pill over the game", bar_has("Pill"))
-            bar_click(host, "Pill")
-            wait(host, "a click opens the bar", bar_has("Open(Invite)"))
-            bar_click(host, "Open(Invite)")
+            wait(host, "the room's bar shows under the game", bar_has("InviteFront"))
+            wait(host, "the game is fitted above the bar",
+                 "document.getElementById('game-canvas').getBoundingClientRect().height < innerHeight - 150")
+            bar_click(host, "InviteFront")
+            host.wait_for_timeout(500)
+            wait(host, "the invite card turns over to its two links", bar_has("InviteLink(true)"))
             host.context.grant_permissions(["clipboard-read", "clipboard-write"])
-            bar_click(host, "Copy(true)")
-            link = wait(host, "the bar copies the link to play",
+            bar_click(host, "InviteLink(true)")
+            link = wait(host, "the card copies the link to play",
                         "navigator.clipboard.readText().then(t => t.includes('#room=') && t)")
             assert "&invite=" in link, link
             guest = browser.new_context(viewport={"width": 1280, "height": 800}).new_page()
@@ -72,28 +75,43 @@ def main():
             guest.on("response", lambda r: r.status == 401 and guest.errors.append("401 " + r.url))
             guest.goto(link)
             wait(guest, "the guest, with no profile, sees the game", "window.__emuserver.streamed()?.picture", 30)
+            wait(guest, "the guest is asked their name", bar_has("NameJoin"))
+            for _ in range(30):
+                guest.keyboard.press("Backspace")
+            guest.keyboard.type("Sam")
+            guest.keyboard.press("Enter")
+            wait(host, "the guest's name reaches the host",
+                 "window.__emuserver.room().members.some(m => m.name === 'Sam')")
             wait(host, "the game goes on for the host while the guest joins", "window.__emuserver.streamed()?.frames > 0")
-            wait(host, "the host's bar has the guest in the second seat",
-                 "(r => r && r.seats[1] !== null && r.seats[0] !== null)(window.__emuserver.room())")
+            guest_id = host.evaluate("window.__emuserver.room().members.find(m => m.name === 'Sam').id")
+            wait(host, f"the host's bar has a tile for the guest", bar_has(f"Tile({guest_id})"))
+            free = host.evaluate("window.__emuserver.room().seats.findIndex(s => s === null)")
+            pad = [h for h in host.evaluate("window.__emuserver.bar()") if h["name"] == f"Pad({free})"][0]["rect"]
+            tile = [h for h in host.evaluate("window.__emuserver.bar()") if h["name"] == f"Tile({guest_id})"][0]["rect"]
+            host.mouse.move(pad[0] + pad[2] / 2, pad[1] + pad[3] / 2)
+            host.mouse.down()
+            host.mouse.move(tile[0] + tile[2] / 2, tile[1] + tile[3] / 2, steps=8)
+            host.mouse.up()
+            wait(host, f"the host drags controller {free + 1} onto the guest",
+                 f"window.__emuserver.room().seats[{free}] === {guest_id}")
             shot(host, "host-bar.png")
-            wait(guest, "the guest's bar shows", bar_has("Pill"))
-            guest.keyboard.press("F8")
-            wait(guest, "the bar's hotkey opens it", bar_has("Open(Social)"))
-            assert not guest.evaluate(bar_has("Open(Invite)")) and not guest.evaluate(bar_has("Open(Games)")), "a guest neither invites nor changes the game"
-            bar_click(guest, "Open(Social)")
-            bar_click(guest, "Type")
+            wait(guest, "the guest's bar shows", bar_has("Chat"))
+            assert not any(guest.evaluate(bar_has(n)) for n in ["InviteFront", "Games", "Box"]), \
+                "a guest neither invites, changes the game nor hands out controllers"
+            bar_click(guest, "Chat")
             guest.keyboard.type("hello from the guest")
             guest.keyboard.press("Enter")
             wait(host, "the guest's typed line reaches the host",
                  "window.__emuserver.room().chat.includes('hello from the guest')")
-            shot(guest, "guest-social.png")
-            bar_click(host, "Open(Games)")
+            shot(guest, "guest-chat.png")
+            bar_click(host, "Games")
             target = [h["name"] for h in host.evaluate("window.__emuserver.bar()") if h["name"].startswith("Game(")][-1]
             bar_click(host, target)
             wait(guest, "the room's next game reaches the guest", "window.__emuserver.room()?.generation === 2", 40)
             first = guest.evaluate("window.__emuserver.streamed()?.frames || 0")
             wait(guest, "and its pictures come", f"(window.__emuserver.streamed()?.frames || 0) > {first} + 30", 30)
             wait(host, "and the host's", "window.__emuserver.streamed()?.frames > 30", 30)
+            assert guest.evaluate(f"window.__emuserver.room().seats[{free}]") == guest_id, "the guest keeps the controller"
             shot(guest, "guest-next-game.png")
             assert not host.errors and not guest.errors, host.errors + guest.errors
             print("ok   nothing failed on either page")

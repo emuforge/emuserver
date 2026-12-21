@@ -57,22 +57,26 @@ compact, detailed, or off, in the browser and in the app.
 ## Playing together
 
 Every streamed game is in a **room**. **Stream** starts one that only you are in; **Co-op** starts one that every
-profile of the server sees in its list of live rooms. A co-op room has its **bar** over the game, in the theme you
-chose, the same in the browser and in the app. Folded, it is a pill at the top: the seats' colours, the game, and
-what was said. A click on it, **F8**, or **Select and Up** on a controller opens it:
+profile of the server sees in its list of live rooms. A co-op room has its **bar** under the game, laid out as SealSkin's
+collaboration room, in the theme you chose, the same in the browser and in the app. The game is fitted above it. From
+the left:
 
-- **Seats**, one chip for each controller port, each in a colour of your theme. The host is in the first. Someone who
-  comes to play takes the next free seat; the host clicks a seat to put someone in it or to free it, and a player
-  clicks a free seat to move there. Your controllers drive the seats you hold, in order, so two pads on one device can
-  hold two seats.
-- **Invite**, for the host: a link and its QR code to **play**, and another to **watch and chat**. Hand each to whom it
-  is for. Anyone with a link comes in from a browser, without a profile on the server.
-- **Chat**: who is in the room, what was said, a line to type into, and phrases for a controller.
-- **Games**, for the host: the next game starts in the same room, and everyone stays in it and in their seats.
-- **Leave**, or **End** for the host, which ends it for everyone.
+- **Games**, for the host: a menu of the library with a search. A game chosen there starts in place of the one that
+  plays, which is closed; everyone stays in the room and keeps their controllers.
+- **People**: who is in the room, who runs it, who plays and who watches, and the controllers each holds.
+- The stream's **volume**, its sound off, the stream opened again, and the whole screen.
+- The **controllers** no one holds, for the host, who drags one onto someone's tile to give it to them, or back into the
+  box to free it. Someone who comes to play is given the next free one. Your controllers drive the ones you hold, in
+  order, so two pads on one device can hold two.
+- Your own tile and each other player's, with the controllers they hold.
+- The **invite card**, for the host: it turns over to the **Player Invite Link** and the **Viewer Invite Link**, which
+  it copies. Hand each to whom it is for. Anyone with a link comes in from a browser, without a profile on the server,
+  and chooses a name.
 
-What the room says (who came, a line of chat) shows a moment under the pill. While the bar is open, the keys and the
-controller are its, and the game sees nothing held. The host's saves are the game's, as when they play alone, and the
+The **chat** is docked at the bar's right and grows when you write in it; a line can answer another. What is said
+while it is closed peeks over the game a moment, and who came, left or was given a controller is said in it. The handle
+at the bottom hides the bar. **F8**, or **Select and Up** on a controller, gives the controller the bar, and the game
+back. The host's saves are the game's, as when they play alone, and the
 menu's other pages are the host's: a guest's menu has their controls, the volume and **Leave Room**. The host's menu
 holds the game only while nobody else is in the room.
 
@@ -97,8 +101,8 @@ holds the game only while nobody else is in the room.
 - `web/stream-worker.js` and `web/stream-client.js`: the page's worker, with the sockets and WebCodecs, and the game as
   the page sees it.
 - forge's `forge-stream`: the game's and the room's messages, and the stream's receiving side (Selkies'
-  `selkies-client`), for the page and the app. The frontend's `coop_bar` is the bar, `room_menu` the room as it is
-  shown, and `stream_play` the game in the app.
+  `selkies-client`), for the page and the app. The frontend's `room_ui` is the room's bar, `room_menu` the room as a
+  front end has it, and `stream_play` the game in the app.
 - `tools/stream-check.py`, `tools/room-check.py`, `tools/coop-check.py` and `tools/app-coop-check.py` play a stream, a
   room, a room in two browsers, and a room hosted by the app, on a server of their own.
 - Selkies' side is `ws::app` in the `selkies` crate, and `AppPipeline` in pixelflux ([its documentation](https://github.com/selkies-project/selkies/blob/main/docs/embedding.md)).
