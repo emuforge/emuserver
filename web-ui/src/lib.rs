@@ -1337,6 +1337,12 @@ pub extern "C" fn ef_bar_next_ms() -> u32 {
     })
 }
 
+/// Returns `1` when a pending knock-approval repeat nag chime is due.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_bar_take_nag() -> i32 {
+    with_state(|st| i32::from(st.bar.take_nag()))
+}
+
 /// The stream's volume as the page has it, from 0 to 1, and whether its sound is off.
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_bar_volume(volume: f32, muted: u32) {

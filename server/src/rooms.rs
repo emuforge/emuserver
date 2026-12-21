@@ -162,6 +162,7 @@ impl Room {
     }
 
     /// Whether every profile of the server may come in, as a player.
+    #[allow(dead_code)]
     #[must_use]
     pub fn listed(&self) -> bool {
         self.lock().listed

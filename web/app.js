@@ -1800,10 +1800,11 @@ function drawBar() {
       barCanvas.classList.remove("hidden");
     }
     setBarInset(ui.ef_bar_inset() / dpr);
-    clearTimeout(barTimer);
-    const next = ui.ef_bar_next_ms();
-    if (next) barTimer = setTimeout(drawBar, next);
   }
+  if (ui.ef_bar_take_nag?.()) chatBeep();
+  clearTimeout(barTimer);
+  const next = ui.ef_bar_next_ms();
+  if (next) barTimer = setTimeout(drawBar, next);
   takeBar();
 }
 
