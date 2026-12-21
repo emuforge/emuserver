@@ -1745,6 +1745,7 @@ function drawPicker() {
 
 // What this browser's decoder takes, asked once, as Selkies' web core asks it: the stream's settings
 // offer only that, and what was chosen elsewhere falls back (forge-stream's `caps`).
+let decodes = null;
 async function probeDecodes() {
   const probes = readOutJson(ui.ef_stream_probes()) || [];
   const ask = async (codec, codedWidth, codedHeight) => {
@@ -1762,7 +1763,8 @@ async function probeDecodes() {
     codecs.push(await ask(codec, 1280, 720));
     fullColor.push(await ask(full, 320, 240));
   }
-  const said = writeUtf8(JSON.stringify({ codecs, full_color: fullColor }));
+  decodes = { codecs, full_color: fullColor };
+  const said = writeUtf8(JSON.stringify(decodes));
   ui.ef_stream_decodes(said.ptr, said.len);
   said.free();
   requestDraw();
@@ -3039,6 +3041,7 @@ window.__emuserver = {
     const { dpr } = viewport();
     return (readOutJson(ui.ef_bar_hits()) || []).map(({ name, rect }) => ({ name, rect: rect.map((v) => v / dpr) }));
   },
+  decodes: () => decodes,
   streamed: () => (activeStream && worker ? { frames: worker.frames || 0, counts: worker.counts || null, server: worker.server || null, rtt: worker.rtt ?? null, picture: gamePicture?.last ? [gamePicture.last.width, gamePicture.last.height] : null } : null),
 };
 
