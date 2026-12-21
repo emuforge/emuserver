@@ -1725,7 +1725,6 @@ function loop() {
     keepBack();
     syncClock();
     pollGamepad();
-    drawBar();
     if (!activeGame || isPaused) showPictures();
     if (((!activeGame || isPaused || isLoading) && ui.ef_changed()) || drawWanted) drawInterface();
   }

@@ -48,6 +48,8 @@ pub struct GameWsState {
 pub struct Counters {
     frames: AtomicU64,
     bytes: AtomicU64,
+    /// How many players have the stats overlay on.
+    watchers: std::sync::atomic::AtomicUsize,
 }
 
 impl Counters {
@@ -59,6 +61,11 @@ impl Counters {
         self.frames.fetch_add(1, Ordering::Relaxed);
         let bytes: usize = stripes.iter().map(|s| s.data.len()).sum();
         self.bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    /// Whether a player has the stats overlay on.
+    pub fn watched(&self) -> bool {
+        self.watchers.load(Ordering::Relaxed) > 0
     }
 
     fn now(&self) -> (u64, u64) {
@@ -412,7 +419,15 @@ async fn handle_game_socket(state: GameWsState, socket: WebSocket) {
                 let kbps = forge_app::stream::chosen_kbps(&value);
                 let _ = state.cmd_tx.try_send(SessionCommand::SetBitrate(kbps));
             }
-            ToGame::Stats { on } => stats_on.store(on, Ordering::Relaxed),
+            ToGame::Stats { on } => {
+                if stats_on.swap(on, Ordering::Relaxed) != on {
+                    if on {
+                        state.counters.watchers.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        state.counters.watchers.fetch_sub(1, Ordering::Relaxed);
+                    }
+                }
+            }
             ToGame::Ping { at } => {
                 let _ = out_tx.send(forge_stream::game::FromGame::Pong { at }.to_text()).await;
             }
@@ -437,5 +452,8 @@ async fn handle_game_socket(state: GameWsState, socket: WebSocket) {
 
     event_task.abort();
     stats_task.abort();
+    if stats_on.load(Ordering::Relaxed) {
+        state.counters.watchers.fetch_sub(1, Ordering::Relaxed);
+    }
     writer_task.abort();
 }

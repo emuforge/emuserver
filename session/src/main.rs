@@ -403,7 +403,11 @@ async fn main() {
         });
     }
     let monitor = selkies::stats::resources::ResourceMonitor::new(1.0, 0, "", None);
-    monitor.set_watched(|| true);
+    {
+        // The server's load is sampled only while a player has the stats overlay on.
+        let counters = Arc::clone(&counters);
+        monitor.set_watched(move || counters.watched());
+    }
     monitor.start();
     let (cmd_tx, cmd_rx) = mpsc::channel(256);
     let (event_tx, _) = broadcast::channel::<SessionEvent>(128);
