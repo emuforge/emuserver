@@ -20,12 +20,6 @@ function parseBool(v) {
   return s === "1" || s === "on" || s === "true" || s === "yes";
 }
 
-function parseBitrateKbps(v) {
-  const n = parseInt(String(v ?? "").trim(), 10);
-  if (!Number.isFinite(n) || n <= 0) return null;
-  return n < 200 ? n * 1000 : n;
-}
-
 function parseAudioBps(v) {
   const n = parseInt(String(v ?? "").trim(), 10);
   if (!Number.isFinite(n) || n <= 0) return null;
@@ -112,6 +106,24 @@ export class StreamWorker {
         ? "video, canvas { image-rendering: auto !important; }"
         : "video, canvas { image-rendering: pixelated !important; }";
     } catch {}
+  }
+
+  /**
+   * Tell the session the game's rectangle on this screen, in device pixels, so `Auto` stream
+   * scaling draws the game at that size. Repeats and bursts while a window is dragged are
+   * folded into one message once the size has held for a moment.
+   */
+  setView(width, height, pixelRatio) {
+    const w = Math.round(width);
+    const h = Math.round(height);
+    if (!(w > 0 && h > 0)) return;
+    const key = `${w}x${h}@${pixelRatio}`;
+    if (key === this._viewKey) return;
+    this._viewKey = key;
+    clearTimeout(this._viewTimer);
+    this._view = { type: "view", width: w, height: h, pixel_ratio: pixelRatio || 1 };
+    this._viewTimer = setTimeout(() => this.#send(this._view), this._viewSent ? 250 : 0);
+    this._viewSent = true;
   }
 
   setViewportRect(rect) {
@@ -220,8 +232,8 @@ export class StreamWorker {
     if ("stream_stats_overlay" in map) {
       this._statsActive = map.stream_stats_overlay !== "Off";
     }
-    if ("stream_prescale" in map && map.stream_prescale && map.stream_prescale !== "Off") {
-      this.#send({ type: "prescale", mode: String(map.stream_prescale) });
+    if ("stream_scale" in map) {
+      this.#send({ type: "scale", value: String(map.stream_scale || "Auto") });
     }
     this._antiAliasing = "stream_antialiasing" in map ? parseBool(map.stream_antialiasing) : false;
     this.#applyAntiAliasing(this._antiAliasing);
@@ -244,8 +256,14 @@ export class StreamWorker {
       this.#applyAntiAliasing(parseBool(value));
       return;
     }
-    if (id === "stream_prescale") {
-      this.#send({ type: "prescale", mode: String(value || "Off") });
+    if (id === "stream_scale") {
+      this.#send({ type: "scale", value: String(value || "Auto") });
+      return;
+    }
+    if (id === "stream_bitrate") {
+      // The session owns the bitrate: it works out `Auto` from the stream's size and hands
+      // selkies either that or the fixed rate chosen here.
+      this.#send({ type: "bitrate", value: String(value || "Auto") });
       return;
     }
 
@@ -260,11 +278,6 @@ export class StreamWorker {
       case "stream_rate_control":
         patch.rate_control_mode = String(value).toLowerCase() === "crf" ? "crf" : "cbr";
         break;
-      case "stream_bitrate": {
-        const kbps = parseBitrateKbps(value);
-        if (kbps) patch.video_bitrate = kbps;
-        break;
-      }
       case "stream_crf": {
         const crf = parseInt(String(value), 10);
         if (Number.isFinite(crf)) patch.video_crf = Math.max(10, Math.min(51, crf));
@@ -351,6 +364,7 @@ export class StreamWorker {
           baseWidth: msg.base_width || msg.width || this.stream.width || 640,
           baseHeight: msg.base_height || msg.height || this.stream.height || 480,
           shape: msg.shape || 4 / 3,
+          note: msg.note || "",
         };
         this.readyPayload = {
           type: "ready",
@@ -367,7 +381,9 @@ export class StreamWorker {
           hardware: Boolean(msg.hardware),
           zero_copy: Boolean(msg.zero_copy),
           shape: this.lastShape.shape,
+          note: this.lastShape.note,
         });
+        if (this._view) this.#send(this._view);
         this.#emit({ type: "hello", hello: msg.hello });
       } else if (msg.type === "shape") {
         this.lastShape = {
@@ -376,6 +392,7 @@ export class StreamWorker {
           baseWidth: msg.base_width || msg.width || this.lastShape.baseWidth,
           baseHeight: msg.base_height || msg.height || this.lastShape.baseHeight,
           shape: msg.shape || this.lastShape.shape,
+          note: msg.note || this.lastShape.note || "",
         };
         this.onStatus?.({
           width: this.lastShape.width,
@@ -386,6 +403,7 @@ export class StreamWorker {
           hardware: this.stream.hardware,
           zero_copy: Boolean(msg.zero_copy),
           shape: this.lastShape.shape,
+          note: this.lastShape.note,
         });
       } else if (msg.type === "rumble") {
         this.#applyRumble(msg.player | 0, msg.low || 0, msg.high || 0);

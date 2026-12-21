@@ -17,7 +17,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
-use crate::runner::{PrescaleMode, SessionCommand, SessionEvent, SessionMeta};
+use forge_app::stream::{Scale, View};
+
+use crate::runner::{SessionCommand, SessionEvent, SessionMeta};
 
 /// Shared state for `/api/game`, `/api/health`, and `/internal/tokens`.
 #[derive(Clone)]
@@ -141,6 +143,11 @@ pub async fn game_ws_handler(
     ws.on_upgrade(move |socket| handle_game_socket(state, socket))
 }
 
+/// A device pixel ratio a viewer leaves out.
+fn one() -> f64 {
+    1.0
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum ClientMessage {
@@ -175,8 +182,20 @@ enum ClientMessage {
         id: Value,
         call: Value,
     },
-    Prescale {
-        mode: String,
+    /// The stream scaling setting (`Auto`, `Off`, `2x` ... `4x`).
+    Scale {
+        value: String,
+    },
+    /// The game's rectangle on the viewer's screen in device pixels, and its device pixel ratio.
+    View {
+        width: u32,
+        height: u32,
+        #[serde(default = "one")]
+        pixel_ratio: f64,
+    },
+    /// The bitrate setting (`Auto`, or `<n> Mbps`).
+    Bitrate {
+        value: String,
     },
     Quit,
 }
@@ -200,6 +219,8 @@ async fn handle_game_socket(state: GameWsState, socket: WebSocket) {
             "encoder": m.encoder,
             "hardware": m.hardware,
             "zero_copy": m.zero_copy,
+            "kbps": m.kbps,
+            "note": m.note,
         })
         .to_string();
         let _ = out_tx.send(hello).await;
@@ -219,8 +240,12 @@ async fn handle_game_socket(state: GameWsState, socket: WebSocket) {
                     shape,
                     zero_copy,
                     encoder,
+                    kbps,
+                    note,
                 } => json!({
                     "type": "shape",
+                    "kbps": kbps,
+                    "note": note,
                     "width": width,
                     "height": height,
                     "base_width": base_width,
@@ -329,10 +354,24 @@ async fn handle_game_socket(state: GameWsState, socket: WebSocket) {
                     });
                 }
             }
-            ClientMessage::Prescale { mode } => {
-                let _ = state
-                    .cmd_tx
-                    .try_send(SessionCommand::SetPrescale(PrescaleMode::parse(&mode)));
+            ClientMessage::Scale { value } => {
+                let _ = state.cmd_tx.try_send(SessionCommand::SetScale(Scale::parse(&value)));
+            }
+            ClientMessage::View {
+                width,
+                height,
+                pixel_ratio,
+            } => {
+                let view = View {
+                    width,
+                    height,
+                    pixel_ratio,
+                };
+                let _ = state.cmd_tx.try_send(SessionCommand::SetView(view));
+            }
+            ClientMessage::Bitrate { value } => {
+                let kbps = forge_app::stream::chosen_kbps(&value);
+                let _ = state.cmd_tx.try_send(SessionCommand::SetBitrate(kbps));
             }
             ClientMessage::Quit => {
                 let _ = state.cmd_tx.send(SessionCommand::Quit).await;

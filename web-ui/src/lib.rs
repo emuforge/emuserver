@@ -1079,6 +1079,13 @@ pub extern "C" fn ef_menu_open(ptr: *const u8, len: usize) {
     });
 }
 
+/// What the stream runs at, in words, as the session reported it: shown under Stream scaling.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_stream_note(ptr: *const u8, len: usize) {
+    let note = read_str(ptr, len).to_owned();
+    with_state(|st| st.front.home.in_game().set_stream_note(&note));
+}
+
 /// Closes it: the game goes on.
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_menu_close() {

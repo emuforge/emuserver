@@ -14,6 +14,7 @@ use forge_app::library::settings_by_name;
 use forge_app::screen::{DmabufPicture, Screen, ScreenHost};
 use forge_app::session::{ResetHow, Session};
 use forge_app::standalone::{Input, PLAYERS, Pace, Pointer, Waker};
+use forge_app::stream::{self, Scale, Sizing, View};
 use forge_c::host::Found;
 use parking_lot::Mutex;
 use pcmflux::{AudioCaptureSettings, PushAudioEncoder};
@@ -26,57 +27,6 @@ use serde_json::{Map, Value, json};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::audio::{PacedSoundSink, StereoResampler, TARGET_RATE};
-
-/// Server-side integer prescaling mode applied before encoding.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum PrescaleMode {
-    #[default]
-    Off,
-    Auto,
-    X2,
-    X3,
-    X4,
-}
-
-impl PrescaleMode {
-    pub fn parse(raw: &str) -> Self {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "auto" | "auto (720p+)" => Self::Auto,
-            "2x" | "2" => Self::X2,
-            "3x" | "3" => Self::X3,
-            "4x" | "4" => Self::X4,
-            _ => Self::Off,
-        }
-    }
-
-    pub fn apply(self, base_w: u32, base_h: u32) -> (u32, u32) {
-        if base_w == 0 || base_h == 0 {
-            return (base_w, base_h);
-        }
-        const MAX_DIM: u32 = 4096;
-        let desired = match self {
-            Self::Off => 1,
-            Self::Auto => {
-                if base_h < 720 {
-                    720u32.div_ceil(base_h).clamp(1, 4)
-                } else {
-                    1
-                }
-            }
-            Self::X2 => 2,
-            Self::X3 => 3,
-            Self::X4 => 4,
-        };
-        let mut factor = desired;
-        while factor > 1
-            && (base_w.saturating_mul(factor) > MAX_DIM || base_h.saturating_mul(factor) > MAX_DIM)
-        {
-            factor -= 1;
-        }
-        let even = |v: u32| (v.max(2)) & !1;
-        (even(base_w.saturating_mul(factor)), even(base_h.saturating_mul(factor)))
-    }
-}
 
 /// Commands sent from WebSocket handlers to the emulator thread.
 pub enum SessionCommand {
@@ -91,7 +41,11 @@ pub enum SessionCommand {
         call: Value,
         reply: oneshot::Sender<Value>,
     },
-    SetPrescale(PrescaleMode),
+    SetScale(Scale),
+    /// The game's rectangle on the viewer's screen, which `Auto` scaling draws at.
+    SetView(View),
+    /// A bitrate in kbit/s, or `None` for `Auto`.
+    SetBitrate(Option<u32>),
     SaveNow {
         reply: oneshot::Sender<Result<(), String>>,
     },
@@ -117,6 +71,9 @@ pub enum SessionEvent {
         shape: f64,
         zero_copy: bool,
         encoder: String,
+        kbps: u32,
+        /// What the stream runs at, in words ([`stream::describe`]).
+        note: String,
     },
     Rumble {
         player: usize,
@@ -141,6 +98,8 @@ pub struct SessionMeta {
     pub encoder: String,
     pub hardware: bool,
     pub zero_copy: bool,
+    pub kbps: u32,
+    pub note: String,
 }
 
 /// Configuration for running one emulator session.
@@ -150,7 +109,9 @@ pub struct RunnerConfig {
     pub data_dir: PathBuf,
     pub settings: Map<String, Value>,
     pub use_cpu: bool,
-    pub prescale: PrescaleMode,
+    pub scale: Scale,
+    /// The bitrate in kbit/s, or `None` for [`stream::auto_kbps`] at the stream's size.
+    pub bitrate_kbps: Option<u32>,
     pub dump_h264: Option<PathBuf>,
     pub dump_opus: Option<PathBuf>,
     pub save_in: Option<PathBuf>,
@@ -158,56 +119,22 @@ pub struct RunnerConfig {
     pub max_frames: Option<u64>,
 }
 
-/// Compute square-pixel encoding dimensions `(enc_w, enc_h)` from a console's raw pixel buffer
-/// `(raw_w, raw_h)` and its target display aspect ratio `display_aspect`.
-///
-/// Always scales the shorter axis up (never downsampling) and rounds to even dimensions so 4:2:0
-/// video encoders and WebCodecs display non-square retro framebuffers (such as N64's `570x213` /
-/// `2280x852` VI output or NES's `256x240`) at their exact TV aspect ratio instead of a stretched
-/// bar. Leaves already square-pixel outputs within 4% untouched.
-fn square_pixel_size(raw_w: u32, raw_h: u32, display_aspect: f64) -> (u32, u32) {
-    if raw_w == 0
-        || raw_h == 0
-        || !display_aspect.is_finite()
-        || !(0.2..=5.0).contains(&display_aspect)
-    {
-        return (raw_w, raw_h);
-    }
-    let raw_aspect = f64::from(raw_w) / f64::from(raw_h);
-    if ((raw_aspect / display_aspect) - 1.0).abs() <= 0.04 {
-        return (raw_w, raw_h);
-    }
-    let round_even = |v: f64| -> u32 {
-        let n = (v.round().max(2.0)) as u32;
-        if n.is_multiple_of(2) { n } else { n + 1 }
-    };
-    if raw_aspect > display_aspect {
-        // Non-square tall pixels (e.g. N64 570x213 @ 4:3 -> 570x428, 2280x852 -> 2280x1710).
-        (
-            round_even(f64::from(raw_w)),
-            round_even(f64::from(raw_w) / display_aspect),
-        )
-    } else {
-        // Non-square wide pixels (e.g. NES 256x240 @ 4:3 -> 320x240, Xbox 16:9 640x480 -> 854x480).
-        (
-            round_even(f64::from(raw_h) * display_aspect),
-            round_even(f64::from(raw_h)),
-        )
-    }
-}
-
 /// Bridge implementing [`ScreenHost`] so GPU cores deliver zero-copy DMA-BUFs straight into
 /// `AppCaptureHost::push_dmabuf_scaled` while CPU cores write directly into a reusable pixel
-/// buffer.
+/// buffer; either way the frame is encoded at the size [`forge_app::stream::size`] gives.
 struct StreamScreenHost {
     capture: Arc<AppCaptureHost>,
     use_cpu: bool,
-    prescale: PrescaleMode,
-    display_shape: f64,
+    scale: Scale,
+    /// The game's rectangle on the viewer's screen, once the viewer has reported it.
+    view: Option<View>,
     cpu_pixels: Vec<u8>,
+    /// The CPU frame before this one, to tell selkies how much of the picture changed: a still
+    /// screen then costs no frames, and selkies refines it while it holds.
+    previous_pixels: Vec<u8>,
     last_cpu_size: Option<(u32, u32)>,
-    last_base_size: Option<(u32, u32)>,
-    last_encoded_size: Option<(u32, u32)>,
+    /// The frame the core drew last (after its own overscan crop) and the size it was encoded at.
+    presented: Option<((u32, u32), Sizing)>,
     used_dmabuf: bool,
     encoded_frames: u64,
     dmabuf_frames: u64,
@@ -215,16 +142,16 @@ struct StreamScreenHost {
 }
 
 impl StreamScreenHost {
-    fn new(capture: Arc<AppCaptureHost>, use_cpu: bool, prescale: PrescaleMode) -> Self {
+    fn new(capture: Arc<AppCaptureHost>, use_cpu: bool, scale: Scale) -> Self {
         Self {
             capture,
             use_cpu,
-            prescale,
-            display_shape: 4.0 / 3.0,
+            scale,
+            view: None,
             cpu_pixels: Vec::new(),
+            previous_pixels: Vec::new(),
             last_cpu_size: None,
-            last_base_size: None,
-            last_encoded_size: None,
+            presented: None,
             used_dmabuf: false,
             encoded_frames: 0,
             dmabuf_frames: 0,
@@ -232,50 +159,60 @@ impl StreamScreenHost {
         }
     }
 
-    fn reset_frame(&mut self, display_shape: f64) {
-        self.display_shape = display_shape;
+    fn reset_frame(&mut self) {
         self.last_cpu_size = None;
-        self.last_base_size = None;
-        self.last_encoded_size = None;
+        self.presented = None;
     }
 
     /// Encode CPU pixels if the core wrote into `map_pixels` during `present()`.
-    fn flush_cpu(&mut self) -> Option<(u32, u32)> {
-        let (w, h) = self.last_cpu_size?;
+    fn flush_cpu(&mut self) {
+        let Some((w, h)) = self.last_cpu_size else {
+            return;
+        };
         // Skip tiny blank-VI placeholders (e.g. N64's 4x3 black frame while VI is off during boot)
         // so hardware encoders (VA-API minimum 32x32) are not torn down or downgraded to CPU.
         if w < 32 || h < 32 {
             self.last_cpu_size = None;
-            return None;
+            return;
         }
         self.used_dmabuf = false;
-        let stride = w as usize * 4;
-        let (base_w, base_h) = square_pixel_size(w, h, self.display_shape);
-        let (enc_w, enc_h) = self.prescale.apply(base_w, base_h);
+        let sizing = stream::size((w, h), self.scale, self.view);
+        let damage = changed_rows(&self.previous_pixels, &self.cpu_pixels, w as usize * 4);
+        self.previous_pixels.clone_from(&self.cpu_pixels);
         if self.capture.push_host_scaled(
             &self.cpu_pixels,
-            stride,
+            w as usize * 4,
             w,
             h,
-            enc_w,
-            enc_h,
+            sizing.width,
+            sizing.height,
             true,
-            Damage::Area(1.0),
+            damage,
         ) {
             self.encoded_frames += 1;
             self.host_frames += 1;
         }
-        self.last_base_size = Some((base_w, base_h));
-        self.last_encoded_size = Some((enc_w, enc_h));
-        Some((enc_w, enc_h))
+        self.presented = Some(((w, h), sizing));
     }
+}
 
-    fn presented_size(&self) -> Option<(u32, u32)> {
-        self.last_encoded_size
+/// How much of a frame changed since `before` (rows `row` bytes long), as the fraction of its
+/// rows that differ: [`Damage::None`] for a frame drawn the same, the whole frame where there is
+/// no frame before of its size.
+fn changed_rows(before: &[u8], now: &[u8], row: usize) -> Damage {
+    if before.len() != now.len() || row == 0 {
+        return Damage::Area(1.0);
     }
-
-    fn presented_base_size(&self) -> Option<(u32, u32)> {
-        self.last_base_size
+    let rows = now.len() / row;
+    let changed = before
+        .chunks_exact(row)
+        .zip(now.chunks_exact(row))
+        .filter(|(a, b)| a != b)
+        .count();
+    if changed == 0 {
+        Damage::None
+    } else {
+        Damage::Area(changed as f32 / rows.max(1) as f32)
     }
 }
 
@@ -301,13 +238,14 @@ impl ScreenHost for StreamScreenHost {
             picture.offset as u32,
             picture.stride,
         );
-        let (base_w, base_h) = square_pixel_size(picture.size.0, picture.size.1, self.display_shape);
-        let (enc_w, enc_h) = self.prescale.apply(base_w, base_h);
-        let emitted =
-            self.capture
-                .push_dmabuf_scaled(&desc, enc_w, enc_h, Damage::Area(1.0))?;
-        self.last_base_size = Some((base_w, base_h));
-        self.last_encoded_size = Some((enc_w, enc_h));
+        let sizing = stream::size(picture.size, self.scale, self.view);
+        let emitted = self.capture.push_dmabuf_scaled(
+            &desc,
+            sizing.width,
+            sizing.height,
+            Damage::Unknown,
+        )?;
+        self.presented = Some((picture.size, sizing));
         self.used_dmabuf = true;
         if emitted {
             self.encoded_frames += 1;
@@ -430,6 +368,7 @@ pub fn run_session(
     mut cmd_rx: mpsc::Receiver<SessionCommand>,
     event_tx: broadcast::Sender<SessionEvent>,
     on_resize: Option<Arc<dyn Fn(u32, u32) + Send + Sync>>,
+    on_bitrate: Option<Arc<dyn Fn(u32) + Send + Sync>>,
     stop_flag: Arc<AtomicBool>,
 ) -> Result<RunSummary, String> {
     let found = Found::probe(&cfg.core_path)?;
@@ -517,16 +456,11 @@ pub fn run_session(
         None
     };
 
+    // The shape the page places the picture at before the player's Aspect setting: the
+    // emulator's default Aspect applied to the console, as a local or browser game is placed.
     let display_shape_of = |s: &Session| -> f64 {
         let c = s.console_ref();
-        c.preferred_shape().unwrap_or_else(|| {
-            let sq = c.square();
-            if sq.is_finite() && (0.2..=5.0).contains(&sq) {
-                sq
-            } else {
-                4.0 / 3.0
-            }
-        })
+        s.emulator().first_shape_for(c.square(), c.preferred_shape())
     };
 
     // Populate initial metadata snapshot.
@@ -550,7 +484,9 @@ pub fn run_session(
         m.shape = initial_shape;
     }
 
-    let mut host = StreamScreenHost::new(Arc::clone(&capture), cfg.use_cpu, cfg.prescale);
+    let mut host = StreamScreenHost::new(Arc::clone(&capture), cfg.use_cpu, cfg.scale);
+    let mut bitrate = cfg.bitrate_kbps;
+    let mut sent_kbps = 0u32;
     let mut mem_scratch = Vec::new();
     let mut aux_scratch = Vec::new();
     let mut resampler = StereoResampler::default();
@@ -562,8 +498,7 @@ pub fn run_session(
     let mut paused = false;
     let mut quit = false;
     let mut frames_presented = 0u64;
-    let mut last_size = (0u32, 0u32);
-    let mut last_base_size = (0u32, 0u32);
+    let mut last_presented: Option<((u32, u32), Sizing)> = None;
     let mut last_shape = display_shape_of(&session);
     let mut last_motors = [[0.0f32; 2]; PLAYERS];
     let pace = session.pace();
@@ -595,7 +530,10 @@ pub fn run_session(
                         quit: &mut quit,
                         frame: frames_presented,
                         slot,
-                        last_size: host.last_cpu_size.unwrap_or(last_size),
+                        last_size: host
+                            .last_cpu_size
+                            .or(last_presented.map(|(frame, _)| frame))
+                            .unwrap_or((0, 0)),
                         last_pixels: &host.cpu_pixels,
                     };
                     let resp = match call.as_object() {
@@ -609,8 +547,15 @@ pub fn run_session(
                     };
                     let _ = reply.send(resp);
                 }
-                SessionCommand::SetPrescale(mode) => {
-                    host.prescale = mode;
+                SessionCommand::SetScale(scale) => {
+                    host.scale = scale;
+                }
+                SessionCommand::SetView(view) => {
+                    host.view = Some(view);
+                }
+                SessionCommand::SetBitrate(kbps) => {
+                    bitrate = kbps;
+                    last_presented = None;
                 }
                 SessionCommand::SaveNow { reply } => {
                     session.keep_saves();
@@ -672,7 +617,7 @@ pub fn run_session(
 
         // Present frame (zero-copy DMA-BUF on GPU cores, or CPU pixels).
         let display_shape = display_shape_of(&session);
-        host.reset_frame(display_shape);
+        host.reset_frame();
         let present_res = {
             let mut screen = Screen::with_host(&mut host, &mut mem_scratch, &mut aux_scratch);
             session.console().present(&mut screen)
@@ -681,17 +626,13 @@ pub fn run_session(
             log::warn!("present error: {why}");
         } else {
             host.flush_cpu();
-            if let Some((w, h)) = host.presented_size() {
+            if let Some((frame, sizing)) = host.presented {
                 frames_presented += 1;
-                let (bw, bh) = host.presented_base_size().unwrap_or((w, h));
                 let shape = display_shape;
-                if (w, h) != last_size
-                    || (bw, bh) != last_base_size
-                    || (shape - last_shape).abs() > 0.01
-                {
-                    last_size = (w, h);
-                    last_base_size = (bw, bh);
+                if last_presented != Some((frame, sizing)) || (shape - last_shape).abs() > 0.01 {
+                    last_presented = Some((frame, sizing));
                     last_shape = shape;
+                    let (w, h) = (sizing.width, sizing.height);
                     display.set_size(w, h);
                     if let Some(cb) = &on_resize {
                         cb(w, h);
@@ -702,25 +643,44 @@ pub fn run_session(
                         .map_or_else(|| "unknown".into(), |i| i.info.encoder.clone());
                     let hardware = info.as_ref().is_some_and(|i| i.info.hardware);
                     let zero_copy = host.used_dmabuf;
+                    let codec = capture.active_codec().unwrap_or_else(|| encoder.clone());
+                    let kbps =
+                        bitrate.unwrap_or_else(|| stream::auto_kbps((w, h), frame_rate, &codec));
+                    if kbps != sent_kbps {
+                        sent_kbps = kbps;
+                        if let Some(cb) = &on_bitrate {
+                            cb(kbps);
+                        }
+                    }
+                    let note = stream::describe(frame, sizing, kbps);
+                    println!(
+                        "[emuserver-session] Stream {note} ({encoder}{}{})",
+                        if bitrate.is_none() { ", auto bitrate" } else { "" },
+                        if zero_copy { ", zero-copy" } else { "" },
+                    );
                     {
                         let mut m = meta.lock();
                         m.width = w;
                         m.height = h;
-                        m.base_width = bw;
-                        m.base_height = bh;
+                        m.base_width = frame.0;
+                        m.base_height = frame.1;
                         m.shape = shape;
                         m.encoder = encoder.clone();
                         m.hardware = hardware;
                         m.zero_copy = zero_copy;
+                        m.kbps = kbps;
+                        m.note = note.clone();
                     }
                     let _ = event_tx.send(SessionEvent::Shape {
                         width: w,
                         height: h,
-                        base_width: bw,
-                        base_height: bh,
+                        base_width: frame.0,
+                        base_height: frame.1,
                         shape,
                         zero_copy,
                         encoder,
+                        kbps,
+                        note,
                     });
                 }
             }
@@ -838,7 +798,7 @@ pub fn run_session(
         frames_encoded: host.encoded_frames,
         dmabuf_frames: host.dmabuf_frames,
         host_frames: host.host_frames,
-        last_size,
+        last_size: last_presented.map_or((0, 0), |(_, s)| (s.width, s.height)),
         encoder,
         elapsed: started.elapsed(),
     })

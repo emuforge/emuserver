@@ -409,6 +409,10 @@ function syncStreamViewport() {
     width: glW / dpr,
     height: glH / dpr,
   });
+  // The game's rectangle in the screen's own device pixels, which `Auto` stream scaling draws
+  // at; `viewport()` may count fewer for the page's own drawing.
+  const screenRatio = window.devicePixelRatio || 1;
+  worker.setView?.((glW / dpr) * screenRatio, (glH / dpr) * screenRatio, screenRatio);
 }
 
 function setLoading(state) {
@@ -2255,6 +2259,11 @@ function attachStreamSession(req, summary, invite, isHost) {
     isHost,
     onStatus(status) {
       if (status.shape > 0) coreAspect = status.shape;
+      if (ui && status.note) {
+        const nb = writeUtf8(status.note);
+        ui.ef_stream_note(nb.ptr, nb.len);
+        nb.free();
+      }
       updateStreamHud(status);
       syncStreamViewport();
     },

@@ -284,14 +284,10 @@ impl Streams {
             cmd.arg("--rate-control").arg(mapped);
         }
         if let Some(raw) = ss_str("stream_bitrate") {
-            let num: Option<i32> = raw
-                .split_whitespace()
-                .next()
-                .and_then(|n| n.parse::<i32>().ok());
-            if let Some(mbps) = num.filter(|&v| v > 0) {
-                let kbps = if mbps < 200 { mbps * 1000 } else { mbps };
-                cmd.arg("--bitrate").arg(kbps.to_string());
-            }
+            match forge_app::stream::chosen_kbps(&raw) {
+                Some(kbps) => cmd.arg("--bitrate").arg(kbps.to_string()),
+                None => cmd.arg("--bitrate").arg("auto"),
+            };
         }
         if let Some(crf) = ss
             .get("stream_crf")
@@ -311,8 +307,8 @@ impl Streams {
         if let Some(mt) = ss_bool("stream_cpu_threads") {
             cmd.arg("--cpu-threads").arg(if mt { "true" } else { "false" });
         }
-        if let Some(ps) = ss_str("stream_prescale") {
-            cmd.arg("--prescale").arg(ps);
+        if let Some(scale) = ss_str("stream_scale") {
+            cmd.arg("--stream-scale").arg(scale);
         }
         if let Some(raw) = ss_str("stream_audio_bitrate") {
             let num: Option<i32> = raw

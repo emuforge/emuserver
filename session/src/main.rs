@@ -36,7 +36,12 @@ use crate::game_ws::{
     GameWsState, game_ws_handler, health_handler, save_handler, state_load_handler,
     state_save_handler, tokens_handler,
 };
-use crate::runner::{PrescaleMode, RunnerConfig, SessionEvent, SessionMeta, run_session};
+use forge_app::stream::Scale;
+
+use crate::runner::{RunnerConfig, SessionEvent, SessionMeta, run_session};
+
+/// The bitrate an `Auto` stream starts at, in kbit/s, until its first frame gives it a size.
+const FIRST_AUTO_KBPS: u32 = 8_000;
 
 struct Args {
     core: PathBuf,
@@ -50,8 +55,9 @@ struct Args {
     turbo: bool,
     use_cpu: bool,
     cpu_threads: bool,
-    prescale: PrescaleMode,
-    bitrate_kbps: i32,
+    scale: Scale,
+    /// The video bitrate in kbit/s, or `None` for `Auto`.
+    bitrate_kbps: Option<u32>,
     crf: i32,
     audio_bitrate: i32,
     fps: f64,
@@ -77,8 +83,8 @@ fn parse_args() -> Result<Args, String> {
     let mut turbo = false;
     let mut use_cpu = false;
     let mut cpu_threads = true;
-    let mut prescale = PrescaleMode::Off;
-    let mut bitrate_kbps = 8000;
+    let mut scale = Scale::Auto;
+    let mut bitrate_kbps = None;
     let mut crf = 22;
     let mut audio_bitrate = 128_000;
     let mut fps = 60.0;
@@ -109,13 +115,16 @@ fn parse_args() -> Result<Args, String> {
                 let raw = need("--cpu-threads")?;
                 cpu_threads = !matches!(raw.trim(), "0" | "false" | "off" | "no");
             }
-            "--prescale" => {
-                prescale = PrescaleMode::parse(&need("--prescale")?);
+            "--stream-scale" => {
+                scale = Scale::parse(&need("--stream-scale")?);
             }
             "--bitrate" => {
-                bitrate_kbps = need("--bitrate")?
-                    .parse()
-                    .map_err(|_| "invalid --bitrate")?;
+                let raw = need("--bitrate")?;
+                bitrate_kbps = if raw.trim().eq_ignore_ascii_case("auto") {
+                    None
+                } else {
+                    Some(raw.trim().parse().map_err(|_| "invalid --bitrate")?)
+                };
             }
             "--crf" => {
                 crf = need("--crf")?.parse().map_err(|_| "invalid --crf")?;
@@ -141,7 +150,8 @@ fn parse_args() -> Result<Args, String> {
                 return Err(
                     "usage: emuserver-session --core <lib.so> --game <rom> --data-dir <dir> \
                      [--settings <json>] [--encoder <h264enc|h265enc|vp9enc|av1enc>] \
-                     [--rate-control <cbr|crf>] [--bitrate <kbps>] [--crf <n>] [--fullcolor] \
+                     [--rate-control <cbr|crf>] [--bitrate <kbps|auto>] \
+                     [--stream-scale <auto|off|2x|3x|4x>] [--crf <n>] [--fullcolor] \
                      [--paint-over] [--turbo] [--cpu] [--cpu-threads <bool>] \
                      [--audio-bitrate <bps>] [--fps <f>] \
                      [--listen <host:port> | --unix <path>] [--dump-h264 <file>] \
@@ -165,7 +175,7 @@ fn parse_args() -> Result<Args, String> {
         turbo,
         use_cpu,
         cpu_threads,
-        prescale,
+        scale,
         bitrate_kbps,
         crf,
         audio_bitrate,
@@ -202,7 +212,10 @@ fn install_selkies_settings(args: &Args) {
     };
     env.insert("SELKIES_MODE", "websockets".into());
     env.insert("SELKIES_ENCODER", enc_order.into());
-    env.insert("SELKIES_VIDEO_BITRATE", args.bitrate_kbps.to_string());
+    env.insert(
+        "SELKIES_VIDEO_BITRATE",
+        args.bitrate_kbps.unwrap_or(FIRST_AUTO_KBPS).to_string(),
+    );
     env.insert("SELKIES_VIDEO_CRF", args.crf.to_string());
     env.insert("SELKIES_VIDEO_CBR_MODE", is_cbr.to_string());
     env.insert("SELKIES_VIDEO_FULLCOLOR", args.fullcolor.to_string());
@@ -309,7 +322,7 @@ async fn main() {
         target_fps: args.fps,
         codec: codec_from_encoder(&args.encoder),
         video_crf: args.crf,
-        video_bitrate_kbps: args.bitrate_kbps,
+        video_bitrate_kbps: args.bitrate_kbps.unwrap_or(FIRST_AUTO_KBPS) as i32,
         video_cbr_mode: is_cbr,
         video_fullcolor: args.fullcolor,
         use_paint_over_quality: args.paint_over,
@@ -372,6 +385,8 @@ async fn main() {
             .stream_info()
             .is_some_and(|i| i.info.hardware),
         zero_copy: capture.supports_dmabuf(),
+        kbps: args.bitrate_kbps.unwrap_or(FIRST_AUTO_KBPS),
+        note: String::new(),
     }));
 
     let (cmd_tx, cmd_rx) = mpsc::channel(256);
@@ -387,6 +402,14 @@ async fn main() {
                 .await;
         });
     });
+    let bitrate_handle = tokio::runtime::Handle::current();
+    let ws_for_bitrate = Arc::clone(&ws_service);
+    let on_bitrate: Arc<dyn Fn(u32) + Send + Sync> = Arc::new(move |kbps| {
+        let ws = Arc::clone(&ws_for_bitrate);
+        bitrate_handle.spawn(async move {
+            ws.handle_opcode_video_bitrate(f64::from(kbps), "primary").await;
+        });
+    });
 
     let runner_cfg = RunnerConfig {
         core_path: args.core.clone(),
@@ -394,7 +417,8 @@ async fn main() {
         data_dir: args.data_dir.clone(),
         settings: settings_map,
         use_cpu: args.use_cpu,
-        prescale: args.prescale,
+        scale: args.scale,
+        bitrate_kbps: args.bitrate_kbps,
         dump_h264: args.dump_h264.clone(),
         dump_opus: args.dump_opus.clone(),
         save_in: args.save_in.clone(),
@@ -414,6 +438,7 @@ async fn main() {
                 cmd_rx,
                 event_tx,
                 Some(on_resize),
+                Some(on_bitrate),
                 stop_flag,
             )
         })
@@ -466,6 +491,7 @@ async fn main() {
                 cmd_rx,
                 emu_event_tx,
                 Some(on_resize),
+                Some(on_bitrate),
                 emu_stop,
             );
             if let Err(e) = res {
