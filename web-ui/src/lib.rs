@@ -495,6 +495,7 @@ pub extern "C" fn ef_set_server_info(ptr: *const u8, len: usize) {
             cache_cores_bytes: raw.cache_cores_bytes,
             cache_roms_bytes: raw.cache_roms_bytes,
             cache_art_bytes: raw.cache_art_bytes,
+            signin: None,
         });
     });
 }
