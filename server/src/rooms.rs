@@ -247,6 +247,11 @@ impl Room {
         Ok((id, rx))
     }
 
+    /// Whether its host is in it.
+    pub fn host_here(&self) -> bool {
+        self.lock().people.iter().any(|p| p.member.role == Role::Host)
+    }
+
     /// Someone left: their seats are free again.
     pub fn leave(&self, id: u32) {
         let mut inner = self.lock();
@@ -392,6 +397,9 @@ impl Room {
     }
 }
 
+/// How long a room waits for its host to come back before it ends.
+const HOST_GRACE: std::time::Duration = std::time::Duration::from_secs(20);
+
 /// Seats in words: "Gamepad 2", "Gamepads 1, 2 and 3".
 fn gamepads(seats: &[usize]) -> String {
     let numbers: Vec<String> = seats.iter().map(|s| (s + 1).to_string()).collect();
@@ -492,6 +500,19 @@ impl Rooms {
     pub fn leave(self: &Arc<Self>, room: &Arc<Room>, id: u32) {
         room.leave(id);
         self.plug(room);
+        if room.host_here() {
+            return;
+        }
+        // The host's page closed or lost its connection: a reload comes back in time, and a room
+        // whose host is gone for good ends, with its game, rather than running on with nobody to
+        // end it.
+        let (rooms, room) = (Arc::clone(self), Arc::clone(room));
+        tokio::spawn(async move {
+            tokio::time::sleep(HOST_GRACE).await;
+            if !room.host_here() && !room.lock().ended {
+                rooms.end_because(&room, "The host left the room");
+            }
+        });
     }
 
     /// Tells the game which controllers are plugged in: where a seat is held.
@@ -544,11 +565,17 @@ impl Rooms {
 
     /// Ends a room and its game.
     pub fn end(&self, room: &Arc<Room>) {
+        self.end_because(room, "The host ended the room");
+    }
+
+    /// Ends a room and its game, telling everyone in it why.
+    pub fn end_because(&self, room: &Arc<Room>, reason: &str) {
+        eprintln!("room {} ends: {reason}", room.id);
         let stream = {
             let mut inner = room.lock();
             if !inner.ended {
                 inner.ended = true;
-                Room::broadcast(&inner, &FromRoom::Ended { reason: "The room ended".into() });
+                Room::broadcast(&inner, &FromRoom::Ended { reason: reason.into() });
             }
             inner.people.clear();
             inner.stream.clone()

@@ -278,6 +278,51 @@ impl ScreenHost for StreamScreenHost {
 }
 
 /// How often the last picture is pushed again while the game is held.
+/// With `EMUSERVER_SESSION_TIMING` set, a line a second on how the loop kept time: frames behind
+/// their tick, the worst, and the time the core's step and the picture's present took.
+#[derive(Default)]
+struct Timing {
+    frames: u32,
+    late: u32,
+    worst: Duration,
+    step: Duration,
+    present: Duration,
+    /// Frames of sound pushed, at 48 kHz.
+    sound: usize,
+    since: Option<Instant>,
+}
+
+impl Timing {
+    fn note(&mut self, behind: Duration) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var_os("EMUSERVER_SESSION_TIMING").is_some()) {
+            return;
+        }
+        let since = *self.since.get_or_insert_with(Instant::now);
+        self.frames += 1;
+        if behind > Duration::from_millis(4) {
+            self.late += 1;
+        }
+        self.worst = self.worst.max(behind);
+        if since.elapsed() >= Duration::from_secs(1) {
+            eprintln!(
+                "[timing] {} frames, {} sound frames in {:.3} s, {} behind by over 4 ms, worst {:.1} ms; step {:.2} ms, present {:.2} ms a frame",
+                self.frames,
+                self.sound,
+                since.elapsed().as_secs_f64(),
+                self.late,
+                self.worst.as_secs_f64() * 1000.0,
+                self.step.as_secs_f64() * 1000.0 / f64::from(self.frames),
+                self.present.as_secs_f64() * 1000.0 / f64::from(self.frames),
+            );
+            *self = Self { since: Some(Instant::now()), ..Self::default() };
+        }
+    }
+}
+
+/// Frames the game ran, for the stats' rate of the game itself.
+pub static STEPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 const HELD_REPEAT: Duration = Duration::from_millis(100);
 
 /// [`Control`] adapter around the headless [`Session`] so `forge_app::control::answer` handles
@@ -532,6 +577,7 @@ pub fn run_session(
     let frame_period = Duration::from_secs_f64(1.0 / frame_rate);
     let mut next_tick = Instant::now();
     let started = Instant::now();
+    let mut timing = Timing::default();
     let slot = 0usize;
 
     while !quit && !stop_flag.load(Ordering::Acquire) {
@@ -639,12 +685,16 @@ pub fn run_session(
             continue;
         }
 
+        STEPPED.fetch_add(1, Ordering::Relaxed);
+        let t_step = Instant::now();
         // Step core (delivers inputs for both Pace::Steps and Pace::Own).
         if let Err(why) = session.step(&inputs) {
             let _ = event_tx.send(SessionEvent::Ended { reason: why.clone() });
             return Err(why);
         }
 
+        timing.step += t_step.elapsed();
+        let t_present = Instant::now();
         // Present frame (zero-copy DMA-BUF on GPU cores, or CPU pixels).
         let display_shape = display_shape_of(&session);
         host.reset_frame();
@@ -722,6 +772,7 @@ pub fn run_session(
             let raw = session.console_ref().sound();
             if !raw.is_empty() {
                 let pcm = resampler.process(raw, rate);
+                timing.sound += pcm.len() / 2;
                 audio.push_i16(pcm);
                 if let Some(cb) = &dump_audio_cb {
                     cb(pcm);
@@ -741,6 +792,7 @@ pub fn run_session(
             }
         }
 
+        timing.present += t_present.elapsed();
         // Broadcast rumble motor updates on change.
         for (player, last) in last_motors.iter_mut().enumerate() {
             let motors = session.console_ref().motors(player);
@@ -767,6 +819,7 @@ pub fn run_session(
                 if cfg.max_frames.is_none() {
                     next_tick += frame_period;
                     let now = Instant::now();
+                    timing.note(now.saturating_duration_since(next_tick));
                     if next_tick > now {
                         thread::sleep(next_tick - now);
                     } else if now.duration_since(next_tick) > frame_period * 4 {

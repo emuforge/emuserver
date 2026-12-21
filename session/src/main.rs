@@ -340,7 +340,9 @@ async fn main() {
         channels: 2,
         opus_bitrate: args.audio_bitrate.clamp(32_000, 510_000),
         frame_duration_ms: 20.0,
-        use_silence_gate: true,
+        // A game's music rests on digital silence many times a second: gated, every rest would
+        // stop the stream and the player would fill its cushion again at each, late by it.
+        use_silence_gate: false,
         omit_audio_header: false,
         ..Default::default()
     }) {

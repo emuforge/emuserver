@@ -2468,7 +2468,11 @@ async fn serve_secure(app: Router, bind: SocketAddr, cert: PathBuf, key: PathBuf
             next.run(request)
         },
     ));
-    if let Err(e) = axum_server::bind_rustls(bind, config).serve(app.into_make_service()).await {
+    // As the plain listener ([`NoDelayTcpListener`]): a stream's small messages leave at once,
+    // not after Nagle's wait for the delayed ACK.
+    let acceptor = axum_server::tls_rustls::RustlsAcceptor::new(config)
+        .acceptor(axum_server::accept::NoDelayAcceptor::new());
+    if let Err(e) = axum_server::bind(bind).acceptor(acceptor).serve(app.into_make_service()).await {
         eprintln!("no HTTPS: {e}");
     }
 }

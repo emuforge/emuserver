@@ -68,16 +68,21 @@ impl Counters {
         self.watchers.load(Ordering::Relaxed) > 0
     }
 
-    fn now(&self) -> (u64, u64) {
-        (self.frames.load(Ordering::Relaxed), self.bytes.load(Ordering::Relaxed))
+    fn now(&self) -> (u64, u64, u64) {
+        (
+            self.frames.load(Ordering::Relaxed),
+            self.bytes.load(Ordering::Relaxed),
+            crate::runner::STEPPED.load(Ordering::Relaxed),
+        )
     }
 }
 
 /// The stream's figures since `before`, `seconds` ago.
-fn figures(state: &GameWsState, before: (u64, u64), seconds: f64) -> forge_stream::game::Stats {
-    let (frames, bytes) = state.counters.now();
+fn figures(state: &GameWsState, before: (u64, u64, u64), seconds: f64) -> forge_stream::game::Stats {
+    let (frames, bytes, stepped) = state.counters.now();
     let system = state.monitor.system();
     forge_stream::game::Stats {
+        game_fps: stepped.saturating_sub(before.2) as f64 / seconds,
         encoded_fps: frames.saturating_sub(before.0) as f64 / seconds,
         video_mbps: bytes.saturating_sub(before.1) as f64 * 8.0 / seconds / 1_000_000.0,
         cpu_percent: system.as_ref().map_or(0.0, |s| s.cpu_percent),

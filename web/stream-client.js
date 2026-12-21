@@ -63,6 +63,11 @@ export class StreamWorker {
     });
   }
 
+  // Gives the worker a line straight to the stream's sound player.
+  soundPort(port) {
+    this.worker.postMessage({ type: "pcmPort", port }, [port]);
+  }
+
   #wsUrl(path) {
     const url = new URL(path, document.baseURI);
     url.protocol = url.protocol === "https:" ? "wss:" : "ws:";

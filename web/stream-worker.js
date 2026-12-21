@@ -19,6 +19,8 @@ let audio = null;
 let audioAt = 0;
 let timer = null;
 let closed = false;
+// The stream's sound player's own line (`emuforge-stream-audio`), once the page gives it.
+let pcmPort = null;
 // What came and what was made of it, for the page's checks and the stats overlay.
 const counts = { messages: 0, video: 0, keys: 0, decoded: 0, errors: 0, audio: 0, bytes: 0, decodeMs: 0, texts: [] };
 // When each frame went to the decoder, by its timestamp, for how long decoding takes.
@@ -72,12 +74,22 @@ function newAudio() {
   audio = new AudioDecoder({
     output: (data) => {
       const frames = data.numberOfFrames;
+      counts.soundFrames = (counts.soundFrames || 0) + frames;
       const planes = [0, 1].map((plane) => {
         const out = new Float32Array(frames);
         data.copyTo(out, { planeIndex: Math.min(plane, data.numberOfChannels - 1), format: "f32-planar" });
         return out;
       });
       data.close();
+      if (pcmPort) {
+        const out = new Float32Array(frames * 2);
+        for (let i = 0; i < frames; i++) {
+          out[i * 2] = planes[0][i];
+          out[i * 2 + 1] = planes[1][i];
+        }
+        pcmPort.postMessage({ audioData: out.buffer }, [out.buffer]);
+        return;
+      }
       const pcm = new Int16Array(frames * 2);
       for (let i = 0; i < frames; i++) {
         pcm[i * 2] = Math.max(-1, Math.min(1, planes[0][i])) * 32767;
@@ -85,7 +97,9 @@ function newAudio() {
       }
       self.postMessage({ type: "sound", pcm: pcm.buffer }, [pcm.buffer]);
     },
-    error: () => {
+    error: (e) => {
+      counts.audioErrors = (counts.audioErrors || 0) + 1;
+      counts.lastAudioError = String(e?.message || e);
       audio = null;
     },
   });
@@ -127,6 +141,7 @@ function decodeVideo() {
 
 function decodeAudio() {
   if (!audio || audio.state !== "configured") return;
+  counts.audio++;
   const data = bytesAt(fs.fs_data_ptr(), fs.fs_data_len()).slice();
   audio.decode(new EncodedAudioChunk({ type: "key", timestamp: audioAt, data }));
   audioAt += 20000;
@@ -140,6 +155,10 @@ function drain() {
     else if (kind === ITEM.video) decodeVideo();
     else if (kind === ITEM.audio) decodeAudio();
     else if (kind === ITEM.reset) newVideo();
+    else if (kind === ITEM.quiet) {
+      counts.quietItems = (counts.quietItems || 0) + 1;
+      pcmPort?.postMessage({ quiet: true });
+    }
   }
 }
 
@@ -163,7 +182,15 @@ async function connect(msg) {
   };
   media.onmessage = (ev) => {
     counts.messages++;
-    if (typeof ev.data !== "string") counts.bytes += ev.data.byteLength;
+    if (typeof ev.data !== "string") {
+      counts.bytes += ev.data.byteLength;
+      const head = new Uint8Array(ev.data, 0, Math.min(2, ev.data.byteLength));
+      if (head[0] === 0x01) {
+        counts.audioIn = (counts.audioIn || 0) + 1;
+        if (head[1] & 0x80) counts.audioQuiet = (counts.audioQuiet || 0) + 1;
+        if (head[1] & 0x7f) counts.audioRed = (counts.audioRed || 0) + 1;
+      }
+    }
     if (typeof ev.data === "string" && counts.texts.length < 12) counts.texts.push(ev.data.slice(0, 60));
     if (typeof ev.data === "string") fs.fs_text(put(encoder.encode(ev.data)));
     else fs.fs_binary(put(new Uint8Array(ev.data)), now());
@@ -205,6 +232,8 @@ self.onmessage = (ev) => {
     drain();
   } else if (msg.type === "game") {
     send(game, JSON.stringify(msg.message));
+  } else if (msg.type === "pcmPort") {
+    pcmPort = msg.port;
   } else if (msg.type === "stop") {
     stop();
   }

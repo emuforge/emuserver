@@ -145,6 +145,8 @@ let blockGameInput = false;
 let worker = null;
 let audioCtx = null;
 let audioNode = null;
+// A streamed game's sound player (`emuforge-stream-audio`).
+let streamPlayer = null;
 let gainNode = null;
 let coreAspect = 0;
 // The shape with dots that are as wide as they are high, where the core says it.
@@ -2613,6 +2615,19 @@ function attachStreamSession(req, summary, invite, isHost) {
       syncStreamViewport();
       syncTouchOverlay(true);
       initAudio(48000).then(() => {
+        if (audioCtx?.audioWorklet && gainNode && worker === sw) {
+          // The stream's sound has a player of its own, which keeps its own cushion against late
+          // packets, fed by the worker without the page's thread in between.
+          const player = new AudioWorkletNode(audioCtx, "emuforge-stream-audio", {
+            outputChannelCount: [2],
+            processorOptions: { channels: 2 },
+          });
+          player.connect(gainNode);
+          const line = new MessageChannel();
+          player.port.postMessage({ type: "pcmPort", port: line.port1 }, [line.port1]);
+          sw.soundPort(line.port2);
+          streamPlayer = player;
+        }
         if (sw.volume !== undefined) roomSound.volume = sw.volume;
         if (activeRoom) applyRoomSound();
         else if (gainNode && sw.volume !== undefined) gainNode.gain.value = sw.volume;
@@ -2791,6 +2806,7 @@ function exitGame(errText = "") {
     audioCtx = null;
     audioNode = null;
     gainNode = null;
+    streamPlayer = null;
   }
   activeGame = null;
   activeStream = null;
@@ -2914,6 +2930,15 @@ window.__emuserver = {
   connected: () => clientNumber !== null,
   playing: () => (activeGame ? { ...activeGame, core: coreHello?.emulator || null } : null),
   // A streamed game: the pictures that came, and the size of the last.
+  // The stream's sound player: how much it holds (ms), its target (packets), and the samples it
+  // filled with silence because a packet came late.
+  sound: () =>
+    new Promise((done) => {
+      if (!streamPlayer) return done(null);
+      streamPlayer.port.onmessage = (ev) => ev.data?.type === "depth" && done(ev.data);
+      streamPlayer.port.postMessage({ type: "depth" });
+      setTimeout(() => done(null), 500);
+    }),
   room: () => (activeRoom ? { id: activeRoom.id, generation: activeRoom.generation, host: activeRoom.isHost, chat: activeRoom.chat || [], seats: activeRoom.seats || [], members: activeRoom.members || [] } : null),
   // The co-op bar's places, in CSS pixels.
   bar: () => {
