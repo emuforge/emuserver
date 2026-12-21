@@ -54,6 +54,9 @@ def open_page(browser, url, key):
     page.errors = []
     page.on("pageerror", lambda e: page.errors.append(str(e)))
     page.on("console", lambda m: m.type == "error" and page.errors.append(m.text))
+    page.log = []
+    page.on("console", lambda m: page.log.append(m.text))
+    page.on("websocket", lambda w: page.log.append("ws " + w.url.split("?")[0]) or w.on("close", lambda _: page.log.append("closed " + w.url.split("?")[0])))
     page.goto(f"{url}/#key={key}")
     page.wait_for_function("window.__emuserver?.connected()")
     return page
@@ -64,7 +67,9 @@ def wait(page, what, check, seconds=20):
     while not (found := page.evaluate(check)):
         if time.time() >= end:
             labels = page.evaluate("window.__emuserver.inspect().elements.map(e => e.label)")
-            raise AssertionError(f"it did not happen: {what} ({page.errors}; on the screen: {labels})")
+            told = page.evaluate("document.getElementById('game-toast')?.textContent")
+            print("\n".join(getattr(page, "log", [])[-20:]))
+            raise AssertionError(f"it did not happen: {what} ({page.errors}; told {told!r}; on the screen: {labels})")
         page.wait_for_timeout(100)
     print("ok  ", what)
     return found

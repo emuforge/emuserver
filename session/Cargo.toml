@@ -35,6 +35,7 @@ forge-app = { path = "../../forge/crates/forge-app" }
 forge-c = { path = "../../forge/crates/forge-c" }
 forge-disc = { path = "../../forge/crates/forge-disc" }
 forge-menu = { path = "../../forge/crates/forge-menu" }
+forge-stream = { path = "../../forge/crates/forge-stream" }
 forge-state = { path = "../../forge/crates/forge-state" }
 forge-zip = { path = "../../forge/crates/forge-zip" }
 

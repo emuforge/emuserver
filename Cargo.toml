@@ -15,6 +15,7 @@ forge-c = { path = "../forge/crates/forge-c" }
 forge-disc = { path = "../forge/crates/forge-disc" }
 forge-libretro = { path = "../forge/crates/forge-libretro" }
 forge-menu = { path = "../forge/crates/forge-menu" }
+forge-stream = { path = "../forge/crates/forge-stream" }
 forge-theme = { path = "../forge/crates/forge-theme" }
 forge-zip = { path = "../forge/crates/forge-zip" }
 

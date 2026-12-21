@@ -14,7 +14,9 @@ function parseBool(v) {
 
 export class StreamWorker {
   // `paths` are the addresses of the stream's socket and the game's, under the page.
-  constructor(stream, { paths, onStatus, onStats, onFrame, onSound, onVolume, invite = null, isHost = true }) {
+  // `alone()` says whether nobody else is with the player: only then does the menu hold the game.
+  constructor(stream, { paths, onStatus, onStats, onFrame, onSound, onVolume, alone = () => true, invite = null, isHost = true }) {
+    this.alone = alone;
     this.stream = stream;
     this.paths = paths;
     this.onStatus = onStatus;
@@ -68,6 +70,8 @@ export class StreamWorker {
     if (msg.type === "video") {
       this.frames++;
       this.onFrame?.(msg.frame);
+    } else if (msg.type === "counts") {
+      this.counts = msg.counts;
     } else if (msg.type === "sound") {
       this.onSound?.(msg.pcm);
     } else if (msg.type === "game") {
@@ -230,7 +234,12 @@ export class StreamWorker {
         break;
       }
       case "pause":
-        if (this.isHost) this.#control({ call: msg.paused ? "pause" : "resume" });
+        if (!this.isHost) break;
+        if (msg.paused && !this.alone()) break;
+        if (msg.paused) this.held = true;
+        else if (!this.held) break;
+        else this.held = false;
+        this.#control({ call: msg.paused ? "pause" : "resume" });
         break;
       case "reset":
         if (this.isHost) this.#control({ call: "reset", hard: Boolean(msg.hard) });
@@ -264,6 +273,14 @@ export class StreamWorker {
       default:
         break;
     }
+  }
+
+  // Lets go of this game without ending it, for the room's next one.
+  detach() {
+    if (this.closed) return;
+    this.closed = true;
+    this.worker.postMessage({ type: "stop" });
+    setTimeout(() => this.worker.terminate(), 500);
   }
 
   // Leaves the game. A host's leaving ends it (`paths.end`); a guest's leaves it running for the others.

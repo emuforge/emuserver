@@ -133,6 +133,8 @@ struct StreamScreenHost {
     /// screen then costs no frames, and selkies refines it while it holds.
     previous_pixels: Vec<u8>,
     last_cpu_size: Option<(u32, u32)>,
+    /// The size of the last CPU picture that was pushed, which [`StreamScreenHost::repeat`] pushes again.
+    kept: Option<(u32, u32)>,
     /// The frame the core drew last (after its own overscan crop) and the size it was encoded at.
     presented: Option<((u32, u32), Sizing)>,
     used_dmabuf: bool,
@@ -151,6 +153,7 @@ impl StreamScreenHost {
             cpu_pixels: Vec::new(),
             previous_pixels: Vec::new(),
             last_cpu_size: None,
+            kept: None,
             presented: None,
             used_dmabuf: false,
             encoded_frames: 0,
@@ -193,6 +196,25 @@ impl StreamScreenHost {
             self.host_frames += 1;
         }
         self.presented = Some(((w, h), sizing));
+        self.kept = Some((w, h));
+    }
+
+    /// While the game is held: the last CPU picture again, as the same picture, so the encoder
+    /// still has a frame to make a key frame of for someone who joins. A picture that is no
+    /// different costs nothing otherwise.
+    fn repeat(&mut self) {
+        let Some((w, h)) = self.kept.filter(|_| !self.used_dmabuf) else { return };
+        let sizing = stream::size((w, h), self.scale, self.view);
+        self.capture.push_host_scaled(
+            &self.previous_pixels,
+            w as usize * 4,
+            w,
+            h,
+            sizing.width,
+            sizing.height,
+            true,
+            Damage::None,
+        );
     }
 }
 
@@ -254,6 +276,9 @@ impl ScreenHost for StreamScreenHost {
         Ok(())
     }
 }
+
+/// How often the last picture is pushed again while the game is held.
+const HELD_REPEAT: Duration = Duration::from_millis(100);
 
 /// [`Control`] adapter around the headless [`Session`] so `forge_app::control::answer` handles
 /// live settings (`render_scale` 1x->4x), savestates, reset, pause, and quit.
@@ -496,6 +521,7 @@ pub fn run_session(
     session.plug(plugged, true);
 
     let mut paused = false;
+    let mut held_since = Instant::now();
     let mut quit = false;
     let mut frames_presented = 0u64;
     let mut last_presented: Option<((u32, u32), Sizing)> = None;
@@ -605,6 +631,10 @@ pub fn run_session(
 
         if paused {
             thread::sleep(Duration::from_millis(16));
+            if held_since.elapsed() >= HELD_REPEAT {
+                held_since = Instant::now();
+                host.repeat();
+            }
             next_tick = Instant::now() + frame_period;
             continue;
         }

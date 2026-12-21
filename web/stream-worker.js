@@ -19,6 +19,8 @@ let audio = null;
 let audioAt = 0;
 let timer = null;
 let closed = false;
+// What came and what was made of it, for the page's checks and the stats overlay.
+const counts = { messages: 0, video: 0, keys: 0, decoded: 0, errors: 0, audio: 0, texts: [] };
 const decoder = new TextDecoder();
 const encoder = new TextEncoder();
 
@@ -43,8 +45,13 @@ function send(socket, text) {
 function newVideo() {
   video?.state !== "closed" && video?.close();
   video = new VideoDecoder({
-    output: (frame) => self.postMessage({ type: "video", frame }, [frame]),
-    error: () => {
+    output: (frame) => {
+      counts.decoded++;
+      self.postMessage({ type: "video", frame }, [frame]);
+    },
+    error: (e) => {
+      counts.errors++;
+      counts.lastError = String(e?.message || e);
       video = null;
       fs.fs_need_key(now());
       drain();
@@ -80,6 +87,8 @@ function newAudio() {
 
 function decodeVideo() {
   const key = fs.fs_video_key() === 1;
+  counts.video++;
+  if (key) counts.keys++;
   const size = fs.fs_video_size();
   const [width, height] = [size >>> 16, size & 0xffff];
   const codecLen = fs.fs_codec_len();
@@ -143,6 +152,8 @@ async function connect(msg) {
     drain();
   };
   media.onmessage = (ev) => {
+    counts.messages++;
+    if (typeof ev.data === "string" && counts.texts.length < 12) counts.texts.push(ev.data.slice(0, 60));
     if (typeof ev.data === "string") fs.fs_text(put(encoder.encode(ev.data)));
     else fs.fs_binary(put(new Uint8Array(ev.data)), now());
     drain();
@@ -157,6 +168,7 @@ async function connect(msg) {
     fs.fs_poll(now());
     drain();
   }, POLL_MS);
+  setInterval(() => self.postMessage({ type: "counts", counts }), 1000);
 }
 
 function stop() {

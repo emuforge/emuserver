@@ -89,7 +89,15 @@ impl WebState {
         let menu = self.front.home.in_game();
         let (disc, path) = (menu.disc(), menu.disc_put_in().cloned());
         let stream_changes = menu.take_stream_changes();
+        let room_asks = menu.take_room_asks();
+        let copy = menu.take_copy();
         let Some(game) = self.game.as_mut() else { return true };
+        for ask in room_asks {
+            game.actions.push(serde_json::json!({ "action": "room", "message": ask }));
+        }
+        if let Some(text) = copy {
+            game.actions.push(serde_json::json!({ "action": "copy", "text": text }));
+        }
         for (id, value) in stream_changes {
             game.actions.push(serde_json::json!({
                 "action": "stream_setting",
@@ -1077,6 +1085,48 @@ pub extern "C" fn ef_menu_open(ptr: *const u8, len: usize) {
         st.disc = menu.disc();
         st.menu_open = true;
     });
+}
+
+/// What a room said, with what the page knows that the room does not: the address that its links
+/// are made into, and the games that its host can change to. Gives words to show over the game,
+/// if any, as `{"toast": ...}`.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_room_heard(ptr: *const u8, len: usize) -> usize {
+    #[derive(Deserialize)]
+    struct Heard {
+        message: forge_stream::room::FromRoom,
+        /// The page's address, which a link's `#room=...&invite=...` follows.
+        address: String,
+        #[serde(default)]
+        games: Vec<(String, String)>,
+    }
+    let Ok(heard) = serde_json::from_str::<Heard>(read_str(ptr, len)) else { return 0 };
+    with_state(|st| {
+        let menu = st.front.home.in_game();
+        let toast = match heard.message {
+            forge_stream::room::FromRoom::Welcome { ref room, .. } => {
+                let id = room.id.clone();
+                let address = |token: &str| format!("{}#room={id}&invite={token}", heard.address);
+                let Some((mut view, _)) = frontend::room_menu::RoomView::welcome(heard.message, address)
+                else {
+                    return 0;
+                };
+                view.games = heard.games;
+                menu.set_room(Some(view));
+                None
+            }
+            message => menu.room_mut().and_then(|room| room.hear(message)),
+        };
+        let Some(toast) = toast else { return 0 };
+        st.out_buf = serde_json::json!({ "toast": toast }).to_string().into_bytes();
+        st.out_buf.len()
+    })
+}
+
+/// The room is left: the menu has none.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_room_left() {
+    with_state(|st| st.front.home.in_game().set_room(None));
 }
 
 /// What the stream runs at, in words, as the session reported it: shown under Stream scaling.
