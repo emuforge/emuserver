@@ -272,7 +272,7 @@
       pointer-events: none;
       z-index: 20;
     }
-    #login-overlay {
+    #login-overlay, #ended-overlay {
       position: fixed;
       inset: 0;
       display: flex;
@@ -318,6 +318,10 @@
     }
     .login-card button:hover { background: #4c88ff; }
     #login-error { margin-top: 10px; font-size: 13px; color: #ff7a7a; min-height: 18px; }
+    /* A guest whose room is over: over everything, as the page has nothing else for them. */
+    #ended-overlay { z-index: 70; }
+    .login-card button.quiet { background: #202736; color: #d6deeb; }
+    .login-card button.quiet:hover { background: #2a3346; }
     #game-toast {
       position: fixed;
       bottom: 18px;
@@ -366,6 +370,16 @@
       <button type="submit">Sign in</button>
       <div id="login-error"></div>
     </form>
+  </div>
+
+  <div id="ended-overlay" class="hidden" role="alertdialog" aria-modal="true" aria-labelledby="ended-title" aria-describedby="ended-reason">
+    <div class="login-card">
+      <h1 id="ended-title"><img src="icons/emuserver-192.png" alt="" width="40" height="40">This session has ended</h1>
+      <p id="ended-reason"></p>
+      <p>A co-op link lets you into its session and nothing else on this server. If you have an account here, sign in.</p>
+      <button type="button" id="ended-signin">Sign in</button>
+      <button type="button" id="ended-close" class="quiet">Close</button>
+    </div>
   </div>
 
   <div id="prompt-overlay" class="hidden" style="position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:rgba(8,11,17,0.72);z-index:60;">

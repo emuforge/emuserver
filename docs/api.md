@@ -66,8 +66,8 @@ A [streamed game](streaming.md) has these, each behind the same sign-in. `{id}` 
 | `POST` | `/api/streams/{id}/invite` | auth | A link for someone else to join. |
 | `POST` | `/api/streams/{id}/save` | auth | Keeps the game's save now. |
 | `POST` | `/api/streams/{id}/state/save`, `/state/load` | auth | A savestate in a slot, the same slots as in a browser or the app. |
-| `GET` | `/api/streams/{id}/ws` | auth | Selkies' WebSocket: the video, the sound and its settings. |
-| `GET` | `/api/streams/{id}/game` | auth | The game's WebSocket: buttons, the menu, the size on the screen (`view`), stream scaling and bitrate, and what the stream runs at (`shape`). |
+| `GET` | `/api/streams/{id}/ws` | auth or `?invite=` | Selkies' WebSocket: the video, the sound and its settings. A listed stream is open to every profile of the server; someone who is not signed in comes only with its invite. |
+| `GET` | `/api/streams/{id}/game` | auth or `?invite=` | The game's WebSocket: buttons, the menu, the size on the screen (`view`), stream scaling and bitrate, and what the stream runs at (`shape`). Let in as the one above. |
 | `GET` | `/api/streams/{id}/view/` | auth | Selkies' player, in the page's frame. |
 
 ## Events

@@ -77,7 +77,9 @@ the left:
 - The **invite card**, for the host: it turns over to the **Player Invite Link** and the **Viewer Invite Link**, which
   it copies. Hand each to whom it is for. Anyone with a link comes in from a browser, without a profile on the server,
   and chooses a name; someone signed in goes by their profile's name. The link says what one is in the room, even
-  for the host's own profile.
+  for the host's own profile. A link lets its guest into that room and nothing else on the server. When the room
+  ends, or the guest leaves it or the link no longer works, their page says **This session has ended**, with
+  **Sign in** for someone who has a profile here and **Close**: it never shows the server's library.
 
 The **chat** is docked at the bar's right and grows when you write in it; a line can answer another. What is said
 while it is closed peeks over the game a moment, and who came, left or was given a controller is said in it. The handle

@@ -432,6 +432,51 @@ fn a_way_in_that_is_gone_is_gone_at_once() {
 }
 
 #[test]
+fn somebody_who_is_not_signed_in_sees_nothing_of_the_server() {
+    let server = Server::start();
+    let id = server.file("Two.nes")["id"].as_str().expect("an id").to_owned();
+    // What is asked for need not be there: the answer is the same before anything is looked up.
+    let save = 1;
+    let gets = [
+        "/api/games".to_owned(),
+        format!("/api/games/{id}/rom"),
+        format!("/api/games/{id}/files"),
+        format!("/api/games/{id}/files/Two.nes"),
+        format!("/api/games/{id}/saves"),
+        format!("/api/games/{id}/saves/latest"),
+        "/api/saves".into(),
+        format!("/api/saves/{save}"),
+        format!("/api/saves/{save}/picture"),
+        "/api/server/info".into(),
+        "/api/server/profiles".into(),
+        "/api/cores".into(),
+        "/api/cores/coming".into(),
+        "/api/cores/nes".into(),
+        "/api/settings".into(),
+        "/api/files".into(),
+        "/api/hotkeys".into(),
+        "/api/art/anything.png".into(),
+        "/api/streams".into(),
+        "/api/streams/capabilities".into(),
+        "/api/rooms".into(),
+        "/api/rooms/nope".into(),
+        "/api/rooms/nope/state".into(),
+        "/api/events".into(),
+    ];
+    let posts = ["/api/library/rescan".to_owned(), "/api/rooms".into(), "/api/streams".into(), format!("/api/plays/{id}")];
+    // Nobody, and somebody with a session that the server never made.
+    for stranger in ["", "ef_session=made-up"] {
+        for path in &gets {
+            assert_eq!(server.get(stranger, path).0, 401, "GET {path} as {stranger:?}");
+        }
+        for path in &posts {
+            assert_eq!(server.post(stranger, path, &json!({ "game_id": id })).0, 401, "POST {path} as {stranger:?}");
+        }
+        assert_eq!(server.get(stranger, "/api/me").1["authenticated"], false);
+    }
+}
+
+#[test]
 fn a_file_comes_whole_and_in_parts() {
     let server = Server::start();
     let one = server.file("One (USA).nes");

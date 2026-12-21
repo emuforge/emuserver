@@ -24,6 +24,25 @@ use tokio_tungstenite::tungstenite::Message as TungMsg;
 
 use crate::auth::random_hex;
 
+/// Who may be let onto a session's sockets: an admin, its host, any profile of the server when it
+/// is listed, and anyone with its invite. A listed session is for the server's own profiles: someone
+/// who is not signed in comes only with the invite, which is checked, whatever else they send.
+fn may_attach(
+    summary: &StreamSummary,
+    invite_token: Option<&str>,
+    profile_id: Option<&str>,
+    is_admin: bool,
+    invite: Option<&str>,
+) -> bool {
+    let signed_in = profile_id.is_some();
+    is_admin
+        || (signed_in && summary.multiplayer)
+        || profile_id.is_some_and(|p| p == summary.host_profile_id)
+        || invite.is_some_and(|tok| {
+            invite_token.is_some_and(|expected| crate::auth::constant_time_eq(tok.as_bytes(), expected.as_bytes()))
+        })
+}
+
 /// Systems that default to server-side streaming in the browser (no WASM build or heavy 3D).
 pub const DEFAULT_STREAM_SYSTEMS: &[&str] = &["xbox", "n64"];
 
@@ -150,15 +169,7 @@ impl Streams {
     ) -> Option<PathBuf> {
         let map = self.lock();
         let entry = map.get(id)?;
-        let allowed = is_admin
-            || entry.summary.multiplayer
-            || profile_id.is_some_and(|p| p == entry.summary.host_profile_id)
-            || invite.is_some_and(|tok| {
-                entry
-                    .invite_token
-                    .as_deref()
-                    .is_some_and(|expected| crate::auth::constant_time_eq(tok.as_bytes(), expected.as_bytes()))
-            });
+        let allowed = may_attach(&entry.summary, entry.invite_token.as_deref(), profile_id, is_admin, invite);
         allowed.then(|| entry.socket_path.clone())
     }
 
@@ -875,5 +886,50 @@ impl RateLimiter {
         }
         queue.push_back(now);
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn summary(multiplayer: bool) -> StreamSummary {
+        StreamSummary {
+            id: "s".into(),
+            game_id: "g".into(),
+            title: "t".into(),
+            system: "nes".into(),
+            emulator_id: "e".into(),
+            host_profile_id: "host".into(),
+            host_profile_name: "Host".into(),
+            multiplayer,
+            use_cpu: true,
+            started_at: 0,
+            width: 640,
+            height: 480,
+            encoder: "x264".into(),
+            hardware: false,
+            zero_copy: false,
+        }
+    }
+
+    #[test]
+    fn a_listed_session_is_for_the_servers_profiles_and_not_for_strangers() {
+        let listed = summary(true);
+        assert!(may_attach(&listed, None, Some("other"), false, None), "a profile of the server");
+        assert!(!may_attach(&listed, None, None, false, None), "nobody, with nothing");
+        assert!(!may_attach(&listed, None, None, false, Some("anything")), "an invite that is no invite");
+        assert!(!may_attach(&listed, Some("right"), None, false, Some("wrong")), "a wrong invite");
+        assert!(may_attach(&listed, Some("right"), None, false, Some("right")), "its invite");
+    }
+
+    #[test]
+    fn a_solo_session_is_its_hosts_and_its_invites() {
+        let solo = summary(false);
+        assert!(may_attach(&solo, None, Some("host"), false, None));
+        assert!(may_attach(&solo, None, Some("other"), true, None), "an admin");
+        assert!(!may_attach(&solo, None, Some("other"), false, None));
+        assert!(!may_attach(&solo, None, Some("other"), false, Some("x")), "no invite was made");
+        assert!(may_attach(&solo, Some("tok"), None, false, Some("tok")));
     }
 }

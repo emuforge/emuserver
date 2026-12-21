@@ -14,6 +14,10 @@ const loginOverlay = document.getElementById("login-overlay");
 const loginForm = document.getElementById("login-form");
 const keyInput = document.getElementById("key-input");
 const loginError = document.getElementById("login-error");
+const endedOverlay = document.getElementById("ended-overlay");
+const endedReason = document.getElementById("ended-reason");
+const endedSignIn = document.getElementById("ended-signin");
+const endedClose = document.getElementById("ended-close");
 const promptOverlay = document.getElementById("prompt-overlay");
 const promptForm = document.getElementById("prompt-form");
 const promptTitle = document.getElementById("prompt-title");
@@ -241,6 +245,8 @@ const address = (at) => new URL(at, document.baseURI).href;
 async function apiJson(url, opts = {}) {
   const res = await fetch(url, { credentials: "same-origin", ...opts });
   if (res.status === 401) {
+    // A guest in a room has no profile here: what needs one is refused, and the room goes on.
+    if (started && !signedIn) throw new Error("Only people signed in to this server can do that");
     showLogin();
     throw new Error("unauthorized");
   }
@@ -257,6 +263,34 @@ function hideLogin() {
   loginOverlay.classList.add("hidden");
   feCanvas.focus();
 }
+
+// Whether a guest's room is over, and the page with it.
+let lockedOut = false;
+
+// A guest came by a room's link and has no profile here. When the room is over for them, so is the
+// page: they are not left in an empty library, but told why, and can sign in or close the tab.
+function lockOut(reason) {
+  lockedOut = true;
+  linkedRoom = null;
+  endedReason.textContent = reason || "You left the co-op session.";
+  for (const el of [feCanvas, gameCanvas, touchCanvas, document.getElementById("cpu-canvas")]) el?.classList.add("hidden");
+  loginOverlay.classList.add("hidden");
+  promptOverlay.classList.add("hidden");
+  endedOverlay.classList.remove("hidden");
+  endedSignIn.focus();
+}
+
+// The page again from the start, without the room's link: the sign-in, or the library of whoever
+// is signed in already.
+endedSignIn.addEventListener("click", () => window.location.replace(window.location.pathname));
+endedClose.addEventListener("click", () => {
+  window.close();
+  // A tab that a script did not open stays open.
+  setTimeout(() => {
+    endedClose.textContent = "You can close this tab now";
+    endedClose.disabled = true;
+  }, 200);
+});
 
 const coarsePointer = window.matchMedia("(pointer: coarse)");
 coarsePointer.addEventListener("change", resizeCanvas);
@@ -1894,7 +1928,7 @@ function barPad(pad) {
 }
 
 function loop() {
-  if (ui) {
+  if (ui && !lockedOut) {
     keepBack();
     syncClock();
     pollGamepad();
@@ -1978,7 +2012,7 @@ function attachInputListeners() {
   window.visualViewport?.addEventListener("resize", resizeCanvas);
 
   window.addEventListener("keydown", (e) => {
-    if (!loginOverlay.classList.contains("hidden") || !promptOverlay.classList.contains("hidden")) return;
+    if (lockedOut || !loginOverlay.classList.contains("hidden") || !promptOverlay.classList.contains("hidden")) return;
     // The browser's own Back and Forward.
     if (e.altKey && (e.code === "ArrowLeft" || e.code === "ArrowRight")) return;
     if (activeGame && !isLoading && ui) {
@@ -2530,7 +2564,7 @@ function openRoom(id, { req, invite = null, stream = null }) {
     if (activeRoom !== room) return;
     activeRoom = null;
     ui?.ef_room_left();
-    if (activeGame) exitGame(room.ticket ? "You left the room" : "The room is not there, or the link does not let you in");
+    if (activeGame || !signedIn) exitGame(room.ticket ? "You left the room" : "The room is not there, or the link does not let you in");
   };
 }
 
@@ -2612,7 +2646,7 @@ function roomHeard(room, text) {
     ui?.ef_room_left();
     room.ws.onclose = null;
     room.ws.close();
-    if (activeGame) exitGame(msg.reason);
+    if (activeGame || !signedIn) exitGame(msg.reason);
   }
 }
 
@@ -2930,6 +2964,11 @@ function exitGame(errText = "") {
   gameCanvas.classList.add("hidden");
   touchCanvas.classList.add("hidden");
   gamePicture?.clear();
+  // A guest has nothing here but the room: the page ends with it.
+  if (started && !signedIn) {
+    lockOut(errText);
+    return;
+  }
   feCanvas.classList.remove("hidden");
   feCanvas.classList.remove("over-game");
   if (ui) {
@@ -2965,6 +3004,11 @@ let signedIn = false;
 // Starts the page. A guest who came by a room's link and has no profile here sees only the room.
 async function bootFrontend(guest = false) {
   if (started) {
+    // A guest who signs in starts again as who they are, with their own files and library.
+    if (!signedIn && !guest) {
+      window.location.replace(window.location.pathname);
+      return;
+    }
     await refreshLibrary();
     connectEvents();
     hideLogin();
