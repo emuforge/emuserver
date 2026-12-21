@@ -162,6 +162,11 @@ impl Streams {
         allowed.then(|| entry.socket_path.clone())
     }
 
+    /// The socket of a session that runs, for a room that plays it.
+    pub fn socket_of(&self, id: &str) -> Option<PathBuf> {
+        self.lock().get(id).map(|e| e.socket_path.clone())
+    }
+
     /// Toggles `multiplayer` visibility on an active session (host or admin only).
     pub fn set_multiplayer(
         &self,

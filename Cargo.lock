@@ -675,6 +675,7 @@ dependencies = [
  "flate2",
  "forge-app",
  "forge-disc",
+ "forge-stream",
  "forge-zip",
  "frontend",
  "futures-core",
@@ -957,6 +958,15 @@ dependencies = [
 [[package]]
 name = "forge-state"
 version = "0.1.0"
+
+[[package]]
+name = "forge-stream"
+version = "0.1.0"
+dependencies = [
+ "selkies-client",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "forge-theme"
@@ -2852,6 +2862,10 @@ dependencies = [
  "smithay-client-toolkit",
  "tiny-skia",
 ]
+
+[[package]]
+name = "selkies-client"
+version = "0.0.0"
 
 [[package]]
 name = "semver"

@@ -16,6 +16,7 @@ axum = { version = "0.8", features = ["ws"] }
 forge-app = { path = "../../forge/crates/forge-app" }
 forge-disc = { path = "../../forge/crates/forge-disc" }
 frontend = { path = "../../frontend" }
+forge-stream = { path = "../../forge/crates/forge-stream" }
 futures-core = "0.3"
 futures-util = "0.3"
 getrandom = "0.3"

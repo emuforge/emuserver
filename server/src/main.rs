@@ -4,6 +4,7 @@
 mod admin;
 mod auth;
 mod live;
+mod rooms;
 mod saves;
 mod shelf;
 mod streams;
@@ -70,6 +71,7 @@ struct AppState {
     desk: Arc<Desk>,
     live: Arc<live::Live>,
     streams: Arc<streams::Streams>,
+    rooms: Arc<rooms::Rooms>,
     rate_limiter: Arc<streams::RateLimiter>,
 }
 
@@ -1573,44 +1575,229 @@ async fn api_launch_stream(
         )
             .into_response();
     }
-    let entry = match state.shelf.list().file(&req.game_id).cloned() {
+    let host = rooms::Host {
+        profile_id: ident.profile_id,
+        name: ident.profile_name,
+        stream_settings: req.stream_settings,
+    };
+    match start_stream(&state, &host, &req.game_id, req.settings, req.use_cpu, req.multiplayer).await {
+        Ok(summary) => (StatusCode::CREATED, Json(summary)).into_response(),
+        Err(resp) => resp,
+    }
+}
+
+#[derive(Deserialize)]
+struct RoomOpenReq {
+    game_id: String,
+    #[serde(default)]
+    settings: serde_json::Map<String, serde_json::Value>,
+    #[serde(default)]
+    stream_settings: serde_json::Map<String, serde_json::Value>,
+    /// Whether every profile of the server sees it in the list of live rooms.
+    #[serde(default)]
+    listed: bool,
+    #[serde(default)]
+    use_cpu: Option<bool>,
+}
+
+/// What a room's host is told of it: the room, and the stream that it plays now.
+fn room_reply(room: &rooms::Room) -> serde_json::Value {
+    serde_json::json!({ "room": room.id, "stream": room.stream() })
+}
+
+/// `POST /api/rooms`: starts a game on the server, in a room that the caller hosts.
+async fn api_open_room(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<RoomOpenReq>,
+) -> Response {
+    let ident = match check_auth(&state, &headers) {
+        Ok(i) => i,
+        Err(resp) => return resp,
+    };
+    if !ident.capabilities.allow_stream {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "streaming disabled for this profile" })))
+            .into_response();
+    }
+    if !state.rate_limiter.allow(&format!("stream:{}", ident.profile_id), 10, std::time::Duration::from_secs(60)) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({ "error": "too many stream launches, try again shortly" })),
+        )
+            .into_response();
+    }
+    let host = rooms::Host {
+        profile_id: ident.profile_id,
+        name: ident.profile_name,
+        stream_settings: req.stream_settings,
+    };
+    let stream = match start_stream(&state, &host, &req.game_id, req.settings, req.use_cpu, req.listed).await {
+        Ok(summary) => summary,
+        Err(resp) => return resp,
+    };
+    match state.rooms.open(stream, host, req.listed, &req.game_id) {
+        Ok(room) => (StatusCode::CREATED, Json(room_reply(&room))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e }))).into_response(),
+    }
+}
+
+/// `GET /api/rooms`: the live rooms that the caller sees.
+async fn api_list_rooms(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    match check_auth(&state, &headers) {
+        Ok(ident) => Json(state.rooms.listed_for(&ident.profile_id)).into_response(),
+        Err(resp) => resp,
+    }
+}
+
+/// The room that a host's request is for.
+fn hosted_room(state: &AppState, headers: &HeaderMap, id: &str) -> Result<Arc<rooms::Room>, Response> {
+    let ident = check_auth(state, headers)?;
+    let room = state.rooms.get(id).ok_or_else(|| not_found("room not found"))?;
+    if room.host.profile_id != ident.profile_id && !ident.is_admin {
+        return Err((StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "only the room's host may" })))
+            .into_response());
+    }
+    Ok(room)
+}
+
+/// `GET /api/rooms/{id}`: the room and its stream, for its host.
+async fn api_room(State(state): State<Arc<AppState>>, headers: HeaderMap, AxumPath(id): AxumPath<String>) -> Response {
+    match hosted_room(&state, &headers, &id) {
+        Ok(room) => Json(room_reply(&room)).into_response(),
+        Err(resp) => resp,
+    }
+}
+
+/// `DELETE /api/rooms/{id}`: its host ends it, and its game.
+async fn api_end_room(State(state): State<Arc<AppState>>, headers: HeaderMap, AxumPath(id): AxumPath<String>) -> Response {
+    match hosted_room(&state, &headers, &id) {
+        Ok(room) => {
+            state.rooms.end(&room);
+            Json(serde_json::json!({ "ok": true })).into_response()
+        }
+        Err(resp) => resp,
+    }
+}
+
+#[derive(Deserialize)]
+struct RoomJoinQuery {
+    invite: Option<String>,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    client: String,
+}
+
+/// `GET /api/rooms/{id}/ws`: someone's room socket. The host comes with their profile, anyone with
+/// one of its links, and any profile of the server to a listed room.
+async fn api_room_ws(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<RoomJoinQuery>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let Some(room) = state.rooms.get(&id) else { return not_found("room not found") };
+    let ident = {
+        let db = state.db();
+        auth::auth_identity(&db, &state.root_key_hash, &headers, now_secs())
+    };
+    let invited = q.invite.as_deref().and_then(|token| room.invited(token));
+    let (coming, name) = match (&ident, invited) {
+        (Some(i), _) if i.profile_id == room.host.profile_id => (rooms::Coming::Host, i.profile_name.clone()),
+        (_, Some(coming)) => (coming, if q.name.is_empty() { ident.as_ref().map(|i| i.profile_name.clone()).unwrap_or_default() } else { q.name.clone() }),
+        (Some(i), None) if room.listed() => (rooms::Coming::Player, i.profile_name.clone()),
+        _ => return not_found("room not found or access denied"),
+    };
+    let rooms = Arc::clone(&state.rooms);
+    ws.on_upgrade(move |socket| rooms::room_socket(rooms, room, socket, name, coming, q.client))
+}
+
+#[derive(Deserialize)]
+struct TicketQuery {
+    ticket: String,
+}
+
+/// Someone in a room, by their ticket, and the socket of the game that it plays.
+fn ticketed(state: &AppState, id: &str, ticket: &str) -> Result<(Arc<rooms::Room>, forge_stream::room::Member, PathBuf), Response> {
+    let refused = || not_found("room not found or access denied");
+    let room = state.rooms.get(id).ok_or_else(refused)?;
+    let member = room.ticketed(ticket).ok_or_else(refused)?;
+    let socket = room.socket(&state.streams).ok_or_else(refused)?;
+    Ok((room, member, socket))
+}
+
+/// `GET /api/rooms/{id}/media`: the stream of the room's game, for anyone in it.
+async fn api_room_media(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<TicketQuery>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    match ticketed(&state, &id, &q.ticket) {
+        Ok((_, _, socket)) => {
+            ws.on_upgrade(move |socket_ws| streams::proxy_unix_ws(socket_ws, socket, "/api/websockets".into(), None))
+        }
+        Err(resp) => resp,
+    }
+}
+
+/// `GET /api/rooms/{id}/game`: the room's game, as its holder may drive it (`rooms::game_socket`).
+async fn api_room_game(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<TicketQuery>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    match ticketed(&state, &id, &q.ticket) {
+        Ok((room, member, socket)) => ws.on_upgrade(move |client| rooms::game_socket(room, member, client, socket)),
+        Err(resp) => resp,
+    }
+}
+
+/// Starts a game on the server for a profile, with the save that the profile uses for it.
+async fn start_stream(
+    state: &AppState,
+    host: &rooms::Host,
+    game_id: &str,
+    settings: serde_json::Map<String, serde_json::Value>,
+    use_cpu: Option<bool>,
+    multiplayer: bool,
+) -> Result<streams::StreamSummary, Response> {
+    let entry = match state.shelf.list().file(game_id).cloned() {
         Some(e) => e,
-        None => return not_found("game not found"),
+        None => return Err(not_found("game not found")),
     };
     let sys = &frontend::SYSTEMS[entry.system];
     let Some(cat) = frontend::cores::by_folder(sys.folder) else {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "unknown system" })))
-            .into_response();
+        return Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "unknown system" })))
+            .into_response());
     };
-    let key = match save_key(&state, &req.game_id).await {
-        Ok(k) => k,
-        Err(resp) => return resp,
-    };
+    let key = save_key(state, game_id).await?;
     let initial_save = {
         let db = state.db();
-        saves::in_use(&db, &ident.profile_id, &key, "battery")
-            .and_then(|s| saves::bytes(&db, &state.saves_dir, &ident.profile_id, s.id))
+        saves::in_use(&db, &host.profile_id, &key, "battery")
+            .and_then(|s| saves::bytes(&db, &state.saves_dir, &host.profile_id, s.id))
     };
     let params = streams::LaunchParams {
-        game_id: req.game_id.clone(),
+        game_id: game_id.to_owned(),
         save_key: key,
         game_path: entry.path.clone(),
         title: entry.name(),
         system: sys.folder.to_owned(),
         emulator_id: cat.emulator_id.to_owned(),
-        host_profile_id: ident.profile_id,
-        host_profile_name: ident.profile_name,
-        multiplayer: req.multiplayer,
-        use_cpu: req.use_cpu,
-        settings: req.settings,
-        stream_settings: req.stream_settings,
+        host_profile_id: host.profile_id.clone(),
+        host_profile_name: host.name.clone(),
+        multiplayer,
+        use_cpu,
+        settings,
+        stream_settings: host.stream_settings.clone(),
         initial_save,
         now_secs: now_secs(),
     };
-    match state.streams.launch(params).await {
-        Ok(summary) => (StatusCode::CREATED, Json(summary)).into_response(),
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": e }))).into_response(),
-    }
+    state.streams.launch(params).await.map_err(|e| {
+        (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": e }))).into_response()
+    })
 }
 
 async fn api_patch_stream(
@@ -1990,6 +2177,8 @@ async fn main() {
         }
     });
     let live_for_streams = Arc::clone(&live);
+    let rooms_slot: Arc<std::sync::OnceLock<std::sync::Weak<rooms::Rooms>>> = Arc::new(std::sync::OnceLock::new());
+    let rooms_for_streams = Arc::clone(&rooms_slot);
     let streams_slot: Arc<Mutex<Option<Arc<streams::Streams>>>> = Arc::new(Mutex::new(None));
     let streams_slot_cb = Arc::clone(&streams_slot);
     let on_stream_change: streams::ChangeCallback = Arc::new(move || {
@@ -2003,6 +2192,9 @@ async fn main() {
         if let Ok(json) = serde_json::to_string(&reg.list_multiplayer()) {
             live_for_streams.sessions_changed(&json);
         }
+        if let Some(rooms) = rooms_for_streams.get().and_then(std::sync::Weak::upgrade) {
+            rooms.sweep();
+        }
     });
     let streams_reg = streams::Streams::new(data_dir.clone(), on_stream_save, on_stream_change);
     *streams_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&streams_reg));
@@ -2012,6 +2204,19 @@ async fn main() {
         streams::gpu_available(),
     );
 
+    let app_slot: Arc<std::sync::OnceLock<std::sync::Weak<AppState>>> = Arc::new(std::sync::OnceLock::new());
+    let app_for_rooms = Arc::clone(&app_slot);
+    let launcher: rooms::Launcher = Arc::new(move |game_id, host| {
+        let app = app_for_rooms.get().and_then(std::sync::Weak::upgrade);
+        Box::pin(async move {
+            let Some(app) = app else { return Err("the server is stopping".to_owned()) };
+            start_stream(&app, &host, &game_id, serde_json::Map::new(), None, false)
+                .await
+                .map_err(|_| "it could not be started on the server".to_owned())
+        })
+    });
+    let rooms_reg = rooms::Rooms::new(Arc::clone(&streams_reg), launcher);
+    let _ = rooms_slot.set(Arc::downgrade(&rooms_reg));
     let state = Arc::new(AppState {
         db,
         root_key_hash,
@@ -2025,9 +2230,11 @@ async fn main() {
         desk: Arc::new(desk),
         live,
         streams: Arc::clone(&streams_reg),
+        rooms: rooms_reg,
         rate_limiter: Arc::new(streams::RateLimiter::default()),
     });
 
+    let _ = app_slot.set(Arc::downgrade(&state));
     let app = Router::new()
         .route("/api/me", get(api_me))
         .route("/api/auth/login", post(api_login))
@@ -2070,6 +2277,11 @@ async fn main() {
         .route("/api/streams/{id}/state/load", post(api_stream_load_state))
         .route("/api/streams/{id}/ws", get(api_stream_ws))
         .route("/api/streams/{id}/game", get(api_stream_game_ws))
+        .route("/api/rooms", get(api_list_rooms).post(api_open_room))
+        .route("/api/rooms/{id}", get(api_room).delete(api_end_room))
+        .route("/api/rooms/{id}/ws", get(api_room_ws))
+        .route("/api/rooms/{id}/media", get(api_room_media))
+        .route("/api/rooms/{id}/game", get(api_room_game))
         .route("/api/settings", get(api_get_settings).put(api_put_settings))
         .route("/api/files", get(api_get_files).put(api_put_files))
         .route("/api/hotkeys", get(api_get_hotkeys).put(api_put_hotkeys))
