@@ -1602,6 +1602,9 @@ struct RoomOpenReq {
     /// Whether every profile of the server sees it in the list of live rooms.
     #[serde(default)]
     listed: bool,
+    /// Whether signed-in profiles enter immediately without waiting for host approval.
+    #[serde(default)]
+    open: bool,
     #[serde(default)]
     use_cpu: Option<bool>,
 }
@@ -1641,7 +1644,7 @@ async fn api_open_room(
         Ok(summary) => summary,
         Err(resp) => return resp,
     };
-    match state.rooms.open(stream, host, req.listed, &req.game_id) {
+    match state.rooms.open(stream, host, req.listed, req.open, &req.game_id) {
         Ok(room) => (StatusCode::CREATED, Json(room_reply(&room))).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e }))).into_response(),
     }
@@ -1738,10 +1741,12 @@ struct RoomJoinQuery {
     name: String,
     #[serde(default)]
     client: String,
+    #[serde(default)]
+    wants: String,
 }
 
 /// `GET /api/rooms/{id}/ws`: someone's room socket. The host comes with their profile, anyone with
-/// one of its links, and any profile of the server to a listed room.
+/// one of its links, and any signed-in profile enters an open room or knocks for host approval.
 async fn api_room_ws(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1752,17 +1757,34 @@ async fn api_room_ws(
     let Some(room) = state.rooms.get(&id) else { return not_found("room not found") };
     let ident = accounts::identify(&state, &headers);
     let invited = q.invite.as_deref().and_then(|token| room.invited(token));
+    let rooms = Arc::clone(&state.rooms);
     // An invite says what its holder is in the room, whoever they are signed in as; someone signed
     // in goes by their profile's name.
-    let (coming, name) = match (&ident, invited) {
-        (Some(i), Some(coming)) => (coming, i.profile_name.clone()),
-        (None, Some(coming)) => (coming, q.name.clone()),
-        (Some(i), None) if i.profile_id == room.host.profile_id => (rooms::Coming::Host, i.profile_name.clone()),
-        (Some(i), None) if room.listed() => (rooms::Coming::Player, i.profile_name.clone()),
-        _ => return not_found("room not found or access denied"),
-    };
-    let rooms = Arc::clone(&state.rooms);
-    ws.on_upgrade(move |socket| rooms::room_socket(rooms, room, socket, name, coming, q.client))
+    match (ident, invited) {
+        (Some(i), Some(coming)) => {
+            ws.on_upgrade(move |socket| rooms::room_socket(rooms, room, socket, i.profile_name, coming, q.client))
+        }
+        (None, Some(coming)) => {
+            ws.on_upgrade(move |socket| rooms::room_socket(rooms, room, socket, q.name, coming, q.client))
+        }
+        (Some(i), None) if i.profile_id == room.host.profile_id => {
+            ws.on_upgrade(move |socket| rooms::room_socket(rooms, room, socket, i.profile_name, rooms::Coming::Host, q.client))
+        }
+        (Some(i), None) if room.open() => {
+            ws.on_upgrade(move |socket| rooms::room_socket(rooms, room, socket, i.profile_name, rooms::Coming::Player, q.client))
+        }
+        (Some(i), None) => {
+            let wants = if q.wants == "player" {
+                forge_stream::room::Role::Player
+            } else {
+                forge_stream::room::Role::Viewer
+            };
+            ws.on_upgrade(move |socket| {
+                rooms::knock_socket(rooms, room, socket, i.profile_id, i.profile_name, wants, q.client)
+            })
+        }
+        (None, None) => not_found("room not found or access denied"),
+    }
 }
 
 #[derive(Deserialize)]

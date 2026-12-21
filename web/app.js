@@ -606,9 +606,9 @@ async function refreshLibrary() {
 }
 
 function updateStreamDock() {
-  const pubCount = liveStreams.filter((r) => r.listed).length;
+  const pubCount = liveStreams.length;
   // Home UI now renders Play, Stream, and Co-op natively across all themes; only show the
-  // floating dock when other server users have active public rooms to join.
+  // floating dock when other server users have active rooms to join or knock on.
   if (!streamCaps.streaming_available || activeGame || pubCount === 0) {
     streamDock.classList.add("hidden");
     streamRoomsPanel.classList.add("hidden");
@@ -624,7 +624,7 @@ function updateStreamDock() {
 
 function renderLiveRooms() {
   if (!liveStreams.length) {
-    streamRoomsList.innerHTML = '<div style="color:#96a2b8;font-size:12px;">No live multiplayer sessions right now. Toggle Multiplayer before starting a game, or use Invite inside a solo session.</div>';
+    streamRoomsList.innerHTML = '<div style="color:#96a2b8;font-size:12px;">No live rooms right now. Start a game to host one, or use Invite inside a session.</div>';
     return;
   }
   streamRoomsList.innerHTML = "";
@@ -640,14 +640,31 @@ function renderLiveRooms() {
     sub.className = "room-sub";
     sub.textContent = `${s.host} · ${s.system.toUpperCase()} · ${s.players} playing, ${s.people} in the room`;
     meta.append(title, sub);
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.textContent = "Join";
-    btn.addEventListener("click", () => {
-      streamRoomsPanel.classList.add("hidden");
-      joinRoom(s.id, null, s.title);
-    });
-    row.append(meta, btn);
+    const actions = document.createElement("div");
+    actions.style.display = "flex";
+    actions.style.gap = "6px";
+    if (s.open) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.textContent = "Join";
+      btn.addEventListener("click", () => {
+        streamRoomsPanel.classList.add("hidden");
+        joinRoom(s.id, null, s.title);
+      });
+      actions.append(btn);
+    } else {
+      for (const [label, wants] of [["Ask to play", "player"], ["Ask to watch", "viewer"]]) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.textContent = label;
+        btn.addEventListener("click", () => {
+          streamRoomsPanel.classList.add("hidden");
+          joinRoom(s.id, null, s.title, wants);
+        });
+        actions.append(btn);
+      }
+    }
+    row.append(meta, actions);
     streamRoomsList.append(row);
   }
 }
@@ -668,7 +685,7 @@ streamRoomsBtn?.addEventListener("click", () => {
   streamRoomsPanel.classList.toggle("hidden");
   if (!streamRoomsPanel.classList.contains("hidden")) {
     apiJson("api/rooms").then((list) => {
-      if (Array.isArray(list)) liveStreams = list.filter((r) => r.listed);
+      if (Array.isArray(list)) liveStreams = list;
       updateStreamDock();
     }).catch(() => {});
   }
@@ -765,7 +782,7 @@ function connectEvents() {
     apiJson("api/rooms")
       .then((list) => {
         if (!Array.isArray(list)) return;
-        liveStreams = list.filter((r) => r.listed);
+        liveStreams = list;
         updateStreamDock();
       })
       .catch(() => {});
@@ -2646,7 +2663,7 @@ async function startStreamedGame(req) {
 }
 
 // Comes into a room that someone else hosts: from the list of live rooms, or by one of its links.
-function joinRoom(roomId, invite = null, title = "Room") {
+function joinRoom(roomId, invite = null, title = "Room", wants = null) {
   const req = { game_id: "", title, system: "", emulator_id: "" };
   activeGame = req;
   coreAspect = 0;
@@ -2658,19 +2675,28 @@ function joinRoom(roomId, invite = null, title = "Room") {
   fastForward = false;
   streamDock.classList.add("hidden");
   streamRoomsPanel.classList.add("hidden");
-  setLoading({ title, system: "", emulator_id: "", phase: "Joining the room...", progress: 0.5, detail: "" });
-  openRoom(roomId, { req, invite });
+  stopLoading = () => exitGame("");
+  setLoading({
+    title,
+    system: "",
+    emulator_id: "",
+    phase: wants ? "Asking the host..." : "Joining the room...",
+    progress: 0.5,
+    detail: "",
+  });
+  openRoom(roomId, { req, invite, wants });
 }
 
 // The room of the game: its socket says who is there, the seats, the chat and the game, and the menu shows
 // it (`ef_room_heard`). A new game of the room is opened in place of the last.
 let activeRoom = null;
 
-function openRoom(id, { req, invite = null, stream = null }) {
+function openRoom(id, { req, invite = null, stream = null, wants = null }) {
   const url = new URL(`api/rooms/${encodeURIComponent(id)}/ws`, document.baseURI);
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
   url.searchParams.set("client", "web");
   if (invite) url.searchParams.set("invite", invite);
+  if (wants) url.searchParams.set("wants", wants);
   // Someone signed in goes by their profile's name; a guest by the one they chose.
   const name = localStorage.getItem("emuserver_room_name");
   if (name && !signedIn) url.searchParams.set("name", name);
@@ -2682,7 +2708,14 @@ function openRoom(id, { req, invite = null, stream = null }) {
     if (activeRoom !== room) return;
     activeRoom = null;
     ui?.ef_room_left();
-    if (activeGame || !signedIn) exitGame(room.ticket ? "You left the room" : "The room is not there, or the link does not let you in");
+    if (activeGame || !signedIn) {
+      const reason = room.ticket
+        ? "You left the room"
+        : signedIn
+          ? "Could not join the room"
+          : "The room is not there, or the link does not let you in";
+      exitGame(reason);
+    }
   };
 }
 
@@ -2746,7 +2779,18 @@ function roomHeard(room, text) {
     room.members = msg.room.members;
   }
   if (msg.type === "chat") (room.chat ||= []).push(msg.text);
-  if (msg.type === "welcome") {
+  if (msg.type === "waiting") {
+    stopLoading = () => exitGame("");
+    setLoading({
+      title: room.req?.title || "Room",
+      system: "",
+      emulator_id: "",
+      phase: msg.text || "Waiting for the host...",
+      progress: 0.5,
+      detail: "Press Cancel or close to leave",
+    });
+  } else if (msg.type === "welcome") {
+    stopLoading = null;
     room.ticket = msg.ticket;
     room.isHost = Boolean(msg.links);
     room.generation = msg.room.game.generation;
@@ -2764,7 +2808,12 @@ function roomHeard(room, text) {
     ui?.ef_room_left();
     room.ws.onclose = null;
     room.ws.close();
-    if (activeGame || !signedIn) exitGame(msg.reason);
+    if (!room.ticket && signedIn) {
+      exitGame("");
+      toast(msg.reason || "Request denied");
+    } else if (activeGame || !signedIn) {
+      exitGame(msg.reason);
+    }
   }
 }
 

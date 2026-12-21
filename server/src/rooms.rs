@@ -20,13 +20,14 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::extract::ws::{Message as AxumMsg, WebSocket};
 use forge_stream::game::{FromGame, PLAYERS, ToGame};
-use forge_stream::room::{FromRoom, Game, Line, Links, MAX_LINE, Member, Role, RoomState, ToRoom};
+use forge_stream::room::{FromRoom, Game, Knock, Line, Links, MAX_LINE, Member, Role, RoomState, ToRoom};
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message as TungMsg;
 
 use crate::auth::{constant_time_eq, random_hex};
@@ -78,6 +79,8 @@ pub struct Listed {
     pub people: usize,
     /// Whether every profile of the server sees it.
     pub listed: bool,
+    /// Whether signed-in profiles may enter without host approval.
+    pub open: bool,
 }
 
 struct Person {
@@ -86,14 +89,31 @@ struct Person {
     out: mpsc::UnboundedSender<String>,
 }
 
+struct PendingKnock {
+    knock: Knock,
+    profile_id: String,
+    reply: oneshot::Sender<Result<Role, String>>,
+}
+
+/// How long a denied profile waits before knocking on the same room again.
+const DENY_COOLDOWN: Duration = Duration::from_secs(15);
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
 struct Inner {
     state: RoomState,
     stream: StreamSummary,
     people: Vec<Person>,
+    knocks: Vec<PendingKnock>,
+    denied_until: HashMap<String, Instant>,
     chat: VecDeque<Line>,
     next_id: u32,
+    next_knock: u64,
     next_line: u64,
     listed: bool,
+    open: bool,
     ended: bool,
 }
 
@@ -147,6 +167,12 @@ impl Room {
         self.lock().listed
     }
 
+    /// Whether signed-in profiles enter immediately without waiting for host approval.
+    #[must_use]
+    pub fn open(&self) -> bool {
+        self.lock().open
+    }
+
     /// Someone in it, by the ticket that it gave them.
     #[must_use]
     pub fn ticketed(&self, ticket: &str) -> Option<Member> {
@@ -177,6 +203,20 @@ impl Room {
             players: inner.state.seats.iter().filter(|s| s.is_some()).count(),
             people: inner.people.len(),
             listed: inner.listed,
+            open: inner.open,
+        }
+    }
+
+    fn knocks_message(inner: &Inner) -> FromRoom {
+        FromRoom::Knocks { knocks: inner.knocks.iter().map(|k| k.knock.clone()).collect() }
+    }
+
+    fn send_knocks(inner: &Inner) {
+        let text = Self::knocks_message(inner).to_text();
+        for person in &inner.people {
+            if person.member.role == Role::Host {
+                let _ = person.out.send(text.clone());
+            }
         }
     }
 
@@ -259,9 +299,59 @@ impl Room {
             chat: inner.chat.iter().cloned().collect(),
         };
         let _ = out.send(welcome.to_text());
+        if role == Role::Host {
+            let _ = out.send(Self::knocks_message(&inner).to_text());
+        }
         Self::changed(&mut inner);
         Self::notice(&inner, joined);
         Ok((id, rx))
+    }
+
+    /// Requests admission for a signed-in profile. Returns the knock id and a channel that
+    /// resolves to the approved role or a denial reason.
+    pub fn knock(
+        &self,
+        profile_id: &str,
+        name: &str,
+        wants: Role,
+    ) -> Result<(String, oneshot::Receiver<Result<Role, String>>), String> {
+        let mut inner = self.lock();
+        if inner.ended {
+            return Err("The room ended".into());
+        }
+        let now = Instant::now();
+        inner.denied_until.retain(|_, until| *until > now);
+        if inner.denied_until.contains_key(profile_id) {
+            return Err("Your request was denied. Try again shortly.".into());
+        }
+        if inner.knocks.iter().any(|k| k.profile_id == profile_id) {
+            return Err("You already have a pending request for this room.".into());
+        }
+        let id = format!("k{}", inner.next_knock);
+        inner.next_knock += 1;
+        let clean_name: String = name.trim().chars().take(32).collect();
+        let display_name = if clean_name.is_empty() { format!("User {}", inner.next_knock) } else { clean_name };
+        let wants = match wants {
+            Role::Player => Role::Player,
+            Role::Host | Role::Viewer => Role::Viewer,
+        };
+        let (tx, rx) = oneshot::channel();
+        inner.knocks.push(PendingKnock {
+            knock: Knock { id: id.clone(), name: display_name, wants, since: now_ms() },
+            profile_id: profile_id.to_owned(),
+            reply: tx,
+        });
+        Self::send_knocks(&inner);
+        Ok((id, rx))
+    }
+
+    /// Removes a pending knock if the knocker disconnected before the host answered.
+    pub fn cancel_knock(&self, knock_id: &str) {
+        let mut inner = self.lock();
+        if let Some(at) = inner.knocks.iter().position(|k| k.knock.id == knock_id) {
+            inner.knocks.remove(at);
+            Self::send_knocks(&inner);
+        }
     }
 
     /// Whether its host is in it.
@@ -417,7 +507,26 @@ impl Room {
                 Self::changed(&mut inner);
                 return Some(game_id);
             }
-            ToRoom::Admit { .. } => {}
+            ToRoom::Admit { knock, role } => {
+                let Some(at) = inner.knocks.iter().position(|k| k.knock.id == knock) else {
+                    return None;
+                };
+                let pending = inner.knocks.remove(at);
+                match role {
+                    Some(r) => {
+                        let admitted = match r {
+                            Role::Host | Role::Player => Role::Player,
+                            Role::Viewer => Role::Viewer,
+                        };
+                        let _ = pending.reply.send(Ok(admitted));
+                    }
+                    None => {
+                        inner.denied_until.insert(pending.profile_id, Instant::now() + DENY_COOLDOWN);
+                        let _ = pending.reply.send(Err("The host denied your request to join.".into()));
+                    }
+                }
+                Self::send_knocks(&inner);
+            }
             ToRoom::End => {
                 inner.ended = true;
                 Self::broadcast(&inner, &FromRoom::Ended { reason: format!("{} ended the room", me.name) });
@@ -473,7 +582,14 @@ impl Rooms {
     ///
     /// # Errors
     /// Its links could not be made.
-    pub fn open(&self, stream: StreamSummary, host: Host, listed: bool, game_id: &str) -> Result<Arc<Room>, String> {
+    pub fn open(
+        &self,
+        stream: StreamSummary,
+        host: Host,
+        listed: bool,
+        open: bool,
+        game_id: &str,
+    ) -> Result<Arc<Room>, String> {
         let id = random_hex(8)?;
         let state = RoomState {
             id: id.clone(),
@@ -496,10 +612,14 @@ impl Rooms {
                 state,
                 stream,
                 people: Vec::new(),
+                knocks: Vec::new(),
+                denied_until: HashMap::new(),
                 chat: VecDeque::new(),
                 next_id: 1,
+                next_knock: 1,
                 next_line: 1,
                 listed,
+                open,
                 ended: false,
             }),
         });
@@ -513,14 +633,11 @@ impl Rooms {
         self.lock().values().any(|r| r.lock().stream.id == stream_id)
     }
 
-    /// The rooms that a profile sees in the list: the listed ones, and its own.
+    /// All active rooms visible to signed-in profiles so users can join open rooms or knock on
+    /// others for host approval. No invite tokens are included.
     #[must_use]
-    pub fn listed_for(&self, profile_id: &str) -> Vec<Listed> {
-        self.lock()
-            .values()
-            .filter(|r| r.listed() || r.host.profile_id == profile_id)
-            .map(|r| r.summary())
-            .collect()
+    pub fn listed_for(&self, _profile_id: &str) -> Vec<Listed> {
+        self.lock().values().map(|r| r.summary()).collect()
     }
 
     /// What someone asks of a room, with the game changes that it starts.
@@ -622,6 +739,9 @@ impl Rooms {
                 Room::broadcast(&inner, &FromRoom::Ended { reason: reason.into() });
             }
             inner.people.clear();
+            for pending in inner.knocks.drain(..) {
+                let _ = pending.reply.send(Err(reason.to_owned()));
+            }
             inner.stream.clone()
         };
         let _ = self.streams.stop(&stream.id, &stream.host_profile_id, true);
@@ -646,9 +766,75 @@ impl Rooms {
                 inner.ended = true;
                 Room::broadcast(&inner, &FromRoom::Ended { reason: "The game ended".into() });
                 inner.people.clear();
+                for pending in inner.knocks.drain(..) {
+                    let _ = pending.reply.send(Err("The game ended".into()));
+                }
             }
             self.lock().remove(&room.id);
         }
+    }
+}
+
+/// Holds a signed-in user's socket in the waiting state until the host approves or denies their
+/// knock, or until the user disconnects. Approval seamlessly hands the socket off to
+/// [`room_socket`].
+pub async fn knock_socket(
+    rooms: Arc<Rooms>,
+    room: Arc<Room>,
+    mut socket: WebSocket,
+    profile_id: String,
+    name: String,
+    wants: Role,
+    client: String,
+) {
+    let (knock_id, mut rx) = match room.knock(&profile_id, &name, wants) {
+        Ok(k) => k,
+        Err(reason) => {
+            let ended = FromRoom::Ended { reason };
+            let _ = socket.send(AxumMsg::Text(ended.to_text().into())).await;
+            let _ = socket.close().await;
+            return;
+        }
+    };
+    let waiting = FromRoom::Waiting { text: "Waiting for the host to approve your request...".into() };
+    if socket.send(AxumMsg::Text(waiting.to_text().into())).await.is_err() {
+        room.cancel_knock(&knock_id);
+        return;
+    }
+    let (mut sink, mut stream) = socket.split();
+    let decision = loop {
+        tokio::select! {
+            res = &mut rx => break Some(res),
+            msg = stream.next() => match msg {
+                Some(Ok(AxumMsg::Close(_))) | Some(Err(_)) | None => {
+                    room.cancel_knock(&knock_id);
+                    break None;
+                }
+                Some(Ok(_)) => {}
+            }
+        }
+    };
+    match decision {
+        Some(Ok(Ok(role))) => {
+            let coming = match role {
+                Role::Host | Role::Player => Coming::Player,
+                Role::Viewer => Coming::Viewer,
+            };
+            if let Ok(reunited) = sink.reunite(stream) {
+                room_socket(rooms, room, reunited, name, coming, client).await;
+            }
+        }
+        Some(Ok(Err(reason))) => {
+            let ended = FromRoom::Ended { reason };
+            let _ = sink.send(AxumMsg::Text(ended.to_text().into())).await;
+            let _ = sink.close().await;
+        }
+        Some(Err(_)) => {
+            let ended = FromRoom::Ended { reason: "The room ended".into() };
+            let _ = sink.send(AxumMsg::Text(ended.to_text().into())).await;
+            let _ = sink.close().await;
+        }
+        None => {}
     }
 }
 
@@ -861,10 +1047,113 @@ mod tests {
             zero_copy: false,
         };
         let host = Host { profile_id: "host".into(), name: "Host".into(), stream_settings: Default::default() };
-        let room = rooms.open(stream, host, true, "g1").expect("open room");
+        let room = rooms.open(stream, host, true, false, "g1").expect("open room");
         assert!(rooms.owns_stream("s1"));
         assert!(!rooms.owns_stream("other"));
         rooms.end(&room);
         assert!(!rooms.owns_stream("s1"));
+    }
+
+    fn test_rooms() -> (Arc<Rooms>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let streams = Streams::new(dir.path().to_path_buf(), Arc::new(|_, _, _, _, _| {}), Arc::new(|| {}));
+        let rooms = Rooms::new(streams, Arc::new(|_, _| Box::pin(async { Err("unused".into()) })));
+        (rooms, dir)
+    }
+
+    fn test_stream(id: &str) -> StreamSummary {
+        StreamSummary {
+            id: id.into(),
+            game_id: "g1".into(),
+            title: "Game".into(),
+            system: "nes".into(),
+            emulator_id: "e1".into(),
+            host_profile_id: "host".into(),
+            host_profile_name: "Host".into(),
+            multiplayer: false,
+            use_cpu: true,
+            started_at: 0,
+            width: 640,
+            height: 480,
+            encoder: "x264".into(),
+            hardware: false,
+            zero_copy: false,
+        }
+    }
+
+    #[test]
+    fn knock_admit_player_and_viewer() {
+        let (rooms, _dir) = test_rooms();
+        let host = Host { profile_id: "host".into(), name: "Host".into(), stream_settings: Default::default() };
+        let room = rooms.open(test_stream("s1"), host, false, false, "g1").expect("open room");
+        let (host_id, mut host_rx) = room.join("Host", Coming::Host, "web").expect("host join");
+        // Drain host welcome + initial empty knocks.
+        let _ = host_rx.try_recv().expect("welcome");
+        let initial = host_rx.try_recv().expect("initial knocks");
+        assert!(matches!(FromRoom::parse(&initial), Some(FromRoom::Knocks { knocks }) if knocks.is_empty()));
+        while host_rx.try_recv().is_ok() {}
+
+        // A second user knocks to play.
+        let (k1, mut k1_rx) = room.knock("p1", "Alice", Role::Player).expect("knock");
+        assert!(room.knock("p1", "Alice", Role::Viewer).is_err(), "one pending knock per profile");
+        let sent = host_rx.try_recv().expect("knocks update");
+        assert!(matches!(FromRoom::parse(&sent), Some(FromRoom::Knocks { knocks }) if knocks.len() == 1 && knocks[0].wants == Role::Player));
+
+        // Host admits Alice as Player.
+        room.hear(host_id, ToRoom::Admit { knock: k1, role: Some(Role::Player) });
+        assert_eq!(k1_rx.try_recv().expect("admitted"), Ok(Role::Player));
+
+        // A third user knocks to play, host admits as Viewer.
+        let (k2, mut k2_rx) = room.knock("p2", "Bob", Role::Player).expect("knock 2");
+        room.hear(host_id, ToRoom::Admit { knock: k2, role: Some(Role::Viewer) });
+        assert_eq!(k2_rx.try_recv().expect("admitted viewer"), Ok(Role::Viewer));
+    }
+
+    #[test]
+    fn knock_deny_starts_cooldown_and_non_host_cannot_admit() {
+        let (rooms, _dir) = test_rooms();
+        let host = Host { profile_id: "host".into(), name: "Host".into(), stream_settings: Default::default() };
+        let room = rooms.open(test_stream("s1"), host, false, false, "g1").expect("open room");
+        let (host_id, _) = room.join("Host", Coming::Host, "web").expect("host join");
+        let (player_id, _) = room.join("Other", Coming::Player, "web").expect("player join");
+
+        let (k1, mut k1_rx) = room.knock("p1", "Alice", Role::Viewer).expect("knock");
+        // Non-host admit is ignored.
+        room.hear(player_id, ToRoom::Admit { knock: k1.clone(), role: Some(Role::Player) });
+        assert!(k1_rx.try_recv().is_err(), "non-host must not admit");
+
+        // Host denies Alice -> Err and cooldown blocks immediate re-knock.
+        room.hear(host_id, ToRoom::Admit { knock: k1, role: None });
+        assert!(k1_rx.try_recv().expect("denied").is_err());
+        assert!(room.knock("p1", "Alice", Role::Viewer).is_err(), "deny cooldown active");
+    }
+
+    #[test]
+    fn cancel_knock_clears_pending_and_notifies_host() {
+        let (rooms, _dir) = test_rooms();
+        let host = Host { profile_id: "host".into(), name: "Host".into(), stream_settings: Default::default() };
+        let room = rooms.open(test_stream("s1"), host, false, false, "g1").expect("open room");
+        let (_, mut host_rx) = room.join("Host", Coming::Host, "web").expect("host join");
+        while host_rx.try_recv().is_ok() {}
+
+        let (k1, _) = room.knock("p1", "Alice", Role::Player).expect("knock");
+        assert!(host_rx.try_recv().is_ok());
+        room.cancel_knock(&k1);
+        let cleared = host_rx.try_recv().expect("cleared knocks");
+        assert!(matches!(FromRoom::parse(&cleared), Some(FromRoom::Knocks { knocks }) if knocks.is_empty()));
+        // After disconnect, the user may knock again immediately.
+        assert!(room.knock("p1", "Alice", Role::Viewer).is_ok());
+    }
+
+    #[test]
+    fn listed_for_shows_all_active_rooms_with_open_flag() {
+        let (rooms, _dir) = test_rooms();
+        let host = Host { profile_id: "host".into(), name: "Host".into(), stream_settings: Default::default() };
+        let _r1 = rooms.open(test_stream("s1"), host.clone(), false, false, "g1").expect("open 1");
+        let _r2 = rooms.open(test_stream("s2"), host, true, true, "g1").expect("open 2");
+        let list = rooms.listed_for("stranger");
+        assert_eq!(list.len(), 2);
+        assert!(list.iter().any(|r| !r.open));
+        assert!(list.iter().any(|r| r.open));
     }
 }
