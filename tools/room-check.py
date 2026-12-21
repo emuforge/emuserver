@@ -152,6 +152,10 @@ async def check(http_url, root):
         await game.send(json.dumps({"type": "stream", "id": "stream_encoder", "value": "H.264"}))
     await host.ws.send(json.dumps({"type": "seat", "member": player.you, "seat": 2}))
     await player.until("the host moves the player to the third seat", lambda p: p.seats()[2] == player.you)
+    await host.ws.send(json.dumps({"type": "seat", "member": viewer.you, "seat": 3}))
+    await host.until("the host gives the viewer the fourth controller, and the viewer plays",
+                     lambda p: p.room["seats"][3] == viewer.you
+                     and next(m for m in p.room["members"] if m["id"] == viewer.you)["role"] == "player")
     await host.ws.send(json.dumps({"type": "change_game", "game_id": games[1]["id"]}))
     await viewer.until("the game changes in the room", lambda p: p.room["game"]["generation"] == 2, 40)
     assert viewer.room["game"]["title"] == games[1].get("name") or viewer.room["game"]["id"] == games[1]["id"]

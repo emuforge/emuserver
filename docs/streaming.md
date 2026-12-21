@@ -70,7 +70,8 @@ the left:
 - The **controllers** no one holds, for the host, who drags one onto someone's tile to give it to them, or back into the
   box to free it. Someone who comes to play is given the next free one. Your controllers drive the ones you hold, in
   order, so two pads on one device can hold two.
-- Your own tile and each other player's, with the controllers they hold.
+- A tile for everyone in the room, players first, then those who watch, with the controllers each holds. A
+  controller the host gives someone who watches makes them a player.
 - The **invite card**, for the host: it turns over to the **Player Invite Link** and the **Viewer Invite Link**, which
   it copies. Hand each to whom it is for. Anyone with a link comes in from a browser, without a profile on the server,
   and chooses a name.

@@ -332,10 +332,13 @@ impl Room {
                 let Some(target) = inner.people.iter().find(|p| p.member.id == member) else {
                     return None;
                 };
-                if target.member.role == Role::Viewer && seat.is_some() {
-                    return None;
-                }
                 let name = target.member.name.clone();
+                // Someone who came to watch and is given a controller plays from now on.
+                if seat.is_some()
+                    && let Some(person) = inner.people.iter_mut().find(|p| p.member.id == member && p.member.role == Role::Viewer)
+                {
+                    person.member.role = Role::Player;
+                }
                 match seat.filter(|&s| s < PLAYERS) {
                     Some(seat) => {
                         if inner.state.seats[seat] == Some(member) {
