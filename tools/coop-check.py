@@ -105,10 +105,16 @@ def main():
                  "window.__emuserver.room().chat.includes('hello from the guest')")
             shot(guest, "guest-chat.png")
             bar_click(host, "Games")
-            host.wait_for_timeout(600)
+            host.wait_for_timeout(1500)
             shot(host, "host-games.png")
-            target = [h["name"] for h in host.evaluate("window.__emuserver.bar()") if h["name"].startswith("Game(")][-1]
-            bar_click(host, target)
+            # The library as the landing shows it is in the games menu: the next game, and Enter.
+            for key in ["ArrowRight", "ArrowLeft"]:
+                host.keyboard.press(key)
+                host.wait_for_timeout(300)
+                host.keyboard.press("Enter")
+                host.wait_for_timeout(2000)
+                if guest.evaluate("window.__emuserver.room()?.generation") == 2:
+                    break
             wait(guest, "the room's next game reaches the guest", "window.__emuserver.room()?.generation === 2", 40)
             first = guest.evaluate("window.__emuserver.streamed()?.frames || 0")
             wait(guest, "and its pictures come", f"(window.__emuserver.streamed()?.frames || 0) > {first} + 30", 30)

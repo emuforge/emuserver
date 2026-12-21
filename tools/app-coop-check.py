@@ -144,10 +144,18 @@ def main():
             if args.shots:
                 app.cmd(cmd="render_png", path=shot("app-bar-chat.png"), annotate=False)
             app_bar_click("Games")
-            game = [h["name"] for h in bar()["hits"] if h["name"].startswith("Game(")][-1]
+            for _ in range(10):
+                app.cmd(cmd="tick")
+                time.sleep(0.2)
             if args.shots:
                 app.cmd(cmd="render_png", path=shot("app-bar-games.png"), annotate=False)
-            app_bar_click(game)
+            # The library as the landing shows it is in the games menu: the next game, and A.
+            for direction in ["right", "left"]:
+                app.cmd(cmd="bar_press", button=direction)
+                app.cmd(cmd="bar_press", button="south")
+                time.sleep(2)
+                if guest.evaluate("window.__emuserver.room()?.generation") == 2:
+                    break
             wait(guest, "the app's change of game reaches the guest", "window.__emuserver.room()?.generation === 2", 40)
             first = guest.evaluate("window.__emuserver.streamed()?.frames || 0")
             wait(guest, "and its pictures come", f"(window.__emuserver.streamed()?.frames || 0) > {first} + 30", 30)

@@ -1694,6 +1694,8 @@ function takeBar() {
       if (activeRoom?.game) openRoomGame(activeRoom, activeRoom.game);
     } else if (does === "fullscreen") {
       applyAppSetting("fullscreen", !document.fullscreenElement);
+    } else if (does === "menu") {
+      if (!isPaused) setPaused(true);
     } else if (does.room) {
       sendRoom(does.room);
       if (does.room.type === "name") {

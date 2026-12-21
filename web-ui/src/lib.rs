@@ -81,6 +81,10 @@ struct WebState {
     bar_drawn: ((u32, u32), bool),
     /// When the games' art was given to the room's UI last.
     art_at: Option<forge_app::clock::Instant>,
+    /// The library as the games menu drew it last.
+    picker_pixels: Vec<u8>,
+    /// The last click in the games menu, for a double click.
+    picker_click: Option<(forge_app::clock::Instant, (f32, f32))>,
 }
 
 impl WebState {
@@ -320,6 +324,8 @@ pub extern "C" fn ef_init(width: u32, height: u32, scale: f32, touch: u32) {
             bar_does: Vec::new(),
             bar_drawn: ((0, 0), false),
             art_at: None,
+            picker_pixels: Vec::new(),
+            picker_click: None,
         });
     });
 }
@@ -1153,6 +1159,52 @@ pub extern "C" fn ef_room_heard(ptr: *const u8, len: usize) -> usize {
     })
 }
 
+/// The games menu has the library, as the home screen draws it, while it is open; what is
+/// launched there is the room's next game.
+fn sync_picker(st: &mut WebState) {
+    let open = st.bar.picker().is_some() || (st.bar.wants_art() && bar_shows(st));
+    if open && !st.front.home.picker_open() {
+        let ids: Vec<String> = st
+            .front
+            .home
+            .in_game()
+            .room()
+            .map(|room| room.games.iter().map(|(id, _)| id.clone()).collect())
+            .unwrap_or_default();
+        st.front.home.open_picker(&ids);
+    } else if !open && st.front.home.picker_open() {
+        st.front.home.close_picker();
+    }
+    let playing = st.front.home.in_game().room().map(|room| room.state.game.id.clone());
+    if let Some(game_id) = st.front.home.take_picked().filter(|id| Some(id) != playing.as_ref()) {
+        st.bar_does.push(frontend::room_ui::UiDoes::Room(forge_stream::room::ToRoom::ChangeGame { game_id }));
+        st.bar.close_games();
+        st.front.home.close_picker();
+    }
+    let _ = View::woken(&mut st.front.home);
+}
+
+/// Draws the library into the games menu's place of `pixels`, a picture of `size`.
+fn draw_picker(st: &mut WebState, pixels: &mut [u8], size: (u32, u32), area: frontend::draw::Rect) {
+    let (w, h) = (area.w.max(1.0) as u32, area.h.max(1.0) as u32);
+    let mut own = std::mem::take(&mut st.picker_pixels);
+    own.clear();
+    own.resize(w as usize * h as usize * 4, 0);
+    st.front.home.draw_picker(&mut own, (w, h));
+    let (x0, y0) = (area.x.max(0.0) as usize, area.y.max(0.0) as usize);
+    let stride = size.0 as usize * 4;
+    for row in 0..h as usize {
+        let y = y0 + row;
+        if y >= size.1 as usize {
+            break;
+        }
+        let from = &own[row * w as usize * 4..(row + 1) * w as usize * 4];
+        let n = from.len().min(stride.saturating_sub(x0 * 4));
+        pixels[y * stride + x0 * 4..y * stride + x0 * 4 + n].copy_from_slice(&from[..n]);
+    }
+    st.picker_pixels = own;
+}
+
 /// Whether the room shows over the game: one started for co-op, or one that others joined.
 fn bar_shows(st: &mut WebState) -> bool {
     st.front.home.in_game().room().is_some_and(|room| room.state.listed || room.state.members.len() > 1)
@@ -1169,15 +1221,17 @@ pub extern "C" fn ef_bar_draw(width: u32, height: u32, scale: f32) -> usize {
         if st.bar.wants_art() && st.art_at.is_none_or(|at| at.elapsed() >= std::time::Duration::from_millis(400)) {
             st.art_at = Some(forge_app::clock::Instant::now());
             if let Some(room) = st.front.home.in_game().room().cloned() {
-                let mut ids: Vec<String> = room.games.iter().map(|(id, _)| id.clone()).collect();
-                ids.push(room.state.game.id.clone());
-                let art = st.front.home.room_art(&ids);
+                let art = st.front.home.room_art(&[room.state.game.id.clone()]);
                 st.bar.set_art(art);
             }
         }
+        sync_picker(st);
+        let home_moves = st.front.home.picker_open()
+            && (View::changed(&st.front.home)
+                || View::next(&st.front.home).is_some_and(|at| at <= forge_app::clock::Instant::now()));
         let ((dw, dh), was) = st.bar_drawn;
         let same = (dw, dh) == (width, height) && was == shows;
-        if same && (!shows || !st.bar.changed()) {
+        if same && (!shows || (!st.bar.changed() && !home_moves)) {
             return 0;
         }
         st.bar_drawn = ((width, height), shows);
@@ -1186,8 +1240,13 @@ pub extern "C" fn ef_bar_draw(width: u32, height: u32, scale: f32) -> usize {
         pixels.resize((width * height * 4) as usize, 0);
         if shows && let Some(room) = st.front.home.in_game().room().cloned() {
             let theme = st.front.home.active_theme();
-            let mut canvas = Canvas::new(&mut pixels, (width, height));
-            st.bar.draw(&mut canvas, &theme, &room);
+            {
+                let mut canvas = Canvas::new(&mut pixels, (width, height));
+                st.bar.draw(&mut canvas, &theme, &room);
+            }
+            if let Some(area) = st.bar.picker() {
+                draw_picker(st, &mut pixels, (width, height), area);
+            }
         }
         st.out_buf = pixels;
         st.out_buf.len()
@@ -1209,6 +1268,25 @@ pub extern "C" fn ef_bar_pointer(x: f32, y: f32, kind: u32) -> u32 {
             2 => Pointer::Up,
             _ => Pointer::Move,
         };
+        if let Some(area) = st.bar.picker().filter(|r| r.contains((x, y))) {
+            let local = (f64::from(x - area.x), f64::from(y - area.y));
+            match what {
+                Pointer::Move => {
+                    let _ = View::hover(&mut st.front.home, Some(local));
+                }
+                Pointer::Down => {
+                    let now = forge_app::clock::Instant::now();
+                    let double = st.picker_click.is_some_and(|(when, was)| {
+                        now.duration_since(when) < Duration::from_millis(400) && (was.0 - x).hypot(was.1 - y) < 6.0
+                    });
+                    st.picker_click = Some((now, (x, y)));
+                    let how = if double { Point::DoubleClick } else { Point::Click };
+                    let _ = View::point(&mut st.front.home, local, how);
+                }
+                Pointer::Up => {}
+            }
+            return 1;
+        }
         let (taken, does) = st.bar.pointer((x, y), what, &room);
         st.bar_does.extend(does);
         u32::from(taken)
@@ -1218,7 +1296,13 @@ pub extern "C" fn ef_bar_pointer(x: f32, y: f32, kind: u32) -> u32 {
 /// The wheel at a point of the page, by lines (down is positive): whether the room's UI took it.
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_bar_wheel(x: f32, y: f32, lines: f32) -> u32 {
-    with_state(|st| u32::from(bar_shows(st) && st.bar.wheel((x, y), lines)))
+    with_state(|st| {
+        if st.bar.in_picker((x, y)) {
+            let _ = View::scroll(&mut st.front.home, f64::from(lines) * 48.0);
+            return 1;
+        }
+        u32::from(bar_shows(st) && st.bar.wheel((x, y), lines))
+    })
 }
 
 /// The page's pixels at its bottom that the room's bar takes from the game.
@@ -1284,6 +1368,8 @@ pub extern "C" fn ef_bar_state() -> u32 {
     with_state(|st| {
         if !bar_shows(st) {
             0
+        } else if st.front.home.picker_open() {
+            if View::typing(&st.front.home) { 2 } else { 1 }
         } else if st.bar.typing() {
             2
         } else {
@@ -1297,6 +1383,10 @@ pub extern "C" fn ef_bar_state() -> u32 {
 pub extern "C" fn ef_bar_text(ptr: *const u8, len: usize) {
     let typed = read_str(ptr, len).to_owned();
     with_state(|st| {
+        if st.front.home.picker_open() && View::typing(&st.front.home) {
+            let _ = View::text(&mut st.front.home, &typed);
+            return;
+        }
         let does = st.bar.text(&typed);
         st.bar_does.extend(does);
     });
@@ -1307,6 +1397,10 @@ pub extern "C" fn ef_bar_text(ptr: *const u8, len: usize) {
 pub extern "C" fn ef_bar_press(code: u32) {
     let Some(button) = btn_from_code(code) else { return };
     with_state(|st| {
+        if st.front.home.picker_open() && button != Button::Start {
+            let _ = View::press(&mut st.front.home, button);
+            return;
+        }
         let Some(room) = st.front.home.in_game().room().cloned() else { return };
         let does = st.bar.press(button, &room);
         st.bar_does.extend(does);
@@ -1331,6 +1425,7 @@ pub extern "C" fn ef_bar_take() -> usize {
                 UiDoes::Mute(off) => serde_json::json!({ "mute": off }),
                 UiDoes::Reload => serde_json::json!("reload"),
                 UiDoes::Fullscreen => serde_json::json!("fullscreen"),
+                UiDoes::Menu => serde_json::json!("menu"),
             })
             .collect();
         st.out_buf = serde_json::to_vec(&does).unwrap_or_default();

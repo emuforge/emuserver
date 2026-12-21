@@ -61,9 +61,11 @@ profile of the server sees in its list of live rooms. A co-op room has its **bar
 collaboration room, in the theme you chose, the same in the browser and in the app. The game is fitted above it. From
 the left:
 
-- **Games**, for the host: a menu of the library with a search. A game chosen there starts in place of the one that
-  plays, which is closed; everyone stays in the room and keeps their controllers.
-- **People**: who is in the room, who runs it, who plays and who watches, and the controllers each holds.
+- **Games**, for the host: the game that plays in a header as the pause menu shows it, and under it the front end's
+  own landing, in its style, with the library's games that the server has. A game chosen there starts in place of
+  the one that plays, which is closed; everyone stays in the room and keeps their controllers.
+- **People**: who is in the room, who runs it, who plays and who watches, and the controllers each holds. Under it,
+  **Menu** opens the game's own menu, for someone with a mouse.
 - The stream's **volume**, its sound off, the stream opened again, and the whole screen.
 - The **controllers** no one holds, for the host, who drags one onto someone's tile to give it to them, or back into the
   box to free it. Someone who comes to play is given the next free one. Your controllers drive the ones you hold, in
