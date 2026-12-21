@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""Plays a room with the native app as its host and a browser as its guest: the app starts Co-op on a
+server of its own, a page with no profile comes in by the link to play, the app's own menu shows them
+in a seat, and the app changes the game from that menu while the guest stays.
+
+    tools/app-coop-check.py --app PATH/emuforge --roms FOLDER --cores FOLDER [--shots FOLDER]
+
+The app runs headless (`--agent`) with a temporary data folder that is paired with the server. As
+tools/stream-check.py otherwise; the folder of games needs two games of a system whose core is there.
+"""
+
+import argparse
+import json
+import pathlib
+import queue
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.request
+
+from playwright.sync_api import sync_playwright
+
+stream_check = __import__("stream-check")
+wait = stream_check.wait
+
+
+class App:
+    """The native app, driven over its agent interface."""
+
+    def __init__(self, exe, data):
+        self.process = subprocess.Popen([exe, "--data-dir", data, "--agent"], stdin=subprocess.PIPE,
+                                        stdout=subprocess.PIPE, stderr=open(f"{data}/stderr.log", "w"),
+                                        text=True, bufsize=1)
+        self.lines = queue.Queue()
+        threading.Thread(target=lambda: [self.lines.put(l) for l in self.process.stdout], daemon=True).start()
+        self.lines.get(timeout=30)
+
+    def cmd(self, **command):
+        self.process.stdin.write(json.dumps(command) + "\n")
+        self.process.stdin.flush()
+        return json.loads(self.lines.get(timeout=60))
+
+    def texts(self):
+        self.cmd(cmd="settle")
+        return [t.get("text") for t in self.cmd(cmd="snapshot", include_text=True)["ok"].get("texts", [])]
+
+    def press(self, label):
+        self.cmd(cmd="settle")
+        snap = self.cmd(cmd="snapshot", include_text=True)["ok"]
+        found = [e for e in snap["elements"] if e.get("label") == label]
+        if found:
+            return self.cmd(cmd="click_ref", ref=found[0]["id"])
+        rects = [t for t in snap.get("texts", []) if t.get("text") == label]
+        assert rects, f"the app has no {label!r}: {[t.get('text') for t in snap.get('texts', [])]}"
+        x, y, w, h = rects[0]["rect"]
+        return self.cmd(cmd="click", x=x + w / 2, y=y + h / 2)
+
+    def until(self, what, check, seconds=30):
+        end = time.time() + seconds
+        while time.time() < end:
+            self.cmd(cmd="tick")
+            if found := check():
+                print("ok  ", what)
+                return found
+            time.sleep(0.25)
+        raise AssertionError(f"it did not happen: {what}: {self.texts()}")
+
+    def quit(self):
+        try:
+            self.cmd(cmd="quit")
+        except Exception:
+            pass
+        self.process.terminate()
+
+
+def main():
+    args = argparse.ArgumentParser(description=__doc__)
+    args.add_argument("--app", required=True)
+    args.add_argument("--roms", required=True)
+    args.add_argument("--cores", required=True)
+    args.add_argument("--shots", help="a folder for screenshots")
+    args.add_argument("--chromium", default=shutil.which("chromium") or shutil.which("google-chrome"))
+    args = args.parse_args()
+    server, data, url = stream_check.start_server(args.roms, args.cores)
+    root = pathlib.Path(data.name, "root_key").read_text().strip()
+    app_data = tempfile.TemporaryDirectory(prefix="emuforge-app-")
+    pathlib.Path(app_data.name, "settings.txt").write_text(
+        f"server = check|Check|{url}|Admin|{root}\nactive_server = check\n")
+    app = App(args.app, app_data.name)
+    shot = lambda name: args.shots and str(pathlib.Path(args.shots, name))
+    try:
+        app.until("the app offers Co-op from the server", lambda: "Co-op" in app.texts(), 60)
+        app.press("Co-op")
+        app.until("the app plays the game from the server",
+                  lambda: "ok" in app.cmd(cmd="step_frames", frames=1))
+        with sync_playwright() as play:
+            browser = play.chromium.launch(executable_path=args.chromium, args=stream_check.GPU,
+                                           ignore_default_args=["--use-angle=swiftshader-webgl"])
+            admin = stream_check.open_page(browser, url, root)
+            room = admin.evaluate("fetch('/api/rooms').then(r => r.json()).then(l => l[0].id)")
+            links = admin.evaluate(f"fetch('/api/rooms/{room}').then(r => r.json()).then(r => r.links)")
+            guest = browser.new_context(viewport={"width": 1280, "height": 800}).new_page()
+            guest.add_init_script("navigator.getGamepads = () => []")
+            guest.errors = []
+            guest.on("pageerror", lambda e: guest.errors.append(str(e)))
+            guest.goto(f"{url}/#room={room}&invite={links['play']}")
+            wait(guest, "a browser guest comes in by the link and sees the game",
+                 "window.__emuserver.streamed()?.picture", 30)
+            app.cmd(cmd="open_game_menu")
+            app.press("Room")
+            app.until("the app's Room page has the guest in the second seat",
+                      lambda: app.texts().count("Open") == 2 and "Guest 2" in app.texts())
+            if args.shots:
+                app.cmd(cmd="render_png", path=shot("app-room.png"), annotate=False)
+            app.press("Change Game")
+            app.press("Lunch Break")
+            wait(guest, "the app's change of game reaches the guest", "window.__emuserver.room()?.generation === 2", 40)
+            first = guest.evaluate("window.__emuserver.streamed()?.frames || 0")
+            wait(guest, "and its pictures come", f"(window.__emuserver.streamed()?.frames || 0) > {first} + 30", 30)
+            app.cmd(cmd="close_game_menu")
+            log = pathlib.Path(app_data.name, "stderr.log")
+            # Headless, the app's game runs only as far as it is stepped.
+            app.until("the app plays the next game", lambda: app.cmd(cmd="step_frames", frames=2) and
+                      "the room plays Lunch Break" in log.read_text())
+            for _ in range(20):
+                app.cmd(cmd="step_frames", frames=6)
+                time.sleep(0.1)
+            time.sleep(2)
+            if args.shots:
+                app.cmd(cmd="render_png", path=shot("app-next-game.png"), annotate=False)
+                guest.screenshot(path=shot("guest-of-app.png"))
+            assert not guest.errors, guest.errors
+            print("ok   nothing failed on the page")
+            browser.close()
+    finally:
+        app.quit()
+        server.terminate()
+        server.wait()
+        data.cleanup()
+        app_data.cleanup()
+
+
+if __name__ == "__main__":
+    main()

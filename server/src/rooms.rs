@@ -126,6 +126,12 @@ impl Room {
         }
     }
 
+    /// Its links' tokens, for its host.
+    #[must_use]
+    pub fn links(&self) -> Links {
+        Links { play: self.play.clone(), watch: self.watch.clone() }
+    }
+
     /// Whether every profile of the server may come in, as a player.
     #[must_use]
     pub fn listed(&self) -> bool {

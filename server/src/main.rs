@@ -1600,9 +1600,9 @@ struct RoomOpenReq {
     use_cpu: Option<bool>,
 }
 
-/// What a room's host is told of it: the room, and the stream that it plays now.
+/// What a room's host is told of it: the room, the stream that it plays now, and its links' tokens.
 fn room_reply(room: &rooms::Room) -> serde_json::Value {
-    serde_json::json!({ "room": room.id, "stream": room.stream() })
+    serde_json::json!({ "room": room.id, "stream": room.stream(), "links": room.links() })
 }
 
 /// `POST /api/rooms`: starts a game on the server, in a room that the caller hosts.
