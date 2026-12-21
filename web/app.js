@@ -1851,16 +1851,51 @@ function takeBar() {
 }
 
 // A line of chat from someone else: SealSkin's short beep.
+// The chime of a chat line has a context of its own until the game's sound has one, so that it is
+// heard before the game makes a sound, and in a room whose game is muted.
+let chimeCtx = null;
+
+function chimeContext() {
+  if (audioCtx && audioCtx.state !== "closed") return audioCtx;
+  if (!chimeCtx || chimeCtx.state === "closed") {
+    try {
+      chimeCtx = new AudioContext();
+    } catch {
+      return null;
+    }
+  }
+  return chimeCtx;
+}
+
+// A browser lets a page sound only after a press or a key: in a room, the first one lets the chime.
+for (const type of ["pointerdown", "keydown"]) {
+  window.addEventListener(type, () => {
+    if (!activeRoom) return;
+    const ctx = chimeContext();
+    if (ctx?.state === "suspended") ctx.resume().catch(() => {});
+  }, true);
+}
+
+// Two soft notes, rising, as a chat app's: each fades in and out, so neither clicks.
 function chatBeep() {
-  if (!audioCtx) return;
-  const osc = audioCtx.createOscillator();
-  const gain = audioCtx.createGain();
-  osc.type = "sine";
-  osc.frequency.value = 880;
-  gain.gain.value = 0.1;
-  osc.connect(gain).connect(audioCtx.destination);
-  osc.start();
-  osc.stop(audioCtx.currentTime + 0.1);
+  const ctx = chimeContext();
+  if (!ctx) return;
+  if (ctx.state === "suspended") ctx.resume().catch(() => {});
+  const start = ctx.currentTime + 0.01;
+  for (const [freq, after] of [[880, 0], [1318.51, 0.075]]) {
+    const at = start + after;
+    const osc = ctx.createOscillator();
+    const env = ctx.createGain();
+    osc.type = "sine";
+    osc.frequency.value = freq;
+    env.gain.value = 0;
+    env.gain.setValueAtTime(0, at);
+    env.gain.linearRampToValueAtTime(0.14, at + 0.008);
+    env.gain.exponentialRampToValueAtTime(0.0001, at + 0.18);
+    osc.connect(env).connect(ctx.destination);
+    osc.start(at);
+    osc.stop(at + 0.2);
+  }
 }
 
 // The pointer on the room's UI is its own: a press there is not the game's.
