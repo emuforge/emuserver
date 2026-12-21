@@ -1162,7 +1162,7 @@ pub extern "C" fn ef_room_heard(ptr: *const u8, len: usize) -> usize {
 /// The games menu has the library, as the home screen draws it, while it is open; what is
 /// launched there is the room's next game.
 fn sync_picker(st: &mut WebState) {
-    let open = st.bar.picker().is_some() || (st.bar.wants_art() && bar_shows(st));
+    let open = bar_shows(st) && (st.bar.picker().is_some() || st.bar.wants_art());
     if open && !st.front.home.picker_open() {
         let ids: Vec<String> = st
             .front
@@ -1181,7 +1181,11 @@ fn sync_picker(st: &mut WebState) {
         st.bar.close_games();
         st.front.home.close_picker();
     }
-    let _ = View::woken(&mut st.front.home);
+    // The front end's own work goes on while its library is in the menu: the server's list and
+    // its pictures come as they do on the home screen.
+    if st.front.home.picker_open() {
+        let _ = st.front.woken();
+    }
 }
 
 /// Draws the library into the games menu's place of `pixels`, a picture of `size`.
@@ -1446,6 +1450,8 @@ pub extern "C" fn ef_room_left() {
     with_state(|st| {
         st.front.home.in_game().set_room(None);
         st.front.home.set_room_theme(None);
+        st.front.home.close_picker();
+        st.bar.close_games();
     });
 }
 
