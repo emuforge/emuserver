@@ -5,7 +5,9 @@ light, with the games of emuforge/homebrew. Run for each stable release, so that
     tools/capture-showcase.py --homebrew ../homebrew --cores FOLDER [--tarball FILE]
 
 writes WebP pictures and manifest.json into --out. It needs the server and the page (tools/package.sh),
-cores for browsers (<id>.wasm), and what tools/window.py names.
+cores for browsers (<id>.wasm), and what tools/window.py names. With --stream it also takes a game streamed
+from the server with its stats overlay, which needs what streaming needs (`EMUSERVER_SESSION_BIN`,
+`EMUSERVER_NATIVE_CORES_DIR` with gbaemu's library, `EMUSERVER_SELKIES_WEB_DIR`) and a GPU to encode on.
 """
 import argparse
 import json
@@ -127,6 +129,22 @@ def menu(s):
     s.key("ArrowDown", 500)
 
 
+def streaming(s):
+    """Apotris streamed from the server, its stats overlay detailed (F3 twice), from a fresh library."""
+    s.leave()
+    s.page.reload()
+    s.page.wait_for_function("window.__emuserver?.connected()", timeout=60_000)
+    s.wait(3000)
+    s.click("GBA")
+    s.wait(1500)
+    s.click("apotris")
+    s.wait(1500)
+    s.click("Stream")
+    s.wait(15000)
+    s.key("F3", 800)
+    s.key("F3", 4000)
+
+
 def states(s):
     s.click("Save States")
     s.key("Enter", 1500)
@@ -242,6 +260,11 @@ SCENES = [
 ]
 
 
+STREAMING = ("streaming", "Streamed from the server",
+             "Selkies sends the picture, encoded on the server's GPU without a copy, at your screen's size.",
+             streaming)
+
+
 def take(args, out, gpu, dark):
     """All scenes in one mode, with a server and a browser of their own."""
     mode = "dark" if dark else "light"
@@ -256,7 +279,7 @@ def take(args, out, gpu, dark):
             played(server)
             scene = Scene(server, home, https, dark, gpu)
             scene.sign_in()
-            for name, _, _, do in SCENES:
+            for name, _, _, do in [*SCENES, *([STREAMING] if args.stream else [])]:
                 do(scene)
                 png = pathlib.Path(tmp, "shot.png")
                 scene.window.picture(png)
@@ -284,6 +307,7 @@ def main():
     args.add_argument("--app", help="the emuforge app's program, for a picture of it with this server")
     args.add_argument("--only", help="up to this scene, for trying one out")
     args.add_argument("--software", action="store_true", help="draw on the CPU what a GPU would draw")
+    args.add_argument("--stream", action="store_true", help="also a game streamed from the server")
     args = args.parse_args()
     out = pathlib.Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -299,7 +323,7 @@ def main():
         raise SystemExit("not all pictures were taken")
     shots = [{"id": name, "title": title, "caption": caption, "kind": "desktop", "dark": f"{name}-dark.webp",
               "light": f"{name}-light.webp", "width": SIZE[0], "height": SIZE[1]}
-             for name, title, caption, _ in SCENES if (out / f"{name}-light.webp").exists()]
+             for name, title, caption, _ in [*SCENES, STREAMING] if (out / f"{name}-light.webp").exists()]
     if (out / "phone-light.webp").exists():
         shots.append({"id": "phone", "title": "The app, with the same server",
                       "caption": "The same library and the same saves, with native emulators.", "kind": "mobile",

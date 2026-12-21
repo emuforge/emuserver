@@ -3,6 +3,11 @@
 Choose a game and press **Play**. The emulator comes once, is kept by the browser, and runs there. The server only
 sends files.
 
+**Stream** runs the game on the server instead, and sends its picture and sound: for a console no browser can run
+(Xbox, N64), or a device too small for one. A console that only streams shows **Stream** where **Play** would be.
+[How games stream from the server](streaming.md) says how it works and what it needs. A streamed game has the same menu,
+with its **Streaming** settings first.
+
 ![A game in the page](pictures/playing-dark.webp)
 
 ## Gamepads, keys and touch

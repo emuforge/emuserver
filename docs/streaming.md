@@ -1,0 +1,68 @@
+# How games stream from the server
+
+A game can run in your browser, or on the server with its picture and sound streamed to you. **Play** runs it in the
+browser. **Stream** runs it on the server: the browser only shows a video and sends your buttons. That is how a phone,
+an old laptop or a TV plays an Xbox or an N64 game, which no browser can run itself.
+
+The streaming itself is [Selkies](https://selkies.io/), open-source low-latency streaming, built into the server as a
+library. emuserver hands it each frame and each run of sound from the emulator, and Selkies encodes, sends, and shows
+them, with its own web player in the page.
+
+![A streamed game with the stats overlay](pictures/streaming-dark.webp)
+
+## What a frame goes through
+
+1. **The emulator.** Each stream runs in a process of its own, `emuserver-session`, with the same emulator the app
+   uses (its `forge-c` library, downloaded from the hub like the browser's). The server starts it, and talks to it
+   over a private socket.
+2. **The GPU, without a copy.** A 3D emulator (Xbox, N64, PlayStation, DS) draws on the GPU, and hands the frame to
+   Selkies where it lies, as a Linux dmabuf. A 2D emulator draws its frame in memory; it is uploaded to the GPU once, at
+   the emulator's own size, and the GPU draws it at the stream's size, as a desktop draws a window. Either way the
+   picture is scaled on the GPU and never read back.
+3. **The encoder.** The GPU's own video encoder (VA-API on Intel and AMD, NVENC on NVIDIA) encodes the frame in
+   place: H.264 by default, H.265, VP9 or AV1 if you choose. A server with no GPU encodes on its CPU with the same
+   settings, which costs a lot more of it.
+4. **The browser.** Selkies sends the frames and the Opus sound over the page's own connection, and its player shows
+   them. Your buttons, the stick and the menu go back over a second socket to the emulator.
+
+A frame that is the same as the one before is not sent again. A paused game or a still screen is sharpened for a moment
+and then costs nothing.
+
+## Settings that set themselves
+
+Every setting is in the menu over a streamed game, under **Streaming**, and each starts on **Auto**:
+
+- **Stream scaling** draws the game at the size it takes on your screen, the way the app draws it in a window. The page
+  tells the server the game's size on your screen in real pixels, after the **Video** settings (the shape of the
+  picture, whole steps), and the server draws exactly that, with sharp pixels: whole steps stay hard-edged, and only
+  what is left over is smoothed. Resize the window and the stream follows. A screen finer than twice its CSS size counts
+  as twice, and the stream is at most 1440 rows, so a phone or a 4K screen gets what it can show. A 3D game whose
+  render scale already reaches that size is sent as it is drawn. A console's own overscan crop is included. Off and 2x
+  to 4x are there too.
+- **Video bitrate** follows the stream's size, frame rate and codec: about a tenth of a bit for each pixel of each frame
+  in H.264, less in the newer codecs, from 6 to 40 Mbps. 1440 by 1080 at 60 frames is about 9.5 Mbps.
+- **Encoder**, **rate control**, **full color** and **CPU encoding** are Selkies' own.
+
+The line under **Stream scaling** says what the stream runs at, for example `256x224 to 1440x1080 for this screen, 9.5 Mbps`,
+and the server's log says the same each time it changes.
+
+**Stats overlay** (`F3`, or Select and Down on a gamepad) shows the stream's frame rate, latency, bitrate and frame times
+over the game: compact, detailed, or off.
+
+## What it needs
+
+- **A GPU for the best of it.** Give the container `/dev/dri` (Intel and AMD) or the NVIDIA runtime ([Install](install.md#a-gpu-for-streaming)).
+  Without one, streams are encoded on the CPU.
+- **The emulator's library for the server.** emuserver downloads it from the hub with the browser's emulators, for each
+  console of your library.
+- **A connection.** A stream at 1080 rows takes about 10 Mbps.
+
+**Powered by Selkies**, at the bottom of the Streaming settings, opens [selkies.io](https://selkies.io/).
+
+## In the code
+
+- `session/`: `emuserver-session`, one emulator and one Selkies stream. `runner.rs` runs the emulator, sizes each frame
+  (`forge_app::stream`, the one rule for sizes and bitrates), and says how much of it changed.
+- `server/src/streams.rs`: starts and ends sessions, and passes the page's sockets to them after signing in.
+- `web/stream-client.js`: shows Selkies' player in the page and sends the game's size on the screen.
+- Selkies' side is `ws::app` in the `selkies` crate, and `AppPipeline` in pixelflux ([its documentation](https://github.com/selkies-project/selkies/blob/main/docs/embedding.md)).

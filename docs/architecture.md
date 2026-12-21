@@ -37,7 +37,11 @@ server/            the program
   src/admin.rs       folders, profiles, keys
   src/auth.rs        signing in
   src/web.rs         the page's own files
+  src/streams.rs     streamed games: their sessions, and the sockets passed to them
   tests/             the server over HTTP, and the app's client against it
+session/           emuserver-session: one streamed game, an emulator and a Selkies stream
+  src/runner.rs      the emulator, each frame's size and damage, its sound
+  src/game_ws.rs     the game's socket: buttons, the menu, the size on the screen
 web-ui/            the app as WebAssembly
   src/lib.rs         the functions that a page calls
   src/game.rs        the game in the worker, as the app's menu sees it
@@ -49,14 +53,16 @@ web/               the page
   picture-worker.js  unpacks covers and banners
   audio-worklet.js   plays the sound
   cache.js           what the browser keeps
+  stream-client.js   a streamed game: Selkies' player in the page
 root/              the container's services
 tools/             building, packing, checks, the pictures and the demo
 docs/              this documentation
 ```
 
 From the frontend it uses `library`, `identify` and `games` (what is there), `meta` (looking up), `remote` (the form in which server and app talk about games and
-saves) and, for the page, all of the screens. From forge it uses `forge-app` (settings, controls, menus, drawing), `forge-disc` (discs) and `forge-wasm` (cores in
-browsers).
+saves) and, for the page, all of the screens. From forge it uses `forge-app` (settings, controls, menus, drawing, and `stream`, the sizes and bitrates of a
+stream), `forge-disc` (discs), `forge-wasm` (cores in browsers) and `forge-c` (the cores a session runs). Streaming is [Selkies](https://selkies.io/): the
+session links its `selkies`, `pixelflux` and `pcmflux` crates ([How games stream from the server](streaming.md)).
 
 ## What the server keeps
 

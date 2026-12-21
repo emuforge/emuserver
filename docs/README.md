@@ -22,6 +22,9 @@ server behind it. Then [install it](install.md).
 **Playing**
 
 - 20 of emuforge's emulators in the browser, with nothing to install, and all 22 in the app.
+- **Stream** a game from the server, for what a device cannot run: Xbox and N64 on a phone. The server's GPU draws
+  and encodes it without a copy, and every setting sets itself to your screen ([how](streaming.md)). Streaming is
+  [Selkies](https://selkies.io/).
 - Discs are read as they are needed, and start at once ([how](discs.md)).
 - The same menu as in the app: volume, picture, controls, save slots and the emulator's own settings, for each game
   or for a console.

@@ -15,6 +15,7 @@
 
 - [Why it can do this](why.md)
 - [The page is the app](page.md)
+- [How games stream from the server](streaming.md)
 - [How discs are streamed](discs.md)
 - [How things stay in sync](sync.md)
 - [Architecture](architecture.md)

@@ -3,7 +3,9 @@
 ## What you need
 
 - A computer that runs Docker or another container engine, x86-64 or arm64. The server itself has little to do: it
-  lists games and sends files, and the emulators run where you play.
+  lists games and sends files, and the emulators run where you play, unless you [stream](streaming.md) a game from it.
+- For streaming, a GPU with a video encoder is best: Intel or AMD (VA-API) or NVIDIA (NVENC). Without one, the CPU
+  encodes.
 - Your own games in folders ([which names](games.md)).
 - A folder for what it keeps: a few hundred megabytes for emulators and pictures, and your saves.
 
@@ -101,6 +103,31 @@ docker compose pull emuserver && docker compose up -d emuserver
 Everything that is yours is in `/config` and stays. The emulators are newer by themselves
 ([the emulators](cores.md)), so an update of the container is for the server and its page.
 
+## A GPU for streaming
+
+A [streamed](streaming.md) game runs and is encoded on the server. Give the container the GPU:
+
+- **Intel and AMD:** add the render node, and a group that may open it (`getent group render` says its number).
+
+  ```yaml
+      devices:
+        - /dev/dri:/dev/dri
+      group_add:
+        - "993"
+  ```
+
+- **NVIDIA:** the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/), and
+
+  ```yaml
+      runtime: nvidia
+      environment:
+        - NVIDIA_VISIBLE_DEVICES=all
+        - NVIDIA_DRIVER_CAPABILITIES=all
+  ```
+
+With `docker run`, that is `--device /dev/dri:/dev/dri --group-add 993`, or `--runtime nvidia` with the same two
+variables. A server with no GPU streams too, encoded on its CPU; a cheap VPS handles a 2D console at a modest size.
+
 ## What to back up
 
 `/config`. It has the saves of everybody, the profiles and keys, your own names and pictures, and the settings. What
@@ -115,5 +142,6 @@ databases are written to while it runs.
 | `TZ` | The time zone. |
 | `EMUSERVER_PUBLIC_URL` | The address that keys and QR codes are for. Without it, it is the one that you opened. |
 | `EMUSERVER_CORE_DOWNLOADS` | `off`: no emulators are downloaded, and those in `/config/own-cores` are used. |
+| `EMUSERVER_STREAM_CPU` | `true`: streams are encoded on the CPU even where there is a GPU. |
 
 Each can be read from a file too: `FILE__EMUSERVER_PUBLIC_URL=/run/secrets/address`.

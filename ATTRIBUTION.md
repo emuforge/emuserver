@@ -1,0 +1,18 @@
+# Credits
+
+emuserver is under the [MPL-2.0](COPYING). It is built from:
+
+- **[Selkies](https://selkies.io/)** ([selkies-project/selkies](https://github.com/selkies-project/selkies),
+  MPL-2.0), by the **Selkies project** and its contributors: every streamed game goes through it. Its `selkies`,
+  `pixelflux` and `pcmflux` crates encode and send the picture and the sound, and its web player
+  (`selkies-web-core`) shows them in the page. The Selkies logo is the project's own.
+- **x264** (GPL-2.0-or-later), by **VideoLAN** and the x264 developers, and **x265** (GPL-2.0-or-later), by
+  **MulticoreWare**, are linked into `emuserver-session` for software H.264 and H.265, as Selkies' default build has
+  them. That program, as built and shipped in the container, is therefore under the GPL-2.0-or-later as a whole; the
+  rest of emuserver is not linked with them. Selkies' own [licensing page](https://github.com/selkies-project/selkies/blob/main/docs/licensing.md)
+  lists every library of that build with its licence.
+- **[forge](https://github.com/emuforge/forge)** and the
+  **[emuforge front end](https://github.com/emuforge/frontend)** (each with its own credits), and emuforge's
+  emulators, each with its own `ATTRIBUTION.md`.
+- **[LinuxServer.io](https://linuxserver.io)**: the container's base image.
+- The Rust crates it is built with are listed, with their licences, by `cargo tree` and `Cargo.lock`.

@@ -52,6 +52,24 @@ curl -k -H "Authorization: Bearer $KEY" https://yourhost:8443/api/games
 
 "Auth" says who may ask: everybody (`public`), who is signed in (`auth`), or only the admin (`admin`).
 
+## Streams
+
+A [streamed game](streaming.md) has these, each behind the same sign-in. `{id}` is the stream's.
+
+| Method | Path | Auth | Notes |
+|---|---|---|---|
+| `GET` | `/api/streams/capabilities` | auth | Whether this server streams, and which consoles. |
+| `GET` | `/api/streams` | auth | The streams that this person may see. |
+| `POST` | `/api/streams` | auth | Starts one: the game, and the Streaming settings it starts with. |
+| `PATCH` | `/api/streams/{id}` | auth | Changes whether others see it. |
+| `DELETE` | `/api/streams/{id}` | auth | Ends it; its save goes back to the server first. |
+| `POST` | `/api/streams/{id}/invite` | auth | A link for someone else to join. |
+| `POST` | `/api/streams/{id}/save` | auth | Keeps the game's save now. |
+| `POST` | `/api/streams/{id}/state/save`, `/state/load` | auth | A savestate in a slot, the same slots as in a browser or the app. |
+| `GET` | `/api/streams/{id}/ws` | auth | Selkies' WebSocket: the video, the sound and its settings. |
+| `GET` | `/api/streams/{id}/game` | auth | The game's WebSocket: buttons, the menu, the size on the screen (`view`), stream scaling and bitrate, and what the stream runs at (`shape`). |
+| `GET` | `/api/streams/{id}/view/` | auth | Selkies' player, in the page's frame. |
+
 ## Events
 
 `GET /api/events` stays open and sends server-sent events:

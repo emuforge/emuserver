@@ -61,6 +61,18 @@ certificate and asks if you accept it.
 [many more](https://github.com/emuforge/frontend/blob/main/docs/library.md). A disc can have a folder
 of its own in there. The games are only read, and `:ro` makes sure of it.
 
+### Streaming games from the server
+
+**Stream** runs a game on the server and sends its picture and sound, for what a device cannot run itself
+(Xbox and N64 on a phone). It is [Selkies](https://selkies.io/), built in: the server's GPU draws and encodes
+each frame without a copy, and every stream setting follows your screen by itself
+([how](docs/streaming.md)). Give the container the GPU for it:
+
+* Intel and AMD: `--device /dev/dri:/dev/dri` and `--group-add` the number of the `render` group.
+* NVIDIA: `--runtime nvidia -e NVIDIA_VISIBLE_DEVICES=all -e NVIDIA_DRIVER_CAPABILITIES=all`.
+
+Without a GPU, streams are encoded on the CPU.
+
 ### Your own certificate
 
 Put it in place of the one in `/config/ssl`, as `cert.pem` (with its chain) and `cert.key`. It is used
@@ -219,4 +231,5 @@ how to test them. [docs/architecture.md](docs/architecture.md) says how it works
 [docs/releases.md](docs/releases.md) what is new.
 
 emuserver is under the [MPL-2.0](COPYING). Its container is based on an image of
-[LinuxServer.io](https://linuxserver.io).
+[LinuxServer.io](https://linuxserver.io), and its streaming is [Selkies](https://selkies.io/).
+[ATTRIBUTION.md](ATTRIBUTION.md) names what it is built from.
