@@ -1679,6 +1679,52 @@ async fn api_end_room(State(state): State<Arc<AppState>>, headers: HeaderMap, Ax
     }
 }
 
+/// `GET /api/rooms/{id}/state`: the state of the room's game as it is now, for its host, as bytes.
+async fn api_room_state(State(state): State<Arc<AppState>>, headers: HeaderMap, AxumPath(id): AxumPath<String>) -> Response {
+    let room = match hosted_room(&state, &headers, &id) {
+        Ok(room) => room,
+        Err(resp) => return resp,
+    };
+    let stream = room.stream();
+    match state.streams.save_state_bytes(&stream.id, &stream.host_profile_id, true, 0).await {
+        Ok((.., bytes)) => ([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response(),
+        Err((code, msg)) => (
+            StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY),
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+    }
+}
+
+/// `PUT /api/rooms/{id}/state`: the room's game goes on from these bytes of a state, for its host.
+async fn api_room_load_state(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    body: Bytes,
+) -> Response {
+    let room = match hosted_room(&state, &headers, &id) {
+        Ok(room) => room,
+        Err(resp) => return resp,
+    };
+    let stream = room.stream();
+    let name = auth::random_hex(8).unwrap_or_else(|_| "state".into());
+    let path = state.data_dir.join("run").join(format!("state-in-{name}.state"));
+    if let Err(e) = std::fs::write(&path, &body) {
+        return failed(e.to_string());
+    }
+    let loaded = state.streams.load_state_file(&stream.id, &stream.host_profile_id, true, &path).await;
+    let _ = std::fs::remove_file(&path);
+    match loaded {
+        Ok(_) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err((code, msg)) => (
+            StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY),
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+    }
+}
+
 #[derive(Deserialize)]
 struct RoomJoinQuery {
     invite: Option<String>,
@@ -2280,6 +2326,7 @@ async fn main() {
         .route("/api/rooms", get(api_list_rooms).post(api_open_room))
         .route("/api/rooms/{id}", get(api_room).delete(api_end_room))
         .route("/api/rooms/{id}/ws", get(api_room_ws))
+        .route("/api/rooms/{id}/state", get(api_room_state).put(api_room_load_state))
         .route("/api/rooms/{id}/media", get(api_room_media))
         .route("/api/rooms/{id}/game", get(api_room_game))
         .route("/api/settings", get(api_get_settings).put(api_put_settings))

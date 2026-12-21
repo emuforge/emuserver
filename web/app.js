@@ -1461,6 +1461,9 @@ async function executeHotkey(action) {
     case "fullscreen":
       applyAppSetting("fullscreen", !document.fullscreenElement);
       break;
+    case "coop_bar":
+      if (activeRoom && ui) ui.ef_bar_toggle();
+      break;
     case "stats_overlay":
       if (activeStream && ui) {
         const len = ui.ef_cycle_stream_stats();
@@ -1532,7 +1535,12 @@ function pollGamepad() {
       }
     }
     if (!isPaused) {
+      // While the bar is open, the controller drives it and the game sees nothing held.
+      const barHas = barPad(pad);
+      const blocked = blockGameInput;
+      blockGameInput = blocked || barHas;
       sendGameInput();
+      blockGameInput = blocked;
       return;
     }
   } else {
@@ -1617,11 +1625,107 @@ window.addEventListener("popstate", () => {
   requestDraw();
 });
 
+// --- The co-op bar: drawn by the app's own code over a game that several play (`coop_bar`) ---
+
+const barCanvas = document.getElementById("bar-canvas");
+let barShown = false;
+
+function drawBar() {
+  if (!activeRoom) {
+    if (barShown) {
+      barShown = false;
+      barCanvas.classList.add("hidden");
+    }
+    return;
+  }
+  const { w, h } = viewport();
+  const len = ui.ef_bar_draw(w, h);
+  if (len) {
+    if (barCanvas.width !== w || barCanvas.height !== h) [barCanvas.width, barCanvas.height] = [w, h];
+    const pixels = new Uint8ClampedArray(readOutBytes(len).slice().buffer);
+    barCanvas.getContext("2d").putImageData(new ImageData(pixels, w, h), 0, 0);
+    if (!barShown) {
+      barShown = true;
+      barCanvas.classList.remove("hidden");
+    }
+  }
+  takeBar();
+}
+
+// Does what the bar asked.
+function takeBar() {
+  const len = ui.ef_bar_take();
+  if (!len) return;
+  for (const does of readOutJson(len) || []) {
+    if (does === "leave") exitGame();
+    else if (does.room) sendRoom(does.room);
+    else if (does.copy !== undefined) {
+      navigator.clipboard?.writeText(does.copy).then(
+        () => toast("Link copied"),
+        () => toast(does.copy),
+      );
+    }
+  }
+}
+
+// A click or a touch on the bar is the bar's; anywhere else it is the game's.
+window.addEventListener("pointerdown", (e) => {
+  if (!activeRoom || !ui || isPaused) return;
+  const { dpr } = viewport();
+  if (ui.ef_bar_point(e.clientX * dpr, e.clientY * dpr)) {
+    e.stopPropagation();
+    e.preventDefault();
+    takeBar();
+  }
+}, true);
+
+// While the bar is open the keys are its, and its line takes the text typed. Its hotkey (`coop_bar`,
+// F8 and Select + Up by default) opens and folds it.
+window.addEventListener("keydown", (e) => {
+  if (!activeRoom || !ui || isPaused) return;
+  {
+    const state = ui.ef_bar_state();
+    if (state === 0) return;
+    if (state === 2) {
+      const typed = e.key === "Enter" ? "\r" : e.key === "Backspace" ? "\b" : e.key === "Escape" ? "\u001b" : e.key.length === 1 ? e.key : "";
+      if (!typed) return;
+      const tb = writeUtf8(typed);
+      ui.ef_bar_text(tb.ptr, tb.len);
+      tb.free();
+    } else {
+      const button = mapUiKey(e);
+      if (button === undefined || button === null) return;
+      ui.ef_bar_press(button);
+    }
+  }
+  e.stopPropagation();
+  e.preventDefault();
+  takeBar();
+}, true);
+
+// While the bar is open, a controller's buttons are the bar's.
+let barPadHeld = [];
+function barPad(pad) {
+  if (!activeRoom || !ui || isPaused) return false;
+  const b = (i) => Boolean(pad.buttons[i]?.pressed);
+  const held = [b(12), b(13), b(14), b(15), b(0), b(1), b(9), b(8)];
+  const edge = (i) => held[i] && !barPadHeld[i];
+  const open = ui.ef_bar_state() !== 0;
+  if (open && !b(8)) {
+    const buttons = [BTN.Up, BTN.Down, BTN.Left, BTN.Right, BTN.South, BTN.East, BTN.Start];
+    buttons.forEach((button, i) => edge(i) && ui.ef_bar_press(button));
+    takeBar();
+  }
+  barPadHeld = held;
+  return open;
+}
+
 function loop() {
   if (ui) {
     keepBack();
     syncClock();
     pollGamepad();
+    drawBar();
     if (!activeGame || isPaused) showPictures();
     if (((!activeGame || isPaused || isLoading) && ui.ef_changed()) || drawWanted) drawInterface();
   }
@@ -2288,13 +2392,15 @@ function roomHeard(room, text) {
     const len = ui.ef_room_heard(heard.ptr, heard.len);
     heard.free();
     const said = len ? readOutJson(len) : null;
-    if (said?.toast && msg.type !== "ended") {
-      if (isPaused) menuTold(said.toast);
-      else toast(said.toast);
-    }
+    // The bar shows what the room says; the menu says it while it is open.
+    if (said?.toast && msg.type !== "ended" && isPaused) menuTold(said.toast);
     syncDirtyState();
   }
-  if (msg.room) room.people = msg.room.members.length;
+  if (msg.room) {
+    room.people = msg.room.members.length;
+    room.seats = msg.room.seats;
+  }
+  if (msg.type === "chat") (room.chat ||= []).push(msg.text);
   if (msg.type === "welcome") {
     room.ticket = msg.ticket;
     room.isHost = Boolean(msg.links);
@@ -2719,7 +2825,13 @@ window.__emuserver = {
   connected: () => clientNumber !== null,
   playing: () => (activeGame ? { ...activeGame, core: coreHello?.emulator || null } : null),
   // A streamed game: the pictures that came, and the size of the last.
-  room: () => (activeRoom ? { id: activeRoom.id, generation: activeRoom.generation, host: activeRoom.isHost } : null),
+  room: () => (activeRoom ? { id: activeRoom.id, generation: activeRoom.generation, host: activeRoom.isHost, chat: activeRoom.chat || [], seats: activeRoom.seats || [] } : null),
+  // The co-op bar's places, in CSS pixels.
+  bar: () => {
+    if (!ui) return [];
+    const { dpr } = viewport();
+    return (readOutJson(ui.ef_bar_hits()) || []).map(({ name, rect }) => ({ name, rect: rect.map((v) => v / dpr) }));
+  },
   streamed: () => (activeStream && worker ? { frames: worker.frames || 0, counts: worker.counts || null, server: worker.server || null, rtt: worker.rtt ?? null, picture: gamePicture?.last ? [gamePicture.last.width, gamePicture.last.height] : null } : null),
 };
 

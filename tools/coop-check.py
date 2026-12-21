@@ -22,17 +22,17 @@ def texts(page):
     return [t["text"] for t in page.evaluate("window.__emuserver.inspect()")["texts"]]
 
 
-def open_room(page):
-    """Opens the menu's Room page, from the game or from another page of the menu."""
-    for _ in range(4):
-        if "Player 1" in texts(page):
-            return
-        if "Room" in texts(page):
-            click(page, "Room")
-        else:
-            page.keyboard.press("Escape")
-            page.wait_for_timeout(400)
-    raise AssertionError(f"the Room page did not open: {texts(page)}")
+def bar_click(page, name):
+    """Clicks the place of the co-op bar that is called `name`."""
+    found = [h for h in page.evaluate("window.__emuserver.bar()") if h["name"] == name]
+    assert found, f"the bar has no {name!r}: {[h['name'] for h in page.evaluate('window.__emuserver.bar()')]}"
+    x, y, w, h = found[0]["rect"]
+    page.mouse.click(x + w / 2, y + h / 2)
+    page.wait_for_timeout(250)
+
+
+def bar_has(name):
+    return f"window.__emuserver.bar().some(h => h.name === {name!r})"
 
 
 def main():
@@ -56,52 +56,40 @@ def main():
                  "window.__emuserver.inspect().elements.some(e => e.label === 'Co-op')")
             click(host, "Co-op")
             wait(host, "the host's game is shown", "window.__emuserver.streamed()?.picture", 30)
-            host.keyboard.press("Escape")
-            wait(host, "the menu has the room", "window.__emuserver.inspect().texts.some(t => t.text === 'Room')")
-            click(host, "Room")
-            click(host, "Invite Players")
+            wait(host, "the co-op bar shows its pill over the game", bar_has("Pill"))
+            bar_click(host, "Pill")
+            wait(host, "a click opens the bar", bar_has("Open(Invite)"))
+            bar_click(host, "Open(Invite)")
             host.context.grant_permissions(["clipboard-read", "clipboard-write"])
-            click(host, "Copy")
-            link = wait(host, "the link to play is copied",
+            bar_click(host, "Copy(true)")
+            link = wait(host, "the bar copies the link to play",
                         "navigator.clipboard.readText().then(t => t.includes('#room=') && t)")
             assert "&invite=" in link, link
             guest = browser.new_context(viewport={"width": 1280, "height": 800}).new_page()
             guest.add_init_script("navigator.getGamepads = () => []")
             guest.errors = []
             guest.on("pageerror", lambda e: guest.errors.append(str(e)))
-            guest.on("response", lambda r: r.status == 401 and print("     401 for the guest:", r.url.split("/", 3)[-1]))
-            guest.on("console", lambda m: m.type in ("error", "warning") and guest.errors.append(m.text))
-            guest.log = []
-            guest.on("console", lambda m: guest.log.append(m.text))
-            guest.on("websocket", lambda w: guest.log.append("ws " + w.url.split("?")[0]))
-            guest.goto(link.replace("127.0.0.1", "127.0.0.1"))
-            try:
-                wait(guest, "the guest, with no profile, sees the game", "window.__emuserver.streamed()?.picture", 30)
-            except AssertionError:
-                print("\n".join(guest.log[-30:]))
-                print(guest.evaluate("JSON.stringify([window.__emuserver.room(), window.__emuserver.streamed(), window.__emuserver.playing()])"))
-                raise
-            room = guest.evaluate("window.__emuserver.room()")
-            assert room and not room["host"], room
-            page_texts = "window.__emuserver.inspect().texts.map(t => t.text)"
-            wait(host, "the game goes on for the host while the guest joins",
-                 "window.__emuserver.streamed()?.frames > 0")
-            open_room(host)
-            wait(host, "the host sees the guest in a seat", f"{page_texts}.filter(t => t === 'Open').length === 2")
-            shot(host, "host-room.png")
-            guest.keyboard.press("Escape")
-            guest.wait_for_timeout(400)
-            wait(guest, "the guest's menu has the room and Leave Room",
-                 "['Room', 'Leave Room'].every(n => window.__emuserver.inspect().texts.some(t => t.text === n))")
-            assert not any(t in texts(guest) for t in ["Save States", "Soft Reset", "Change Game"]), texts(guest)
-            print("ok   the guest's menu has none of the host's")
-            shot(guest, "guest-menu.png")
-            guest.keyboard.press("Escape")
-            click(host, "Change Game")
-            print("     the games offered:", [t for t in texts(host)][:12])
-            others = [t for t in texts(host) if t not in ("Change Game",) and "Battle" not in t]
-            target = "Lunch Break" if "Lunch Break" in texts(host) else others[-1]
-            click(host, target)
+            guest.on("response", lambda r: r.status == 401 and guest.errors.append("401 " + r.url))
+            guest.goto(link)
+            wait(guest, "the guest, with no profile, sees the game", "window.__emuserver.streamed()?.picture", 30)
+            wait(host, "the game goes on for the host while the guest joins", "window.__emuserver.streamed()?.frames > 0")
+            wait(host, "the host's bar has the guest in the second seat",
+                 "(r => r && r.seats[1] !== null && r.seats[0] !== null)(window.__emuserver.room())")
+            shot(host, "host-bar.png")
+            wait(guest, "the guest's bar shows", bar_has("Pill"))
+            guest.keyboard.press("F8")
+            wait(guest, "the bar's hotkey opens it", bar_has("Open(Social)"))
+            assert not guest.evaluate(bar_has("Open(Invite)")) and not guest.evaluate(bar_has("Open(Games)")), "a guest neither invites nor changes the game"
+            bar_click(guest, "Open(Social)")
+            bar_click(guest, "Type")
+            guest.keyboard.type("hello from the guest")
+            guest.keyboard.press("Enter")
+            wait(host, "the guest's typed line reaches the host",
+                 "window.__emuserver.room().chat.includes('hello from the guest')")
+            shot(guest, "guest-social.png")
+            bar_click(host, "Open(Games)")
+            target = [h["name"] for h in host.evaluate("window.__emuserver.bar()") if h["name"].startswith("Game(")][-1]
+            bar_click(host, target)
             wait(guest, "the room's next game reaches the guest", "window.__emuserver.room()?.generation === 2", 40)
             first = guest.evaluate("window.__emuserver.streamed()?.frames || 0")
             wait(guest, "and its pictures come", f"(window.__emuserver.streamed()?.frames || 0) > {first} + 30", 30)

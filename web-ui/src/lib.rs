@@ -73,6 +73,10 @@ struct WebState {
     asks: Vec<Ask>,
     /// Set when something arrived that the view has to look at.
     woken: Arc<AtomicBool>,
+    /// The co-op bar over a game that several play.
+    bar: frontend::coop_bar::CoopBar,
+    /// What the bar asked, for the page.
+    bar_does: Vec<frontend::coop_bar::BarDoes>,
 }
 
 impl WebState {
@@ -308,6 +312,8 @@ pub extern "C" fn ef_init(width: u32, height: u32, scale: f32, touch: u32) {
             remote,
             asks: Vec::new(),
             woken,
+            bar: frontend::coop_bar::CoopBar::new(),
+            bar_does: Vec::new(),
         });
     });
 }
@@ -1115,10 +1121,144 @@ pub extern "C" fn ef_room_heard(ptr: *const u8, len: usize) -> usize {
                 menu.set_room(Some(view));
                 None
             }
-            message => menu.room_mut().and_then(|room| room.hear(message)),
+            message => {
+                let words = menu.room_mut().and_then(|room| room.hear(message.clone()));
+                st.bar.hear(&message, words.clone());
+                words
+            }
         };
+        st.bar.room_changed();
         let Some(toast) = toast else { return 0 };
         st.out_buf = serde_json::json!({ "toast": toast }).to_string().into_bytes();
+        st.out_buf.len()
+    })
+}
+
+/// Whether the co-op bar shows over the game: in a room started for co-op, or one that others
+/// joined.
+fn bar_shows(st: &mut WebState) -> bool {
+    st.front.home.in_game().room().is_some_and(|room| room.state.listed || room.state.members.len() > 1)
+}
+
+/// Draws the co-op bar into the out buffer at the window's size when it changed, and gives its
+/// length; 0 when it is as before. A bar that does not show is drawn empty, once.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_bar_draw(width: u32, height: u32) -> usize {
+    with_state(|st| {
+        let shows = bar_shows(st);
+        let resized = st.out_buf.len() != (width * height * 4) as usize;
+        if !st.bar.changed() && !resized {
+            return 0;
+        }
+        st.out_buf.clear();
+        st.out_buf.resize((width * height * 4) as usize, 0);
+        let theme = st.front.home.active_theme();
+        let room = st.front.home.in_game().room().cloned();
+        let mut pixels = std::mem::take(&mut st.out_buf);
+        {
+            let mut canvas = Canvas::new(&mut pixels, (width, height));
+            match room.filter(|_| shows) {
+                Some(room) => st.bar.draw(&mut canvas, &theme, &room),
+                None => st.bar.drawn_empty(),
+            }
+        }
+        st.out_buf = pixels;
+        st.out_buf.len()
+    })
+}
+
+/// A point of the page, in its pixels: whether the co-op bar took it.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_bar_point(x: f32, y: f32) -> u32 {
+    with_state(|st| {
+        if !bar_shows(st) {
+            return 0;
+        }
+        let Some(room) = st.front.home.in_game().room().cloned() else { return 0 };
+        match st.bar.point((x, y), &room) {
+            Some(does) => {
+                st.bar_does.extend(does);
+                1
+            }
+            None => 0,
+        }
+    })
+}
+
+/// What can be chosen on the co-op bar, as JSON: `[{"name": ..., "rect": [x, y, w, h]}]`.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_bar_hits() -> usize {
+    with_state(|st| {
+        let hits: Vec<serde_json::Value> = (st.bar.targets().into_iter())
+            .map(|(r, name)| serde_json::json!({ "name": name, "rect": [r.x, r.y, r.w, r.h] }))
+            .collect();
+        st.out_buf = serde_json::to_vec(&hits).unwrap_or_default();
+        st.out_buf.len()
+    })
+}
+
+/// Opens or folds the co-op bar.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_bar_toggle() {
+    with_state(|st| {
+        if bar_shows(st) {
+            st.bar.toggle();
+        }
+    });
+}
+
+/// Whether the co-op bar is open, and takes the keys and the buttons (1), and is being typed in (2).
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_bar_state() -> u32 {
+    with_state(|st| {
+        if !bar_shows(st) || !st.bar.is_open() {
+            0
+        } else if st.bar.typing() {
+            2
+        } else {
+            1
+        }
+    })
+}
+
+/// Text typed into the co-op bar (Enter as `\r`, Backspace as `\u{8}`, Escape as `\u{1b}`).
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_bar_text(ptr: *const u8, len: usize) {
+    let typed = read_str(ptr, len).to_owned();
+    with_state(|st| {
+        let does = st.bar.text(&typed);
+        st.bar_does.extend(does);
+    });
+}
+
+/// A button for the open co-op bar, by its code ([`Button`]'s place).
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_bar_press(code: u32) {
+    let Some(button) = btn_from_code(code) else { return };
+    with_state(|st| {
+        let Some(room) = st.front.home.in_game().room().cloned() else { return };
+        let does = st.bar.press(button, &room);
+        st.bar_does.extend(does);
+    });
+}
+
+/// What the co-op bar asked since the last call, as JSON: `{"room": message}`, `{"copy": text}`
+/// or `"leave"`.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_bar_take() -> usize {
+    with_state(|st| {
+        if st.bar_does.is_empty() {
+            return 0;
+        }
+        let does: Vec<serde_json::Value> = std::mem::take(&mut st.bar_does)
+            .into_iter()
+            .map(|does| match does {
+                frontend::coop_bar::BarDoes::Room(ask) => serde_json::json!({ "room": ask }),
+                frontend::coop_bar::BarDoes::Copy(text) => serde_json::json!({ "copy": text }),
+                frontend::coop_bar::BarDoes::Leave => serde_json::json!("leave"),
+            })
+            .collect();
+        st.out_buf = serde_json::to_vec(&does).unwrap_or_default();
         st.out_buf.len()
     })
 }

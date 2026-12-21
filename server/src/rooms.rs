@@ -395,6 +395,7 @@ impl Rooms {
                 system: stream.system.clone(),
                 generation: 1,
             },
+            listed,
             ..RoomState::default()
         };
         let room = Arc::new(Room {
