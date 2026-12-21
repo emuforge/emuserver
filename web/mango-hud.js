@@ -64,7 +64,7 @@ export class MangoHud {
         <span class="mh-val"><span data-k="rtt">--</span><sup class="mh-sup">ms</sup></span>
       </div>
       <div class="mh-subrow">
-        <span class="mh-sublbl mh-red">Capture-Sent</span>
+        <span class="mh-sublbl mh-red">Decode</span>
         <span class="mh-subval" data-k="send">-- ms</span>
       </div>
       <div class="mh-subrow">
@@ -218,7 +218,6 @@ export class MangoHud {
     const mbps = typeof l.video_mbps === "number" ? l.video_mbps : null;
     const rtt = typeof l.rtt_ms === "number" ? l.rtt_ms : null;
     const sendMs = typeof l.send_ms === "number" ? l.send_ms : null;
-    const encMs = typeof l.encode_ms === "number" ? l.encode_ms : null;
     const gpuPct = typeof l.gpu_percent === "number" ? Math.round(l.gpu_percent) : null;
     const cpuPct = typeof l.cpu_percent === "number" ? Math.round(l.cpu_percent) : null;
     const memUsedGb = typeof l.mem_used === "number" && l.mem_used > 0 ? (l.mem_used / (1024 ** 3)).toFixed(1) : null;
@@ -244,13 +243,8 @@ export class MangoHud {
     setAll(this.detailEl, "ft", recentFt > 0 ? recentFt.toFixed(1) : "--");
     setAll(this.detailEl, "mbps", mbps !== null ? mbps.toFixed(2) : "--");
     setAll(this.detailEl, "rtt", rtt !== null ? rtt.toFixed(1) : "--");
-    setAll(
-      this.detailEl,
-      "send",
-      sendMs !== null
-        ? (encMs !== null ? `${sendMs.toFixed(2)} ms (enc ${encMs.toFixed(2)})` : `${sendMs.toFixed(2)} ms`)
-        : "-- ms",
-    );
+    const decodeMs = typeof l.decode_ms === "number" ? l.decode_ms : null;
+    setAll(this.detailEl, "send", decodeMs !== null ? `${decodeMs.toFixed(2)} ms` : sendMs !== null ? `${sendMs.toFixed(2)} ms` : "-- ms");
     setAll(this.detailEl, "ft_small", recentFt > 0 ? `${recentFt.toFixed(1)} ms` : "-- ms");
     this.#drawGraph();
   }

@@ -83,6 +83,7 @@ export class StreamWorker {
       this.frames++;
       this.onFrame?.(msg.frame);
     } else if (msg.type === "counts") {
+      this.#figures(msg.counts);
       this.counts = msg.counts;
     } else if (msg.type === "sound") {
       this.onSound?.(msg.pcm);
@@ -124,6 +125,10 @@ export class StreamWorker {
       this.#emit({ type: "hello", hello: msg.hello });
     } else if (msg.type === "shape") {
       this.#status(msg);
+    } else if (msg.type === "stats") {
+      this.server = msg;
+    } else if (msg.type === "pong") {
+      this.rtt = performance.now() - msg.at;
     } else if (msg.type === "rumble") {
       this.#applyRumble(msg.player | 0, msg.low || 0, msg.high || 0);
     } else if (msg.type === "control_reply") {
@@ -161,6 +166,28 @@ export class StreamWorker {
 
   setStatsActive(active) {
     this.statsActive = Boolean(active);
+    this.#send({ type: "stats", on: this.statsActive });
+  }
+
+  // Once a second: what the server says of the stream, and what this page measured of it.
+  #figures(counts) {
+    if (!this.statsActive) return;
+    const before = this.counts;
+    const now = performance.now();
+    const seconds = this.countedAt ? (now - this.countedAt) / 1000 : 1;
+    this.countedAt = now;
+    const shown = before ? (counts.decoded - before.decoded) / seconds : 0;
+    const mbps = before ? ((counts.bytes - before.bytes) * 8) / seconds / 1e6 : null;
+    this.#send({ type: "ping", at: now });
+    this.onStats?.({
+      clientFps: Math.round(shown),
+      latest: {
+        ...(this.server || {}),
+        video_mbps: mbps ?? this.server?.video_mbps,
+        rtt_ms: this.rtt ?? null,
+        decode_ms: counts.decodeMs,
+      },
+    });
   }
 
   // The initial `stream_*` settings that the menu resolved. Those that start the stream again were

@@ -10,6 +10,7 @@ Playwright for Python. The server has a temporary data folder, and looks nothing
 """
 
 import argparse
+import json
 import os
 import pathlib
 import shutil
@@ -118,6 +119,13 @@ def main():
             last = page.evaluate("window.__emuserver.streamed()")
             rate = (last["frames"] - first) / args.seconds
             print(f"ok   {rate:.1f} pictures a second at {last['picture'][0]}x{last['picture'][1]}")
+            page.keyboard.press("F3")
+            page.keyboard.press("F3")
+            hud = "document.getElementById('mango-hud').innerText"
+            wait(page, "the stats overlay has every figure: server load, frame rate, bitrate, round trip",
+                 f"!({hud}).includes('--')", 15)
+            print("     " + " | ".join(page.evaluate(hud).split()))
+            print("     ", json.dumps({k: v for k, v in page.evaluate("window.__emuserver.streamed()").items() if k in ("server", "rtt")}))
             if args.shot:
                 page.screenshot(path=args.shot)
             assert rate > 50, f"the stream is too slow: {rate:.1f} a second"

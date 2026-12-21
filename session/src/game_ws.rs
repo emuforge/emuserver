@@ -12,6 +12,8 @@ use forge_app::standalone::{ANALOG, AXES, Input, PLAYERS, Pointer};
 use futures::{SinkExt, StreamExt};
 use parking_lot::Mutex;
 use pixelflux::CaptureSettings;
+use selkies::stats::resources::ResourceMonitor;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use selkies::ws::app::{AppCaptureHost, AppSupervisor, DynamicTokens};
 use selkies::ws::host::TokenEntry;
 use forge_stream::game::ToGame;
@@ -35,6 +37,47 @@ pub struct GameWsState {
     pub capture: Arc<AppCaptureHost>,
     /// The settings that it runs with now.
     pub capture_settings: Arc<Mutex<CaptureSettings>>,
+    /// What the stream encoded.
+    pub counters: Arc<Counters>,
+    /// The server's load.
+    pub monitor: Arc<ResourceMonitor>,
+}
+
+/// What the stream encoded so far: frames, and their bytes.
+#[derive(Default)]
+pub struct Counters {
+    frames: AtomicU64,
+    bytes: AtomicU64,
+}
+
+impl Counters {
+    /// One batch of encoded stripes, which are one frame.
+    pub fn count(&self, stripes: &[pixelflux::sink::Frame]) {
+        if stripes.is_empty() {
+            return;
+        }
+        self.frames.fetch_add(1, Ordering::Relaxed);
+        let bytes: usize = stripes.iter().map(|s| s.data.len()).sum();
+        self.bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    fn now(&self) -> (u64, u64) {
+        (self.frames.load(Ordering::Relaxed), self.bytes.load(Ordering::Relaxed))
+    }
+}
+
+/// The stream's figures since `before`, `seconds` ago.
+fn figures(state: &GameWsState, before: (u64, u64), seconds: f64) -> forge_stream::game::Stats {
+    let (frames, bytes) = state.counters.now();
+    let system = state.monitor.system();
+    forge_stream::game::Stats {
+        encoded_fps: frames.saturating_sub(before.0) as f64 / seconds,
+        video_mbps: bytes.saturating_sub(before.1) as f64 * 8.0 / seconds / 1_000_000.0,
+        cpu_percent: system.as_ref().map_or(0.0, |s| s.cpu_percent),
+        gpu_percent: state.monitor.gpu().map(|g| g.gpu_percent),
+        mem_used: system.as_ref().map_or(0, |s| s.mem_used),
+        mem_total: system.as_ref().map_or(0, |s| s.mem_total),
+    }
 }
 
 /// One of the stream's own settings, by its id in the menu, into the capture's settings; `false`
@@ -246,6 +289,27 @@ async fn handle_game_socket(state: GameWsState, socket: WebSocket) {
         }
     });
 
+    let stats_on = Arc::new(AtomicBool::new(false));
+    let stats_task = {
+        let (state, out, on) = (state.clone(), out_tx.clone(), Arc::clone(&stats_on));
+        tokio::spawn(async move {
+            let mut before = state.counters.now();
+            let mut at = std::time::Instant::now();
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                let seconds = at.elapsed().as_secs_f64().max(0.001);
+                let figures = figures(&state, before, seconds);
+                before = state.counters.now();
+                at = std::time::Instant::now();
+                if on.load(Ordering::Relaxed) {
+                    let text = forge_stream::game::FromGame::Stats(figures).to_text();
+                    if out.send(text).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        })
+    };
     let writer_task = tokio::spawn(async move {
         while let Some(text) = out_rx.recv().await {
             if sink.send(Message::Text(text.into())).await.is_err() {
@@ -348,6 +412,10 @@ async fn handle_game_socket(state: GameWsState, socket: WebSocket) {
                 let kbps = forge_app::stream::chosen_kbps(&value);
                 let _ = state.cmd_tx.try_send(SessionCommand::SetBitrate(kbps));
             }
+            ToGame::Stats { on } => stats_on.store(on, Ordering::Relaxed),
+            ToGame::Ping { at } => {
+                let _ = out_tx.send(forge_stream::game::FromGame::Pong { at }.to_text()).await;
+            }
             ToGame::Stream { id, value } => {
                 let mut settings = state.capture_settings.lock();
                 if !stream_setting(&mut settings, &id, &value) {
@@ -368,5 +436,6 @@ async fn handle_game_socket(state: GameWsState, socket: WebSocket) {
     }
 
     event_task.abort();
+    stats_task.abort();
     writer_task.abort();
 }

@@ -27,7 +27,7 @@ use selkies::ws::app::{
     AppCaptureHost, AppDisplay, AppStats, AppSupervisor, DynamicTokens, NoopClipboard, NoopInput,
     NoopWebcam, PushAudioHost, SingleCaptureFactory, app_websocket_handler,
 };
-use selkies::ws::host::WsDeps;
+use selkies::ws::host::{CaptureHandle, WsDeps};
 use selkies::ws::WsService;
 use serde_json::{Map, Value};
 use tokio::sync::{broadcast, mpsc};
@@ -388,6 +388,23 @@ async fn main() {
     }));
 
     let capture_for_game = Arc::clone(&capture);
+    let counters = Arc::new(game_ws::Counters::default());
+    {
+        let counters = Arc::clone(&counters);
+        let mut encoded = capture.subscribe();
+        tokio::spawn(async move {
+            loop {
+                match encoded.recv().await {
+                    Ok(batch) => counters.count(&batch.frames),
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+    }
+    let monitor = selkies::stats::resources::ResourceMonitor::new(1.0, 0, "", None);
+    monitor.set_watched(|| true);
+    monitor.start();
     let (cmd_tx, cmd_rx) = mpsc::channel(256);
     let (event_tx, _) = broadcast::channel::<SessionEvent>(128);
     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -508,6 +525,8 @@ async fn main() {
         supervisor,
         capture: capture_for_game,
         capture_settings,
+        counters,
+        monitor,
     };
 
     let selkies_router = Router::new()

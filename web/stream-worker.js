@@ -20,7 +20,9 @@ let audioAt = 0;
 let timer = null;
 let closed = false;
 // What came and what was made of it, for the page's checks and the stats overlay.
-const counts = { messages: 0, video: 0, keys: 0, decoded: 0, errors: 0, audio: 0, texts: [] };
+const counts = { messages: 0, video: 0, keys: 0, decoded: 0, errors: 0, audio: 0, bytes: 0, decodeMs: 0, texts: [] };
+// When each frame went to the decoder, by its timestamp, for how long decoding takes.
+const decoding = new Map();
 const decoder = new TextDecoder();
 const encoder = new TextEncoder();
 
@@ -47,6 +49,11 @@ function newVideo() {
   video = new VideoDecoder({
     output: (frame) => {
       counts.decoded++;
+      const started = decoding.get(frame.timestamp);
+      if (started !== undefined) {
+        decoding.delete(frame.timestamp);
+        counts.decodeMs = counts.decodeMs * 0.9 + (performance.now() - started) * 0.1;
+      }
       self.postMessage({ type: "video", frame }, [frame]);
     },
     error: (e) => {
@@ -109,7 +116,10 @@ function decodeVideo() {
   }
   const data = bytesAt(fs.fs_data_ptr(), fs.fs_data_len()).slice();
   try {
-    video.decode(new EncodedVideoChunk({ type: key ? "key" : "delta", timestamp: fs.fs_video_id() * 1000, data }));
+    const timestamp = fs.fs_video_id() * 1000;
+    if (decoding.size > 64) decoding.clear();
+    decoding.set(timestamp, performance.now());
+    video.decode(new EncodedVideoChunk({ type: key ? "key" : "delta", timestamp, data }));
   } catch {
     fs.fs_lost(fs.fs_video_id());
   }
@@ -153,6 +163,7 @@ async function connect(msg) {
   };
   media.onmessage = (ev) => {
     counts.messages++;
+    if (typeof ev.data !== "string") counts.bytes += ev.data.byteLength;
     if (typeof ev.data === "string" && counts.texts.length < 12) counts.texts.push(ev.data.slice(0, 60));
     if (typeof ev.data === "string") fs.fs_text(put(encoder.encode(ev.data)));
     else fs.fs_binary(put(new Uint8Array(ev.data)), now());

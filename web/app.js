@@ -2383,6 +2383,9 @@ function attachStreamSession(req, summary, invite, isHost) {
       if (gainNode) gainNode.gain.value = volume;
     },
     alone: () => !activeRoom || activeRoom.people <= 1,
+    onStats(data) {
+      mangoHud.updateStats(data);
+    },
   });
   worker = sw;
   sw.onmessage = (ev) => {
@@ -2717,7 +2720,7 @@ window.__emuserver = {
   playing: () => (activeGame ? { ...activeGame, core: coreHello?.emulator || null } : null),
   // A streamed game: the pictures that came, and the size of the last.
   room: () => (activeRoom ? { id: activeRoom.id, generation: activeRoom.generation, host: activeRoom.isHost } : null),
-  streamed: () => (activeStream && worker ? { frames: worker.frames || 0, counts: worker.counts || null, picture: gamePicture?.last ? [gamePicture.last.width, gamePicture.last.height] : null } : null),
+  streamed: () => (activeStream && worker ? { frames: worker.frames || 0, counts: worker.counts || null, server: worker.server || null, rtt: worker.rtt ?? null, picture: gamePicture?.last ? [gamePicture.last.width, gamePicture.last.height] : null } : null),
 };
 
 (async () => {
