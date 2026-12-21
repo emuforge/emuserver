@@ -506,6 +506,12 @@ impl Rooms {
         Ok(room)
     }
 
+    /// Whether an active room is playing this stream right now.
+    #[must_use]
+    pub fn owns_stream(&self, stream_id: &str) -> bool {
+        self.lock().values().any(|r| r.lock().stream.id == stream_id)
+    }
+
     /// The rooms that a profile sees in the list: the listed ones, and its own.
     #[must_use]
     pub fn listed_for(&self, profile_id: &str) -> Vec<Listed> {
@@ -825,5 +831,39 @@ mod tests {
         let host = member(1, Role::Host);
         assert_eq!(told(&state, &host, rumble(2)), Some(rumble(1)));
         assert_eq!(told(&state, &member(2, Role::Player), rumble(2)), None);
+    }
+
+    #[test]
+    fn owns_stream_tracks_open_and_ended_rooms() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let streams = Streams::new(
+            dir.path().to_path_buf(),
+            Arc::new(|_, _, _, _, _| {}),
+            Arc::new(|| {}),
+        );
+        let rooms = Rooms::new(streams, Arc::new(|_, _| Box::pin(async { Err("unused".into()) })));
+        let stream = StreamSummary {
+            id: "s1".into(),
+            game_id: "g1".into(),
+            title: "Game".into(),
+            system: "nes".into(),
+            emulator_id: "e1".into(),
+            host_profile_id: "host".into(),
+            host_profile_name: "Host".into(),
+            multiplayer: true,
+            use_cpu: true,
+            started_at: 0,
+            width: 640,
+            height: 480,
+            encoder: "x264".into(),
+            hardware: false,
+            zero_copy: false,
+        };
+        let host = Host { profile_id: "host".into(), name: "Host".into(), stream_settings: Default::default() };
+        let room = rooms.open(stream, host, true, "g1").expect("open room");
+        assert!(rooms.owns_stream("s1"));
+        assert!(!rooms.owns_stream("other"));
+        rooms.end(&room);
+        assert!(!rooms.owns_stream("s1"));
     }
 }

@@ -2034,9 +2034,10 @@ fn resolve_stream_socket(
                 .into_response(),
         );
     }
+    let in_room = state.rooms.owns_stream(id);
     state
         .streams
-        .socket_for(id, profile_id, is_admin, invite)
+        .socket_for(id, profile_id, is_admin, invite, in_room)
         .ok_or_else(|| not_found("stream session not found or access denied"))
 }
 
