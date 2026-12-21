@@ -1948,6 +1948,10 @@ function takeBar() {
     } else if (does.mute !== undefined) {
       roomSound.muted = does.mute;
       applyRoomSound();
+    } else if (does.mic !== undefined) {
+      setMic(does.mic).catch(() => {});
+    } else if (does.camera !== undefined) {
+      setCam(does.camera).catch(() => {});
     }
   }
 }
@@ -2731,14 +2735,18 @@ function createRoomMedia() {
 async function setMic(on) {
   if (!roomMedia) createRoomMedia();
   const ok = await roomMedia.setMic(Boolean(on));
+  ui?.ef_bar_set_local_media?.(roomMedia.camEnabled ? 1 : 0, ok ? 1 : 0);
   sendRoom({ type: "media", camera: Boolean(roomMedia.camEnabled), mic: Boolean(ok) });
+  drawBar();
   return ok;
 }
 
 async function setCam(on) {
   if (!roomMedia) createRoomMedia();
   const ok = await roomMedia.setCam(Boolean(on));
+  ui?.ef_bar_set_local_media?.(ok ? 1 : 0, roomMedia.micEnabled ? 1 : 0);
   sendRoom({ type: "media", camera: Boolean(ok), mic: Boolean(roomMedia.micEnabled) });
+  drawBar();
   return ok;
 }
 

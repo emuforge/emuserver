@@ -1430,7 +1430,8 @@ pub extern "C" fn ef_bar_press(code: u32) {
 }
 
 /// What the room's UI asked since the last call, as JSON: `{"room": message}`, `{"copy": text}`,
-/// `{"volume": v}`, `{"mute": bool}`, `"reload"` or `"fullscreen"`.
+/// `{"volume": v}`, `{"mute": bool}`, `{"mic": bool}`, `{"camera": bool}`, `"reload"`, `"menu"`
+/// or `"fullscreen"`.
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_bar_take() -> usize {
     use frontend::room_ui::UiDoes;
@@ -1445,6 +1446,8 @@ pub extern "C" fn ef_bar_take() -> usize {
                 UiDoes::Copy(text) => serde_json::json!({ "copy": text }),
                 UiDoes::Volume(v) => serde_json::json!({ "volume": v }),
                 UiDoes::Mute(off) => serde_json::json!({ "mute": off }),
+                UiDoes::Mic(on) => serde_json::json!({ "mic": on }),
+                UiDoes::Camera(on) => serde_json::json!({ "camera": on }),
                 UiDoes::Reload => serde_json::json!("reload"),
                 UiDoes::Fullscreen => serde_json::json!("fullscreen"),
                 UiDoes::Menu => serde_json::json!("menu"),
@@ -1453,6 +1456,40 @@ pub extern "C" fn ef_bar_take() -> usize {
         st.out_buf = serde_json::to_vec(&does).unwrap_or_default();
         st.out_buf.len()
     })
+}
+
+/// Sets or clears a room member's decoded webcam frame (RGBA pixels of size `w * h * 4`).
+/// Pass `w == 0`, `h == 0`, or a null pointer to clear the member's face image.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_bar_face(member: u32, ptr: *const u8, w: u32, h: u32) {
+    let image = if w == 0 || h == 0 || ptr.is_null() {
+        None
+    } else {
+        let Some(len) = (w as usize).checked_mul(h as usize).and_then(|p| p.checked_mul(4)) else {
+            return;
+        };
+        let rgba = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
+        Some(std::sync::Arc::new(frontend::draw::Image::new(rgba, (w, h))))
+    };
+    with_state(|st| {
+        st.bar.set_face(member, image);
+    });
+}
+
+/// Sets whether a room member is currently speaking (`speaking != 0`).
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_bar_speaking(member: u32, speaking: i32) {
+    with_state(|st| {
+        st.bar.set_speaking(member, speaking != 0);
+    });
+}
+
+/// Syncs the local member tile's camera and mic toggle highlights with actual device state.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_bar_set_local_media(camera: i32, mic: i32) {
+    with_state(|st| {
+        st.bar.set_local_media(camera != 0, mic != 0);
+    });
 }
 
 /// Says a few words on the room's UI (the clipboard's answer: "Link copied").
