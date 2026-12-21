@@ -23,9 +23,10 @@ forge-stream = { path = "../../forge/crates/forge-stream" }
 futures = "0.3"
 log = "0.4"
 parking_lot = "0.12"
-pcmflux = { path = "../../selkies/crates/pcmflux", default-features = false, features = ["pulse"] }
-pixelflux = { path = "../../selkies/crates/pixelflux", default-features = false, features = ["gpl"] }
-selkies = { path = "../../selkies/crates/selkies" }
+# MPL-2.0: Selkies, from its own repository at a pinned commit; nothing of it is kept beside emuserver.
+pcmflux = { git = "https://github.com/selkies-project/selkies", rev = "2d3bdcfff78996e77da77985f0f313ebf49401e2", default-features = false, features = ["pulse"] }
+pixelflux = { git = "https://github.com/selkies-project/selkies", rev = "2d3bdcfff78996e77da77985f0f313ebf49401e2", default-features = false, features = ["gpl"] }
+selkies = { git = "https://github.com/selkies-project/selkies", rev = "2d3bdcfff78996e77da77985f0f313ebf49401e2" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
@@ -40,8 +41,8 @@ forge-state = { path = "../../forge/crates/forge-state" }
 forge-zip = { path = "../../forge/crates/forge-zip" }
 
 [patch.crates-io]
-rtc-dtls = { path = "../../selkies/crates/selkies-rtc/vendor/rtc-dtls" }
-rtc-ice = { path = "../../selkies/crates/selkies-rtc/vendor/rtc-ice" }
-rtc-sctp = { path = "../../selkies/crates/selkies-rtc/vendor/rtc-sctp" }
-rtc-srtp = { path = "../../selkies/crates/selkies-rtc/vendor/rtc-srtp" }
-rtc-turn = { path = "../../selkies/crates/selkies-rtc/vendor/rtc-turn" }
+rtc-dtls = { git = "https://github.com/selkies-project/selkies", rev = "2d3bdcfff78996e77da77985f0f313ebf49401e2" }
+rtc-ice = { git = "https://github.com/selkies-project/selkies", rev = "2d3bdcfff78996e77da77985f0f313ebf49401e2" }
+rtc-sctp = { git = "https://github.com/selkies-project/selkies", rev = "2d3bdcfff78996e77da77985f0f313ebf49401e2" }
+rtc-srtp = { git = "https://github.com/selkies-project/selkies", rev = "2d3bdcfff78996e77da77985f0f313ebf49401e2" }
+rtc-turn = { git = "https://github.com/selkies-project/selkies", rev = "2d3bdcfff78996e77da77985f0f313ebf49401e2" }

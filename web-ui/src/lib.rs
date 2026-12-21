@@ -1646,6 +1646,30 @@ pub extern "C" fn ef_frame() -> *const i32 {
     })
 }
 
+/// What the page asks its `VideoDecoder` about, as JSON in the out buffer:
+/// `[[encoder, codec, full_color_codec_or_null], ...]` ([`forge_stream::caps::PROBES`]).
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_stream_probes() -> usize {
+    with_state(|st| {
+        st.out_buf = serde_json::to_vec(&forge_stream::caps::PROBES).unwrap_or_default();
+        st.out_buf.len()
+    })
+}
+
+/// What the page's `VideoDecoder` answered to the probes, as JSON `{"codecs": [true|false|null; 4],
+/// "full_color": [...]}` in their order: the stream's settings are held to it from now on.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_stream_decodes(ptr: *const u8, len: usize) {
+    #[derive(Deserialize)]
+    struct Answers {
+        codecs: [Option<bool>; 4],
+        full_color: [Option<bool>; 4],
+    }
+    let Ok(answers) = serde_json::from_str::<Answers>(read_str(ptr, len)) else { return };
+    frontend::core_settings::set_stream_decodes(forge_stream::caps::Decodes::from_answers(answers.codecs, answers.full_color));
+    with_state(|st| st.front.mark_changed());
+}
+
 /// Whether the games menu's library is drawn on a GPU canvas of its own (1), from now on; each call
 /// with 1 is a new GPU, which has no textures yet.
 #[unsafe(no_mangle)]

@@ -986,7 +986,6 @@ version = "0.1.0"
 dependencies = [
  "openh264",
  "opus",
- "selkies-client",
  "serde",
  "serde_json",
  "tungstenite",
@@ -2928,10 +2927,6 @@ dependencies = [
  "smithay-client-toolkit",
  "tiny-skia",
 ]
-
-[[package]]
-name = "selkies-client"
-version = "0.0.0"
 
 [[package]]
 name = "semver"

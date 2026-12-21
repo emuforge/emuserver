@@ -1,3 +1,7 @@
-*
-!dist/*.tar.gz
-!root
+# The sources only: no builds, archives or history.
+.git
+target
+session/target
+dist
+web/*.wasm
+**/__pycache__

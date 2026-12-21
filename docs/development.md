@@ -7,12 +7,13 @@
 | `server/` | The program: the library, people and keys, saves, metadata, and the files of the page. |
 | `web-ui/` | The frontend's screens as WebAssembly, for the page. |
 | `web/` | The page around them: input, the cores' workers, sound and pictures. `tools/icons.sh` makes `web/icons/` from the logo. |
-| `root/`, `Dockerfile`, `Dockerfile.aarch64` | The container. |
+| `root/`, `Dockerfile` | The container. |
 | `tools/` | Building, packaging and checks. |
 
 forge and the frontend have to be beside this repository, as `../forge` and `../frontend`:
 `tools/deps.sh` puts them there, at the commits of `deps.txt`. After a change that needs newer ones,
-`tools/deps.sh --update` writes the commits that are there into it.
+`tools/deps.sh --update` writes the commits that are there into it. Selkies is not beside it: the
+session takes it from Selkies' own repository at the commit `session/Cargo.toml` pins.
 
 ## Build and run
 
@@ -51,14 +52,16 @@ of games, and looks nothing up online.
 ## The container
 
 ```sh
-tools/package.sh                    # dist/emuserver-<arch>-linux.tar.gz
-docker build -t emuserver:local .   # on arm64: -f Dockerfile.aarch64
+tools/image.sh emuserver:local          # the image, from ../forge, ../frontend and this repository
+tools/image.sh emuserver:local --dist   # and dist/emuserver-<arch>-linux.tar.gz
 tools/check-image.sh emuserver:local
 ```
 
-It is built as LinuxServer.io's are: the same base, `root/` with the services of s6, and the program
-runs as `abc`, with the player's `PUID` and `PGID`. The two Dockerfiles differ in the base's tag and in
-the package. The base is Ubuntu, as NVIDIA's runtime needs it.
+The image is built in its own Ubuntu, so that what the programs link is what the image has: the
+Dockerfile's first stage builds everything, and the image installs the packages of every library
+they link or open (`tools/runtime-packages.sh`), with the GPU's drivers. It is built as LinuxServer.io's
+are: the same base, `root/` with the services of s6, and the program runs as `abc`, with the player's
+`PUID` and `PGID`. The base is Ubuntu, as NVIDIA's runtime needs it; its tag follows the processor.
 
 ## Releases
 

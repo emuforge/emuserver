@@ -1,3 +1,2 @@
 forge c497c2772d0b7a790c8fd58c9fef7521ab16284d https://github.com/emuforge/forge
 frontend 14dd292c5f85b60c2e4b2d096fcaf651d2557463 https://github.com/emuforge/frontend
-selkies 2d3bdcfff78996e77da77985f0f313ebf49401e2 https://github.com/selkies-project/selkies

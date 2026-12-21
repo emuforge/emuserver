@@ -1743,6 +1743,31 @@ function drawPicker() {
   ui.ef_picker_drawn();
 }
 
+// What this browser's decoder takes, asked once, as Selkies' web core asks it: the stream's settings
+// offer only that, and what was chosen elsewhere falls back (forge-stream's `caps`).
+async function probeDecodes() {
+  const probes = readOutJson(ui.ef_stream_probes()) || [];
+  const ask = async (codec, codedWidth, codedHeight) => {
+    if (!codec) return null;
+    if (typeof VideoDecoder === "undefined") return false;
+    try {
+      return Boolean((await VideoDecoder.isConfigSupported({ codec, codedWidth, codedHeight })).supported);
+    } catch {
+      return null;
+    }
+  };
+  const codecs = [];
+  const fullColor = [];
+  for (const [, codec, full] of probes) {
+    codecs.push(await ask(codec, 1280, 720));
+    fullColor.push(await ask(full, 320, 240));
+  }
+  const said = writeUtf8(JSON.stringify({ codecs, full_color: fullColor }));
+  ui.ef_stream_decodes(said.ptr, said.len);
+  said.free();
+  requestDraw();
+}
+
 // Does what the room's UI asked.
 function takeBar() {
   const len = ui.ef_bar_take();
@@ -2942,6 +2967,7 @@ async function bootFrontend(guest = false) {
   syncClock();
   const { w, h, dpr, touch } = viewport();
   ui.ef_init(w, h, dpr, touch ? 1 : 0);
+  probeDecodes();
   const gpu = chooseDrawing();
   resizeCanvas();
 

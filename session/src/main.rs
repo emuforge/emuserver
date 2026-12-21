@@ -6,6 +6,7 @@
 //! `/api/websockets` alongside canonical game input and `Control` RPC at `/api/game`.
 
 mod audio;
+mod capture;
 mod game_ws;
 mod runner;
 
@@ -25,7 +26,7 @@ use selkies::settings::Settings;
 use selkies::stats::StreamSource;
 use selkies::ws::app::{
     AppCaptureHost, AppDisplay, AppStats, AppSupervisor, DynamicTokens, NoopClipboard, NoopInput,
-    NoopWebcam, PushAudioHost, SingleCaptureFactory, app_websocket_handler,
+    NoopWebcam, PushAudioHost, app_websocket_handler,
 };
 use selkies::ws::host::{CaptureHandle, WsDeps};
 use selkies::ws::WsService;
@@ -333,7 +334,8 @@ async fn main() {
         ..Default::default()
     };
     let capture_settings = Arc::new(Mutex::new(initial_capture.clone()));
-    capture.choose(initial_capture);
+    let kept = capture::KeptCapture::new(Arc::clone(&capture));
+    kept.choose(initial_capture);
 
     let audio = match PushAudioHost::new(AudioCaptureSettings {
         sample_rate: audio::TARGET_RATE,
@@ -361,7 +363,7 @@ async fn main() {
         tokens: tokens.clone(),
         clipboard: Arc::new(NoopClipboard),
         display: display.clone(),
-        captures: SingleCaptureFactory::new(Arc::clone(&capture)),
+        captures: Arc::new(capture::KeptFactory(Arc::clone(&kept))),
         audio: audio.clone(),
         webcam: Arc::new(NoopWebcam),
         stats: AppStats::new(),
@@ -530,6 +532,7 @@ async fn main() {
         tokens,
         supervisor,
         capture: capture_for_game,
+        kept,
         capture_settings,
         counters,
         monitor,

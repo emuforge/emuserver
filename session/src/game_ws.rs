@@ -35,6 +35,8 @@ pub struct GameWsState {
     pub supervisor: Arc<AppSupervisor>,
     /// The stream's capture, which starts again with the stream's own settings.
     pub capture: Arc<AppCaptureHost>,
+    /// The capture as Selkies sees it, which keeps the encode settings chosen here.
+    pub kept: Arc<crate::capture::KeptCapture>,
     /// The settings that it runs with now.
     pub capture_settings: Arc<Mutex<CaptureSettings>>,
     /// What the stream encoded.
@@ -446,7 +448,7 @@ async fn handle_game_socket(state: GameWsState, socket: WebSocket) {
                     settings.height = height as _;
                 }
                 settings.video_bitrate_kbps = state.meta.lock().kbps as _;
-                state.capture.choose(settings.clone());
+                state.kept.choose(settings.clone());
             }
             ToGame::Quit => {
                 let _ = state.cmd_tx.send(SessionCommand::Quit).await;

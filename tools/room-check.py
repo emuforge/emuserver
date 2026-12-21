@@ -174,9 +174,17 @@ async def check(http_url, root):
 
 def main():
     args = argparse.ArgumentParser(description=__doc__)
-    args.add_argument("--roms", required=True)
-    args.add_argument("--cores", required=True)
+    args.add_argument("--roms")
+    args.add_argument("--cores")
+    args.add_argument("--url", help="a server that runs already, such as an image's, in place of one of its own")
+    args.add_argument("--key", help="that server's root key")
     args = args.parse_args()
+    if args.url:
+        asyncio.run(check(args.url.rstrip("/"), args.key))
+        print("ok   nothing failed")
+        return
+    if not (args.roms and args.cores):
+        sys.exit("room-check: --roms and --cores, or --url and --key")
     server, data, url = stream_check.start_server(args.roms, args.cores)
     try:
         asyncio.run(check(url, pathlib.Path(data.name, "root_key").read_text().strip()))

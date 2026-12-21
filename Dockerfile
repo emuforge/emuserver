@@ -1,10 +1,76 @@
 # syntax=docker/dockerfile:1
 
-FROM ghcr.io/linuxserver/baseimage-ubuntu:resolute
+# emuserver's image, built from its sources: tools/image.sh builds it, with forge and frontend beside
+# emuserver as the build contexts `forge` and `frontend`. Selkies comes from its own repository at the
+# commit session/Cargo.toml pins. BASE is the linuxserver Ubuntu image's tag for the processor:
+# `resolute` or `arm64v8-resolute`.
+ARG BASE=resolute
+
+# The build: on the same Ubuntu as the image, so that what it links is what the image has.
+FROM ghcr.io/linuxserver/baseimage-ubuntu:${BASE} AS build
+ARG VERSION
+ENV CARGO_HOME=/usr/local/cargo \
+    RUSTUP_HOME=/usr/local/rustup \
+    PATH=/usr/local/cargo/bin:$PATH
+RUN \
+  apt-get update && \
+  DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    binaryen \
+    build-essential \
+    ca-certificates \
+    clang \
+    cmake \
+    curl \
+    git \
+    libasound2-dev \
+    libclang-dev \
+    libdav1d-dev \
+    libde265-dev \
+    libdrm-dev \
+    libgbm-dev \
+    libinput-dev \
+    libopus-dev \
+    libpixman-1-dev \
+    libpulse-dev \
+    libsvtav1enc-dev \
+    libudev-dev \
+    libva-dev \
+    libvpx-dev \
+    libx264-dev \
+    libx265-dev \
+    libxkbcommon-dev \
+    nasm \
+    pkg-config \
+    python3 && \
+  curl -fsSL https://sh.rustup.rs | \
+    sh -s -- -y --no-modify-path --profile minimal --default-toolchain stable --target wasm32-unknown-unknown
+COPY --from=forge . /src/forge
+COPY --from=frontend . /src/frontend
+COPY . /src/emuserver
+WORKDIR /src/emuserver
+RUN \
+  --mount=type=cache,target=/usr/local/cargo/registry \
+  --mount=type=cache,target=/usr/local/cargo/git \
+  --mount=type=cache,target=/src/emuserver/target \
+  --mount=type=cache,target=/src/emuserver/session/target \
+  --mount=type=cache,target=/src/forge/target \
+  tools/package.sh "${VERSION}" && \
+  mkdir -p /out && \
+  cp dist/*.tar.gz /out/ && \
+  tar -C /out -xzf dist/*.tar.gz && \
+  tools/runtime-packages.sh /out/emuserver > /out/packages.txt && \
+  cat /out/packages.txt
+
+# The release's archive alone, for tools/image.sh --dist.
+FROM scratch AS dist
+COPY --from=build /out/*.tar.gz /
+
+FROM ghcr.io/linuxserver/baseimage-ubuntu:${BASE}
 
 # set version label
 ARG BUILD_DATE
 ARG VERSION
+ARG TARGETARCH
 LABEL build_version="emuserver version:- ${VERSION} Build-date:- ${BUILD_DATE}"
 LABEL maintainer="thelamer"
 LABEL org.opencontainers.image.source="https://github.com/emuforge/emuserver"
@@ -22,40 +88,30 @@ ENV HOME="/config" \
     EMUSERVER_DATA_DIR="/config" \
     EMUSERVER_ROMS_DIR="/roms" \
     EMUSERVER_WEB_DIR="/app/emuserver/web" \
-    EMUSERVER_SELKIES_WEB_DIR="/app/emuserver/selkies-web" \
     EMUSERVER_SESSION_BIN="/app/emuserver/emuserver-session"
 
-# GPU (Vulkan/VA-API/EGL/GBM) and software codec runtime libraries for emuserver-session,
-# matching linuxserver/docker-baseimage-selkies so mounted /dev/dri or NVIDIA GPUs work zero-copy
-# while CPU x264/VP9/AV1 fallback remains available on GPU-less hosts.
+# What the programs link and open (tools/runtime-packages.sh), and the GPU's drivers: VA-API and
+# Vulkan for Intel and AMD, and EGL on GBM for NVIDIA, so that a mounted /dev/dri or NVIDIA GPU
+# encodes without a copy, while the software encoders serve where there is no GPU.
+COPY --from=build /out/packages.txt /tmp/packages.txt
 RUN \
   apt-get update && \
+  if [ "${TARGETARCH}" = "amd64" ]; then \
+    drivers="i965-va-driver-shaders intel-media-va-driver-non-free libnvidia-egl-gbm1"; \
+  fi && \
   DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    i965-va-driver-shaders \
-    intel-media-va-driver-non-free \
-    libdav1d7 \
-    libde265-0 \
-    libdrm2 \
+    $(cat /tmp/packages.txt) \
+    ${drivers:-} \
     libegl-mesa0 \
     libegl1 \
     libgbm1 \
-    libnvidia-egl-gbm1 \
-    libopus0 \
-    libpulse0 \
-    libsvtav1enc2 \
-    libva-drm2 \
-    libva2 \
-    libvpx9 \
     libvulkan1 \
-    libx264-164 \
-    libx265-215 \
     mesa-va-drivers \
     mesa-vulkan-drivers && \
   apt-get clean && \
   rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
 
-# add the release, which tools/package.sh makes: ADD unpacks it
-ADD dist/emuserver-x86_64-linux.tar.gz /app/
+COPY --from=build /out/emuserver /app/emuserver
 
 # add local files
 COPY root/ /

@@ -80,8 +80,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { arch: x86_64, runner: ubuntu-24.04, docker: amd64, file: Dockerfile }
-          - { arch: aarch64, runner: ubuntu-24.04-arm, docker: arm64v8, file: Dockerfile.aarch64 }
+          - { arch: x86_64, runner: ubuntu-24.04, docker: amd64 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm, docker: arm64v8 }
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
@@ -96,28 +96,10 @@ jobs:
           persist-credentials: false
       - name: The repositories beside it
         run: emuserver/tools/deps.sh
-      - name: The system's libraries
-        run: >-
-          sudo apt-get -o Acquire::Retries=5 update -qq &&
-          sudo apt-get -o Acquire::Retries=5 install -y -qq
-          libasound2-dev libudev-dev binaryen
-          pkg-config cmake nasm clang libclang-dev
-          libdrm-dev libva-dev libopus-dev libvpx-dev
-          libx264-dev libx265-dev libsvtav1enc-dev libpulse-dev
-          libdav1d-dev libde265-dev
-          libgbm-dev libinput-dev libpixman-1-dev libxkbcommon-dev
-      - name: Build and package
+      # The build is in the image's own Ubuntu (Dockerfile): what it links is what the image has.
+      - name: Build the image, and the release's archive
         working-directory: emuserver
-        run: |
-          rustup target add wasm32-unknown-unknown
-          tools/package.sh "$LABEL"
-      - name: Build the image
-        working-directory: emuserver
-        env:
-          DOCKERFILE: ${{ matrix.file }}
-        run: |
-          docker build --pull -f "$DOCKERFILE" -t "$IMAGE:$ARCH-$LABEL" \
-            --build-arg VERSION="$LABEL" --build-arg BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" .
+        run: tools/image.sh "$IMAGE:$ARCH-$LABEL" "$LABEL" --dist
       - name: Start the image
         working-directory: emuserver
         run: tools/check-image.sh "$IMAGE:$ARCH-$LABEL"
