@@ -246,6 +246,15 @@ impl ScreenHost for StreamScreenHost {
         &mut self.cpu_pixels[..]
     }
 
+    /// The size the stream is encoded at under Auto, once the viewer said how large the game is
+    /// on their screen: a core that draws at any size (vectors) draws at it, and it is sent as
+    /// drawn. Under a fixed scale there is none, as the stream follows the core's own size there.
+    fn viewport(&self) -> Option<(u32, u32)> {
+        let view = self.view.filter(|_| self.scale == Scale::Auto)?;
+        let sizing = stream::size((2, 2), Scale::Auto, Some(view));
+        (sizing.why == stream::Why::View).then_some((sizing.width, sizing.height))
+    }
+
     fn accepts_dmabuf(&self) -> bool {
         !self.use_cpu && self.capture.supports_dmabuf()
     }
