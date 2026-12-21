@@ -104,6 +104,13 @@ pub struct AuthIdentity {
     pub key_id: Option<String>,
     pub session_token: Option<String>,
     pub capabilities: Capabilities,
+    /// How they came in: `root`, `key`, `session` (a cookie of the root key or a key), `oidc` (a
+    /// cookie of a provider's sign-in) or `proxy` (a reverse proxy's header).
+    pub via: &'static str,
+    /// Why they may do nothing but wait, where they may not: `held` (an admin has not let the login
+    /// in yet), `disabled` (an admin switched it off) or `dormant` (a key whose login's sign-in
+    /// ended; it wakes when they sign in again).
+    pub shut_out: Option<&'static str>,
 }
 
 /// Creates a new session row storing only the SHA-256 hash of the returned token.
@@ -114,16 +121,37 @@ pub fn create_session(
     key_id: Option<&str>,
     now_secs: i64,
 ) -> Result<String, String> {
+    create_session_via(conn, profile_id, is_admin, key_id, "", now_secs + SESSION_SECONDS, now_secs)
+}
+
+/// How long a browser stays signed in with the root key or a key.
+pub const SESSION_SECONDS: i64 = 60 * 60 * 24 * 30;
+
+/// Creates a session that ends at `expires`, of a sign-in `via` (`""` for the root key or a key,
+/// `oidc` for a provider's).
+pub fn create_session_via(
+    conn: &Connection,
+    profile_id: &str,
+    is_admin: bool,
+    key_id: Option<&str>,
+    via: &str,
+    expires: i64,
+    now_secs: i64,
+) -> Result<String, String> {
     let token = random_hex(32)?;
     let hash = sha256_hex(token.as_bytes());
-    let expires = now_secs + 60 * 60 * 24 * 30;
     conn.execute(
-        "INSERT INTO sessions (token_hash, user_name, profile_id, is_admin, created_at, expires_at, key_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![hash, profile_id, profile_id, i64::from(is_admin), now_secs, expires, key_id],
+        "INSERT INTO sessions (token_hash, user_name, profile_id, is_admin, created_at, expires_at, key_id, via)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![hash, profile_id, profile_id, i64::from(is_admin), now_secs, expires, key_id, via],
     )
     .map_err(|e| format!("insert session: {e}"))?;
     Ok(token)
+}
+
+/// Ends every browser session of a profile, as when its login is switched off.
+pub fn delete_sessions_of(conn: &Connection, profile_id: &str) {
+    let _ = conn.execute("DELETE FROM sessions WHERE profile_id = ?1", params![profile_id]);
 }
 
 /// Updates the active profile bound to a browser session cookie (admin sessions only).
@@ -146,26 +174,41 @@ pub fn delete_session(conn: &Connection, token: &str) {
 pub fn session_identity(conn: &Connection, token: &str, now_secs: i64) -> Option<AuthIdentity> {
     let hash = sha256_hex(token.as_bytes());
     // A session ends with its profile, and with the key that opened it.
-    let (profile_id, is_admin, key_id): (String, i64, Option<String>) = conn
+    let (profile_id, is_admin, key_id, via): (String, i64, Option<String>, String) = conn
         .query_row(
-            "SELECT s.profile_id, s.is_admin, s.key_id
+            "SELECT s.profile_id, s.is_admin, s.key_id, COALESCE(s.via, '')
              FROM sessions s JOIN profiles p ON p.id = s.profile_id
              LEFT JOIN api_keys k ON k.id = s.key_id
              WHERE s.token_hash = ?1 AND s.expires_at > ?2
                AND (s.key_id IS NULL
                     OR (k.revoked = 0 AND (k.expires_at IS NULL OR k.expires_at > ?2)))",
             params![hash, now_secs],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .ok()?;
     let profile_name = crate::admin::profile_name(conn, &profile_id);
+    let via = if via == "oidc" { "oidc" } else { "session" };
+    // The root key's session is the admin's, also while it looks at another profile. One that a key
+    // or a provider opened is what its profile is now: a login that is held or switched off waits,
+    // whatever its cookie, and a browser that a login's key signed in sleeps with the key.
+    let root = key_id.is_none() && via == "session";
+    let shut_out = if root {
+        None
+    } else {
+        crate::signin::shut_out(conn, &profile_id).or_else(|| {
+            (key_id.is_some() && !crate::signin::keys_awake(conn, &profile_id, now_secs)).then_some("dormant")
+        })
+    };
+    let is_admin = if root { is_admin != 0 } else { crate::admin::is_admin(conn, &profile_id) };
     Some(AuthIdentity {
         profile_id,
         profile_name,
-        is_admin: is_admin != 0,
+        is_admin: is_admin && shut_out.is_none(),
         key_id,
         session_token: Some(token.to_owned()),
         capabilities: Capabilities::default(),
+        via,
+        shut_out,
     })
 }
 
@@ -194,9 +237,12 @@ pub fn extract_token(headers: &HeaderMap) -> Option<String> {
 }
 
 /// Resolves incoming headers into an [`AuthIdentity`] (root key, `efk_` app key, or session).
+/// `root_sign_in` off refuses the root key. A reverse proxy's header is the server's to add
+/// ([`crate::proxy_auth`]), where none of these signs the request in.
 pub fn auth_identity(
     conn: &Connection,
     root_key_hash: &str,
+    root_sign_in: bool,
     headers: &HeaderMap,
     now_secs: i64,
 ) -> Option<AuthIdentity> {
@@ -204,6 +250,9 @@ pub fn auth_identity(
     let token = raw_token.split('@').next().unwrap_or(&raw_token).trim();
     let hash = sha256_hex(token.as_bytes());
     if constant_time_eq(hash.as_bytes(), root_key_hash.as_bytes()) {
+        if !root_sign_in {
+            return None;
+        }
         return Some(AuthIdentity {
             profile_id: "admin".into(),
             profile_name: crate::admin::profile_name(conn, "admin"),
@@ -211,6 +260,8 @@ pub fn auth_identity(
             key_id: None,
             session_token: None,
             capabilities: Capabilities::default(),
+            via: "root",
+            shut_out: None,
         });
     }
     if token.starts_with("efk_") {
@@ -219,9 +270,11 @@ pub fn auth_identity(
     session_identity(conn, token, now_secs)
 }
 
-/// Returns a `Set-Cookie` header value for a session token.
-pub fn session_cookie_header(token: &str) -> String {
-    format!("{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000")
+/// A `Set-Cookie` header value for a session token that the browser keeps `seconds`, only over
+/// HTTPS where the browser came over HTTPS.
+pub fn session_cookie(token: &str, seconds: i64, secure: bool) -> String {
+    let secure = if secure { "; Secure" } else { "" };
+    format!("{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={seconds}{secure}")
 }
 
 /// Returns a `Set-Cookie` header value clearing the session cookie.

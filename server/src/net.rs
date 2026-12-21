@@ -1,0 +1,365 @@
+//! **Who is on the other end**: the address a connection came from, and the reverse proxies that may
+//! speak for the browser behind them.
+//!
+//! A header is something anybody can send. `X-Forwarded-For`, `X-Forwarded-Proto` and
+//! `X-Forwarded-Host` are believed only from an address in `EMUSERVER_TRUSTED_PROXIES`, and so are
+//! the sign-in headers of a proxy that signs people in ([`crate::proxy_auth`]).
+//!
+//! The listeners know the peer's address. [`stamp_peer`] writes it into every request as
+//! [`PEER_HEADER`], after taking away any header of that name that the client sent, so that the
+//! rest of the server reads it from the headers it already has.
+
+use std::net::{IpAddr, SocketAddr};
+
+use axum::extract::ConnectInfo;
+use axum::http::{HeaderMap, HeaderValue, header};
+
+/// The header [`stamp_peer`] writes the peer's address into. What a client sends under this name is
+/// thrown away first.
+pub const PEER_HEADER: &str = "x-emuserver-peer";
+
+/// The reverse proxies in front of this server, as addresses or networks (`10.0.0.5`,
+/// `172.16.0.0/12`, `fd00::/8`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Proxies {
+    nets: Vec<(IpAddr, u32)>,
+    text: String,
+}
+
+impl Proxies {
+    /// Reads a list separated by commas or spaces. What does not read as an address or a network is
+    /// left out, and said in `bad`.
+    pub fn parse(text: &str) -> (Self, Vec<String>) {
+        let mut nets = Vec::new();
+        let mut bad = Vec::new();
+        for entry in text
+            .split([',', ' ', '\n', '\t'])
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+        {
+            match network(entry) {
+                Some(net) => nets.push(net),
+                None => bad.push(entry.to_owned()),
+            }
+        }
+        let text = nets
+            .iter()
+            .map(|(ip, bits)| format!("{ip}/{bits}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        (Self { nets, text }, bad)
+    }
+
+    /// `EMUSERVER_TRUSTED_PROXIES`.
+    pub fn from_env() -> Self {
+        let raw = std::env::var("EMUSERVER_TRUSTED_PROXIES").unwrap_or_default();
+        let (proxies, bad) = Self::parse(&raw);
+        for entry in bad {
+            eprintln!(
+                "EMUSERVER_TRUSTED_PROXIES: '{entry}' is not an address or a network, and is left out"
+            );
+        }
+        proxies
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.nets.is_empty()
+    }
+
+    /// The list as it is used, each entry as `address/prefix`.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Whether an address is one of the proxies.
+    pub fn trusts(&self, address: IpAddr) -> bool {
+        let address = canonical(address);
+        self.nets
+            .iter()
+            .any(|&(net, bits)| contains(net, bits, address))
+    }
+
+    /// Whether a request came straight from one of the proxies.
+    pub fn trusts_peer(&self, headers: &HeaderMap) -> bool {
+        peer(headers).is_some_and(|p| self.trusts(p))
+    }
+}
+
+/// An IPv4 address that came as IPv6 (`::ffff:10.0.0.5`) is the IPv4 one.
+fn canonical(address: IpAddr) -> IpAddr {
+    match address {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(address, IpAddr::V4),
+        v4 @ IpAddr::V4(_) => v4,
+    }
+}
+
+/// `address` or `address/prefix`, host bits allowed.
+fn network(entry: &str) -> Option<(IpAddr, u32)> {
+    let (base, prefix) = entry.split_once('/').unwrap_or((entry, ""));
+    let base = canonical(base.trim_matches(['[', ']']).parse::<IpAddr>().ok()?);
+    let width = if base.is_ipv4() { 32 } else { 128 };
+    let bits = if prefix.is_empty() {
+        width
+    } else {
+        prefix.parse::<u32>().ok().filter(|b| *b <= width)?
+    };
+    Some((base, bits))
+}
+
+fn contains(net: IpAddr, bits: u32, address: IpAddr) -> bool {
+    let wide = |ip: IpAddr| match ip {
+        IpAddr::V4(v4) => (u128::from(u32::from(v4)), 32),
+        IpAddr::V6(v6) => (u128::from(v6), 128),
+    };
+    let ((n, nw), (a, aw)) = (wide(net), wide(address));
+    if nw != aw {
+        return false;
+    }
+    let shift = nw - bits;
+    shift >= 128 || (n >> shift) == (a >> shift)
+}
+
+/// The address a connection came from, as the listeners give it to [`stamp_peer`].
+#[derive(Clone, Copy, Debug)]
+pub struct Peer(pub SocketAddr);
+
+/// What the HTTPS listener (`axum_server`) gives.
+impl axum::extract::connect_info::Connected<SocketAddr> for Peer {
+    fn connect_info(target: SocketAddr) -> Self {
+        Self(target)
+    }
+}
+
+/// The middleware that writes the peer's address into every request. It goes on the whole router,
+/// under both listeners, which serve with `into_make_service_with_connect_info::<Peer>()`.
+pub async fn stamp_peer(
+    mut request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let peer = request
+        .extensions()
+        .get::<ConnectInfo<Peer>>()
+        .map(|info| info.0.0.ip());
+    let headers = request.headers_mut();
+    headers.remove(PEER_HEADER);
+    if let Some(peer) = peer
+        && let Ok(value) = HeaderValue::from_str(&canonical(peer).to_string())
+    {
+        headers.insert(PEER_HEADER, value);
+    }
+    next.run(request).await
+}
+
+/// The address the connection came from, as [`stamp_peer`] wrote it.
+pub fn peer(headers: &HeaderMap) -> Option<IpAddr> {
+    headers
+        .get(PEER_HEADER)?
+        .to_str()
+        .ok()?
+        .parse()
+        .ok()
+        .map(canonical)
+}
+
+/// The middleware of the plain HTTP listener: what says that a request came over this server's own
+/// HTTPS ([`HTTPS_HEADER`]) is taken away, as a client may have sent it.
+pub async fn mark_plain(
+    mut request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    request.headers_mut().remove(HTTPS_HEADER);
+    next.run(request).await
+}
+
+/// The browser's address: the peer's, or where the peer is a trusted proxy, the last address in
+/// `X-Forwarded-For` that is not one of the proxies.
+pub fn client_ip(proxies: &Proxies, headers: &HeaderMap) -> Option<IpAddr> {
+    let peer = peer(headers)?;
+    if !proxies.trusts(peer) {
+        return Some(peer);
+    }
+    let mut chain: Vec<IpAddr> = Vec::new();
+    for value in headers.get_all("x-forwarded-for") {
+        let Ok(text) = value.to_str() else {
+            return Some(peer);
+        };
+        for one in text.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            match one.trim_matches(['[', ']']).parse::<IpAddr>() {
+                Ok(ip) => chain.push(canonical(ip)),
+                // One that is no address: nothing before it can be believed.
+                Err(_) => return Some(peer),
+            }
+        }
+    }
+    Some(
+        chain
+            .into_iter()
+            .rev()
+            .find(|ip| !proxies.trusts(*ip))
+            .unwrap_or(peer),
+    )
+}
+
+/// What a client said in a forwarded header, the first of a list.
+fn forwarded<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers
+        .get(name)?
+        .to_str()
+        .ok()?
+        .split(',')
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// Whether the browser reached this server over HTTPS: the HTTPS listener says so for itself, and a
+/// trusted proxy in `X-Forwarded-Proto`.
+pub fn is_https(proxies: &Proxies, headers: &HeaderMap) -> bool {
+    if headers.get(HTTPS_HEADER).is_some() {
+        return true;
+    }
+    proxies.trusts_peer(headers) && forwarded(headers, "x-forwarded-proto") == Some("https")
+}
+
+/// The header the HTTPS listener stamps on what it serves, after taking away a client's.
+pub const HTTPS_HEADER: &str = "x-emuserver-https";
+
+/// The address the browser opened, `https://host[:port]`: `EMUSERVER_PUBLIC_URL` where it is set,
+/// else what a trusted proxy forwards, else the request's own `Host`.
+pub fn public_url(proxies: &Proxies, headers: &HeaderMap) -> String {
+    if let Ok(env_url) = std::env::var("EMUSERVER_PUBLIC_URL") {
+        let trimmed = env_url.trim().trim_end_matches('/');
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    request_url(proxies, headers)
+}
+
+/// The address of the request alone, `EMUSERVER_PUBLIC_URL` left aside.
+pub fn request_url(proxies: &Proxies, headers: &HeaderMap) -> String {
+    let trusted = proxies.trusts_peer(headers);
+    let proto = if is_https(proxies, headers) {
+        "https"
+    } else {
+        "http"
+    };
+    let fits = |s: &&str| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_graphic() && c != '/' && c != '\\')
+    };
+    let host = trusted
+        .then(|| forwarded(headers, "x-forwarded-host"))
+        .flatten()
+        .filter(fits)
+        .or_else(|| {
+            headers
+                .get(header::HOST)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(fits)
+        })
+        .unwrap_or("127.0.0.1:8000");
+    let prefix = trusted
+        .then(|| forwarded(headers, "x-forwarded-prefix"))
+        .flatten()
+        .map(|p| p.trim_end_matches('/'))
+        .filter(|p| {
+            p.starts_with('/') && !p.contains("//") && p.chars().all(|c| c.is_ascii_graphic())
+        })
+        .unwrap_or("");
+    format!("{proto}://{host}{prefix}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn from(peer: &str, more: &[(&str, &str)]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(PEER_HEADER, peer.parse().unwrap());
+        for (name, value) in more {
+            headers.append(
+                axum::http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                value.parse().unwrap(),
+            );
+        }
+        headers
+    }
+
+    #[test]
+    fn a_network_holds_the_addresses_its_prefix_names() {
+        let (proxies, bad) =
+            Proxies::parse("10.0.0.5, 172.16.0.0/12 fd00::/8, nonsense, 1.2.3.4/33");
+        assert_eq!(bad, ["nonsense", "1.2.3.4/33"]);
+        assert!(proxies.trusts("10.0.0.5".parse().unwrap()));
+        assert!(!proxies.trusts("10.0.0.6".parse().unwrap()));
+        assert!(proxies.trusts("172.31.255.1".parse().unwrap()));
+        assert!(!proxies.trusts("172.32.0.1".parse().unwrap()));
+        assert!(proxies.trusts("fd12::1".parse().unwrap()));
+        assert!(
+            proxies.trusts("::ffff:10.0.0.5".parse().unwrap()),
+            "an IPv4 address as IPv6"
+        );
+        assert_eq!(proxies.text(), "10.0.0.5/32,172.16.0.0/12,fd00::/8");
+        let (all, _) = Proxies::parse("0.0.0.0/0");
+        assert!(all.trusts("8.8.8.8".parse().unwrap()));
+        assert!(Proxies::parse("").0.is_empty());
+    }
+
+    #[test]
+    fn a_forwarded_address_counts_only_from_a_trusted_proxy() {
+        let (proxies, _) = Proxies::parse("10.0.0.5");
+        let stranger = from("203.0.113.9", &[("x-forwarded-for", "1.1.1.1")]);
+        assert_eq!(
+            client_ip(&proxies, &stranger),
+            Some("203.0.113.9".parse().unwrap())
+        );
+        let proxied = from("10.0.0.5", &[("x-forwarded-for", "1.1.1.1, 198.51.100.7")]);
+        assert_eq!(
+            client_ip(&proxies, &proxied),
+            Some("198.51.100.7".parse().unwrap()),
+            "the last one the proxy added"
+        );
+        let chained = from("10.0.0.5", &[("x-forwarded-for", "198.51.100.7, 10.0.0.5")]);
+        assert_eq!(
+            client_ip(&proxies, &chained),
+            Some("198.51.100.7".parse().unwrap())
+        );
+        let garbage = from("10.0.0.5", &[("x-forwarded-for", "1.1.1.1, nonsense")]);
+        assert_eq!(
+            client_ip(&proxies, &garbage),
+            Some("10.0.0.5".parse().unwrap())
+        );
+        assert_eq!(
+            client_ip(&proxies, &HeaderMap::new()),
+            None,
+            "no peer stamped"
+        );
+    }
+
+    #[test]
+    fn the_address_of_a_request_takes_forwarded_headers_only_from_a_trusted_proxy() {
+        let (proxies, _) = Proxies::parse("10.0.0.5");
+        let forwarded = [
+            ("host", "emuserver:8000"),
+            ("x-forwarded-proto", "https"),
+            ("x-forwarded-host", "games.example.com"),
+            ("x-forwarded-prefix", "/play/"),
+        ];
+        assert_eq!(
+            request_url(&proxies, &from("10.0.0.5", &forwarded)),
+            "https://games.example.com/play"
+        );
+        assert_eq!(
+            request_url(&proxies, &from("203.0.113.9", &forwarded)),
+            "http://emuserver:8000"
+        );
+        let mut secure = from("203.0.113.9", &[("host", "box:8443")]);
+        secure.insert(HTTPS_HEADER, HeaderValue::from_static("1"));
+        assert_eq!(request_url(&proxies, &secure), "https://box:8443");
+        let evil = from("10.0.0.5", &[("x-forwarded-host", "a/b"), ("host", "box")]);
+        assert_eq!(request_url(&proxies, &evil), "http://box");
+    }
+}

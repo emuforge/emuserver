@@ -1,12 +1,17 @@
 //! `emuserver`: self-hosted server for emuforge games, wasm cores, versioned saves, and the
 //! browser-compiled emuforge frontend.
 
+mod accounts;
 mod admin;
 mod auth;
 mod live;
+mod net;
+mod oidc;
+mod proxy_auth;
 mod rooms;
 mod saves;
 mod shelf;
+mod signin;
 mod streams;
 mod web;
 mod webcores;
@@ -73,6 +78,12 @@ struct AppState {
     streams: Arc<streams::Streams>,
     rooms: Arc<rooms::Rooms>,
     rate_limiter: Arc<streams::RateLimiter>,
+    /// `EMUSERVER_TRUSTED_PROXIES`.
+    proxies: net::Proxies,
+    /// The sign-in settings of the environment, under what an admin wrote ([`signin::load`]).
+    signin_env: signin::Settings,
+    oidc: Arc<oidc::Oidc>,
+    proxy_check: Arc<proxy_auth::Check>,
 }
 
 impl AppState {
@@ -123,11 +134,14 @@ fn init_db(path: &Path) -> Result<Connection, String> {
 }
 
 fn check_auth(state: &AppState, headers: &HeaderMap) -> Result<auth::AuthIdentity, Response> {
-    let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    auth::auth_identity(&db, &state.root_key_hash, headers, now_secs()).ok_or_else(|| {
+    let ident = accounts::identify_any(state, headers).ok_or_else(|| {
         (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "unauthorized" })))
             .into_response()
-    })
+    })?;
+    match ident.shut_out {
+        None => Ok(ident),
+        Some(why) => Err(accounts::shut_out_answer(why)),
+    }
 }
 
 fn check_admin(state: &AppState, headers: &HeaderMap) -> Result<auth::AuthIdentity, Response> {
@@ -150,29 +164,10 @@ fn check_key_admin(state: &AppState, headers: &HeaderMap) -> Result<auth::AuthId
     Err((StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": error }))).into_response())
 }
 
-fn public_url_for(headers: &HeaderMap) -> String {
-    if let Ok(env_url) = std::env::var("EMUSERVER_PUBLIC_URL") {
-        let trimmed = env_url.trim().trim_end_matches('/');
-        if !trimmed.is_empty() {
-            return trimmed.to_owned();
-        }
-    }
-    let proto = headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .map(str::trim)
-        .filter(|s| *s == "http" || *s == "https")
-        .unwrap_or("http");
-    let host = headers
-        .get("x-forwarded-host")
-        .or_else(|| headers.get(header::HOST))
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("127.0.0.1:8000");
-    format!("{proto}://{host}")
+/// The address the browser opened: `EMUSERVER_PUBLIC_URL`, or what a trusted proxy forwards, or
+/// the request's own ([`net::public_url`]).
+fn public_url_for(state: &AppState, headers: &HeaderMap) -> String {
+    net::public_url(&state.proxies, headers)
 }
 
 fn settings_kv_key(profile_id: &str) -> String {
@@ -208,17 +203,18 @@ struct LoginReq {
 }
 
 async fn api_me(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let ident = {
-        let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        auth::auth_identity(&db, &state.root_key_hash, &headers, now_secs())
-    };
+    // The page asks this first: a proxy that signs people in is checked before it is answered.
+    accounts::settle_proxy(&state, &headers).await;
+    let ident = accounts::identify_any(&state, &headers);
     match ident {
         Some(i) => Json(serde_json::json!({
-            "authenticated": true,
+            "authenticated": i.shut_out.is_none(),
             "user": i.profile_name,
             "profile_id": i.profile_id,
             "is_admin": i.is_admin,
             "capabilities": i.capabilities,
+            "via": i.via,
+            "shut_out": i.shut_out,
         }))
         .into_response(),
         None => Json(serde_json::json!({
@@ -236,13 +232,9 @@ async fn api_login(
     headers: HeaderMap,
     Json(req): Json<LoginReq>,
 ) -> Response {
-    let bucket = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("local");
+    // By the browser's address, which a client cannot make up: `X-Forwarded-For` counts only from
+    // a trusted proxy.
+    let bucket = net::client_ip(&state.proxies, &headers).map_or_else(|| "unknown".to_owned(), |ip| ip.to_string());
     if !state.rate_limiter.allow(&format!("login:{bucket}"), 20, std::time::Duration::from_secs(60)) {
         return (
             StatusCode::TOO_MANY_REQUESTS,
@@ -253,16 +245,27 @@ async fn api_login(
     let raw = req.key.trim();
     let cleaned = raw.split('@').next().unwrap_or(raw).trim();
     let candidate_hash = auth::sha256_hex(cleaned.as_bytes());
+    let root_sign_in = state.signin_env.root_sign_in;
     let (profile_id, profile_name, is_admin, key_id) = if auth::constant_time_eq(
         candidate_hash.as_bytes(),
         state.root_key_hash.as_bytes(),
     ) {
+        if !root_sign_in {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": "the root key does not sign in here (EMUSERVER_ROOT_SIGN_IN=false)" })),
+            )
+                .into_response();
+        }
         ("admin".to_owned(), admin::profile_name(&state.db(), "admin"), true, None)
     } else if cleaned.starts_with("efk_") {
         let Some(ident) = admin::verify_api_key(&state.db(), cleaned, now_secs()) else {
             return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "invalid or expired key" })))
                 .into_response();
         };
+        if let Some(why) = ident.shut_out {
+            return accounts::shut_out_answer(why);
+        }
         (ident.profile_id, ident.profile_name, ident.is_admin, ident.key_id)
     } else {
         return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "invalid key" })))
@@ -288,20 +291,23 @@ async fn api_login(
         "is_admin": is_admin,
     }))
     .into_response();
-    if let Ok(val) = HeaderValue::from_str(&auth::session_cookie_header(&token)) {
+    let secure = net::is_https(&state.proxies, &headers);
+    if let Ok(val) = HeaderValue::from_str(&auth::session_cookie(&token, auth::SESSION_SECONDS, secure)) {
         resp.headers_mut().insert(header::SET_COOKIE, val);
     }
     resp
 }
 
 async fn api_logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    // Where the sign-in came from elsewhere, the page is told where it ends there too.
+    let logout_url = accounts::sign_out(&state, &headers);
     if let Some(token) = auth::extract_token(&headers) {
         let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         auth::delete_session(&db, &token);
         drop(db);
         state.live.cut(|who| who.session_token.as_deref() == Some(token.as_str()));
     }
-    let mut resp = Json(serde_json::json!({ "ok": true })).into_response();
+    let mut resp = Json(serde_json::json!({ "ok": true, "logout_url": logout_url })).into_response();
     if let Ok(val) = HeaderValue::from_str(&auth::clear_cookie_header()) {
         resp.headers_mut().insert(header::SET_COOKIE, val);
     }
@@ -1108,7 +1114,7 @@ async fn api_server_info(State(state): State<Arc<AppState>>, headers: HeaderMap)
     let creds = frontend::meta::creds::Credentials::read(&state.data_dir);
     Json(serde_json::json!({
         "version": VERSION,
-        "public_url": public_url_for(&headers),
+        "public_url": public_url_for(&state, &headers),
         "current_profile": ident.profile_id,
         "current_profile_name": ident.profile_name,
         "is_admin": ident.is_admin,
@@ -1259,7 +1265,7 @@ async fn api_server_create_key(
         let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         admin::create_key(&db, &req.name, &target_profile, &client, req.expires_days, now_secs())
     };
-    let public_url = public_url_for(&headers);
+    let public_url = public_url_for(&state, &headers);
     match res {
         Ok((info, key)) => {
             let pairing_string = frontend::qr::pairing_text(&key, &public_url);
@@ -1744,10 +1750,7 @@ async fn api_room_ws(
     ws: WebSocketUpgrade,
 ) -> Response {
     let Some(room) = state.rooms.get(&id) else { return not_found("room not found") };
-    let ident = {
-        let db = state.db();
-        auth::auth_identity(&db, &state.root_key_hash, &headers, now_secs())
-    };
+    let ident = accounts::identify(&state, &headers);
     let invited = q.invite.as_deref().and_then(|token| room.invited(token));
     // An invite says what its holder is in the room, whoever they are signed in as; someone signed
     // in goes by their profile's name.
@@ -2020,10 +2023,7 @@ fn resolve_stream_socket(
     id: &str,
     invite: Option<&str>,
 ) -> Result<PathBuf, Response> {
-    let ident = {
-        let db = state.db();
-        auth::auth_identity(&db, &state.root_key_hash, headers, now_secs())
-    };
+    let ident = accounts::identify(state, headers);
     let (profile_id, is_admin) = match &ident {
         Some(i) => (Some(i.profile_id.as_str()), i.is_admin),
         None => (None, false),
@@ -2132,6 +2132,8 @@ async fn main() {
 
     let (root_key, created) =
         auth::load_or_create_root_key(&data_dir).expect("root key initialization failed");
+    let proxies = net::Proxies::from_env();
+    let signin_env = signin::Settings::from_env();
     let root_key_hash = auth::sha256_hex(root_key.as_bytes());
     let saves_dir = data_dir.join("saves");
     let art_dir = data_dir.join("pictures");
@@ -2201,6 +2203,12 @@ async fn main() {
         eprintln!("  root key (generated, saved to {}/root_key): {root_key}", data_dir.display());
     } else {
         eprintln!("  root key:  loaded from {}/root_key", data_dir.display());
+    }
+    if !signin_env.root_sign_in {
+        eprintln!("  root key:  does not sign in (EMUSERVER_ROOT_SIGN_IN=false)");
+    }
+    if !proxies.is_empty() {
+        eprintln!("  trusted proxies: {}", proxies.text());
     }
 
     let db = Arc::new(Mutex::new(conn));
@@ -2281,6 +2289,10 @@ async fn main() {
         streams: Arc::clone(&streams_reg),
         rooms: rooms_reg,
         rate_limiter: Arc::new(streams::RateLimiter::default()),
+        proxies,
+        signin_env,
+        oidc: Arc::new(oidc::Oidc::default()),
+        proxy_check: Arc::new(proxy_auth::Check::default()),
     });
 
     let _ = app_slot.set(Arc::downgrade(&state));
@@ -2288,6 +2300,12 @@ async fn main() {
         .route("/api/me", get(api_me))
         .route("/api/auth/login", post(api_login))
         .route("/api/auth/logout", post(api_logout))
+        .route("/api/auth/config", get(accounts::api_auth_config))
+        .route(proxy_auth::CHECK_PATH, get(accounts::api_proxy_check))
+        .route("/api/auth/oidc/login", get(accounts::api_oidc_login))
+        .route("/api/auth/oidc/callback", get(accounts::api_oidc_callback))
+        .route("/api/server/signin", get(accounts::api_signin_get).put(accounts::api_signin_put))
+        .route("/api/server/signin/test", post(accounts::api_signin_test))
         .route("/api/cores", get(api_cores))
         .route("/api/cores/coming", get(api_cores_coming))
         .route("/api/cores/check", post(api_cores_check))
@@ -2311,7 +2329,10 @@ async fn main() {
         .route("/api/server/info", get(api_server_info))
         .route("/api/server/profiles", get(api_server_list_profiles).post(api_server_create_profile))
         .route("/api/server/profiles/switch", post(api_server_switch_profile))
-        .route("/api/server/profiles/{id}", axum::routing::delete(api_server_delete_profile))
+        .route(
+            "/api/server/profiles/{id}",
+            axum::routing::delete(api_server_delete_profile).patch(accounts::api_profile_patch),
+        )
         .route("/api/server/folders", post(api_server_add_folder).delete(api_server_remove_folder))
         .route("/api/server/keys", post(api_server_create_key))
         .route("/api/server/keys/{id}", axum::routing::delete(api_server_revoke_key))
@@ -2339,14 +2360,20 @@ async fn main() {
         .route("/", get(serve_index))
         .route("/{*path}", get(serve_static))
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
+        // Every request carries the address it came from, which a client cannot make up.
+        .layer(axum::middleware::from_fn(net::stamp_peer))
         .with_state(state);
 
     if let Some((bind, cert, key)) = secure {
         tokio::spawn(serve_secure(app.clone(), bind, cert, key));
     }
+    // What says that a request came over this server's own HTTPS is never taken from a client.
+    let plain = app.layer(axum::middleware::from_fn(net::mark_plain));
     let listener = tokio::net::TcpListener::bind(bind).await.expect("failed to bind");
     tokio::select! {
-        done = async { axum::serve(NoDelayTcpListener(listener), app).await } => done.expect("server error"),
+        done = async {
+            axum::serve(NoDelayTcpListener(listener), plain.into_make_service_with_connect_info::<net::Peer>()).await
+        } => done.expect("server error"),
         () = told_to_stop() => {
             eprintln!("emuserver stops");
             streams_reg.stop_all();
@@ -2380,6 +2407,13 @@ impl axum::serve::Listener for NoDelayTcpListener {
 
     fn local_addr(&self) -> std::io::Result<Self::Addr> {
         self.0.local_addr()
+    }
+}
+
+/// What the plain listener gives [`net::stamp_peer`]: the address of the other end.
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, NoDelayTcpListener>> for net::Peer {
+    fn connect_info(stream: axum::serve::IncomingStream<'_, NoDelayTcpListener>) -> Self {
+        Self(*stream.remote_addr())
     }
 }
 
@@ -2467,7 +2501,8 @@ async fn serve_secure(app: Router, bind: SocketAddr, cert: PathBuf, key: PathBuf
             if let Some(Ok(host)) = host {
                 headers.entry(header::HOST).or_insert(host);
             }
-            headers.entry("x-forwarded-proto").or_insert(HeaderValue::from_static("https"));
+            headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+            headers.insert(net::HTTPS_HEADER, HeaderValue::from_static("1"));
             next.run(request)
         },
     ));
@@ -2475,7 +2510,11 @@ async fn serve_secure(app: Router, bind: SocketAddr, cert: PathBuf, key: PathBuf
     // not after Nagle's wait for the delayed ACK.
     let acceptor = axum_server::tls_rustls::RustlsAcceptor::new(config)
         .acceptor(axum_server::accept::NoDelayAcceptor::new());
-    if let Err(e) = axum_server::bind(bind).acceptor(acceptor).serve(app.into_make_service()).await {
+    if let Err(e) = axum_server::bind(bind)
+        .acceptor(acceptor)
+        .serve(app.into_make_service_with_connect_info::<net::Peer>())
+        .await
+    {
         eprintln!("no HTTPS: {e}");
     }
 }

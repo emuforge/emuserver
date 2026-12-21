@@ -682,6 +682,7 @@ version = "0.1.1"
 dependencies = [
  "axum",
  "axum-server",
+ "base64 0.22.1",
  "flate2",
  "forge-app",
  "forge-disc",
@@ -693,6 +694,7 @@ dependencies = [
  "getrandom 0.3.4",
  "http",
  "log",
+ "ring",
  "rusqlite",
  "rustls",
  "serde",
@@ -974,6 +976,7 @@ version = "0.1.0"
 name = "forge-stream"
 version = "0.1.0"
 dependencies = [
+ "libloading",
  "openh264",
  "opus",
  "serde",

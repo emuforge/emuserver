@@ -69,6 +69,7 @@ pub fn init_tables(conn: &Connection, now_secs: i64) -> Result<(), String> {
         "ALTER TABLE sessions ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 1",
         "ALTER TABLE sessions ADD COLUMN key_id TEXT",
         "ALTER TABLE saves ADD COLUMN profile_id TEXT NOT NULL DEFAULT 'admin'",
+        "ALTER TABLE sessions ADD COLUMN via TEXT NOT NULL DEFAULT ''",
     ] {
         let _ = conn.execute(sql, []);
     }
@@ -85,9 +86,33 @@ pub fn init_tables(conn: &Connection, now_secs: i64) -> Result<(), String> {
         "INSERT OR IGNORE INTO profiles (id, name, is_admin, created_at) VALUES ('admin', 'Admin', 1, ?1)",
         params![now_secs],
     );
+    crate::signin::init(conn)?;
     keep_by_game(conn)
         .and_then(|()| crate::saves::init(conn))
         .map_err(|e| format!("the saves of an older version: {e}"))
+}
+
+/// Whether a profile is an admin: by its own switch, or because the provider put its login in the
+/// admins' group at its last sign-in. A held or switched-off login is no admin.
+pub fn is_admin(conn: &Connection, id: &str) -> bool {
+    if crate::signin::shut_out(conn, id).is_some() {
+        return false;
+    }
+    profile_role(conn, id).is_some_and(|(_, admin)| admin) || crate::signin::provider_admin(conn, id)
+}
+
+/// Makes a profile an admin or not (never the root's, which always is).
+pub fn set_admin(conn: &Connection, id: &str, admin: bool) -> Result<(), String> {
+    if id == "admin" {
+        return Err("the root's profile is always the admin".into());
+    }
+    let changed = conn
+        .execute("UPDATE profiles SET is_admin = ?2 WHERE id = ?1", params![id, i64::from(admin)])
+        .map_err(|e| format!("change the profile: {e}"))?;
+    if changed == 0 {
+        return Err("there is no such profile".into());
+    }
+    Ok(())
 }
 
 /// Lists all profiles (`admin` first, then by creation time).
@@ -149,7 +174,8 @@ pub fn delete_profile(conn: &Connection, id: &str) -> bool {
     let _ = conn.execute("UPDATE api_keys SET revoked = 1 WHERE profile_id = ?1", params![id]);
     let _ = conn.execute("DELETE FROM sessions WHERE profile_id = ?1", params![id]);
     let _ = conn.execute("DELETE FROM files WHERE profile = ?1", params![id]);
-    conn.execute("DELETE FROM profiles WHERE id = ?1 AND is_admin = 0", params![id])
+    crate::signin::forget(conn, id);
+    conn.execute("DELETE FROM profiles WHERE id = ?1", params![id])
         .map_or(false, |n| n > 0)
 }
 
@@ -327,14 +353,19 @@ pub fn verify_api_key(
         "UPDATE api_keys SET last_used = ?1 WHERE id = ?2",
         params![now_secs, id],
     );
-    let (prof_name, is_admin) = profile_role(conn, &profile_id)?;
+    let (prof_name, _) = profile_role(conn, &profile_id)?;
+    // A login's keys sleep while it has no sign-in, and wake at its next one.
+    let shut_out = crate::signin::shut_out(conn, &profile_id)
+        .or_else(|| (!crate::signin::keys_awake(conn, &profile_id, now_secs)).then_some("dormant"));
     Some(crate::auth::AuthIdentity {
+        is_admin: shut_out.is_none() && is_admin(conn, &profile_id),
         profile_id,
         profile_name: prof_name,
-        is_admin,
         key_id: Some(id.to_owned()),
         session_token: None,
         capabilities: crate::auth::Capabilities::default(),
+        via: "key",
+        shut_out,
     })
 }
 
