@@ -2480,8 +2480,9 @@ function openRoom(id, { req, invite = null, stream = null }) {
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
   url.searchParams.set("client", "web");
   if (invite) url.searchParams.set("invite", invite);
+  // Someone signed in goes by their profile's name; a guest by the one they chose.
   const name = localStorage.getItem("emuserver_room_name");
-  if (name) url.searchParams.set("name", name);
+  if (name && !signedIn) url.searchParams.set("name", name);
   const ws = new WebSocket(url);
   const room = { id, ws, req, invite, stream, ticket: null, generation: 0, isHost: false, changing: false };
   activeRoom = room;
@@ -2532,7 +2533,7 @@ function roomHeard(room, text) {
     if (said?.toast && msg.type !== "ended" && isPaused) menuTold(said.toast);
     if (said?.beep) chatBeep();
     // Someone who came by a link chooses their name once in a tab, as in SealSkin's room.
-    if (msg.type === "welcome" && room.invite && !sessionStorage.getItem(`emuserver_room_joined_${room.id}`)) {
+    if (msg.type === "welcome" && room.invite && !signedIn && !sessionStorage.getItem(`emuserver_room_joined_${room.id}`)) {
       const me = msg.room.members.find((m) => m.id === msg.you);
       const suggested = writeUtf8(localStorage.getItem("emuserver_room_name") || me?.name || "");
       ui.ef_bar_ask_name(suggested.ptr, suggested.len);

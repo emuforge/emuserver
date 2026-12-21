@@ -1749,9 +1749,12 @@ async fn api_room_ws(
         auth::auth_identity(&db, &state.root_key_hash, &headers, now_secs())
     };
     let invited = q.invite.as_deref().and_then(|token| room.invited(token));
+    // An invite says what its holder is in the room, whoever they are signed in as; someone signed
+    // in goes by their profile's name.
     let (coming, name) = match (&ident, invited) {
-        (Some(i), _) if i.profile_id == room.host.profile_id => (rooms::Coming::Host, i.profile_name.clone()),
-        (_, Some(coming)) => (coming, if q.name.is_empty() { ident.as_ref().map(|i| i.profile_name.clone()).unwrap_or_default() } else { q.name.clone() }),
+        (Some(i), Some(coming)) => (coming, i.profile_name.clone()),
+        (None, Some(coming)) => (coming, q.name.clone()),
+        (Some(i), None) if i.profile_id == room.host.profile_id => (rooms::Coming::Host, i.profile_name.clone()),
         (Some(i), None) if room.listed() => (rooms::Coming::Player, i.profile_name.clone()),
         _ => return not_found("room not found or access denied"),
     };

@@ -121,6 +121,13 @@ async def check(http_url, root):
     player = await Person.come(url, room, f"&invite={host.links['play']}&name=Pat")
     viewer = await Person.come(url, room, f"&invite={host.links['watch']}&name=Vic")
     assert player.links is None and viewer.links is None, "only the host has the links"
+    # The host's own profile on the link to watch watches: the link says what one is in the room.
+    twin = await Person.come(url, room, f"&invite={host.links['watch']}", cookie=host_http.cookie())
+    mine = next(m for m in twin.room["members"] if m["id"] == twin.you)
+    assert twin.links is None and mine["role"] == "viewer", f"the link to watch makes a viewer of the host's profile: {mine}"
+    assert mine["name"] == next(m for m in host.room["members"] if m["id"] == host.you)["name"], "a profile goes by its name"
+    await twin.ws.close()
+    print("ok   the link to watch makes a viewer of anyone, the host's own profile too, by its name")
     await host.until("the player sits in the second seat and the viewer in none",
                      lambda p: p.room["seats"][:2] == [host.you, player.you] and viewer.you not in p.room["seats"])
     try:

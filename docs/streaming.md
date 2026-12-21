@@ -73,7 +73,8 @@ the left:
 - Your own tile and each other player's, with the controllers they hold.
 - The **invite card**, for the host: it turns over to the **Player Invite Link** and the **Viewer Invite Link**, which
   it copies. Hand each to whom it is for. Anyone with a link comes in from a browser, without a profile on the server,
-  and chooses a name.
+  and chooses a name; someone signed in goes by their profile's name. The link says what one is in the room, even
+  for the host's own profile.
 
 The **chat** is docked at the bar's right and grows when you write in it; a line can answer another. What is said
 while it is closed peeks over the game a moment, and who came, left or was given a controller is said in it. The handle
