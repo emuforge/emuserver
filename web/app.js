@@ -1746,8 +1746,19 @@ function drawPicker() {
 // What this browser's decoder takes, asked once, as Selkies' web core asks it: the stream's settings
 // offer only that, and what was chosen elsewhere falls back (forge-stream's `caps`).
 let decodes = null;
+let decodedNames = [];
+
+// Tells the room which encoders this browser decodes, once it is in one and knows: the room shows
+// who cannot see the stream, and its host chooses. An unanswered codec counts as decoded, as the
+// stream's settings count it.
+function sayDecodes() {
+  if (!decodes) return;
+  sendRoom({ type: "decodes", plays: decodedNames.filter((_, n) => decodes.codecs[n] !== false) });
+}
+
 async function probeDecodes() {
   const probes = readOutJson(ui.ef_stream_probes()) || [];
+  decodedNames = probes.map(([name]) => name);
   const ask = async (codec, codedWidth, codedHeight) => {
     if (!codec) return null;
     if (typeof VideoDecoder === "undefined") return false;
@@ -1764,6 +1775,7 @@ async function probeDecodes() {
     fullColor.push(await ask(full, 320, 240));
   }
   decodes = { codecs, full_color: fullColor };
+  sayDecodes();
   const said = writeUtf8(JSON.stringify(decodes));
   ui.ef_stream_decodes(said.ptr, said.len);
   said.free();
@@ -2567,6 +2579,7 @@ function roomHeard(room, text) {
       suggested.free();
     }
     if (msg.type === "welcome") ui.ef_bar_utc_offset(-new Date().getTimezoneOffset());
+    if (msg.type === "welcome") sayDecodes();
     // The host's theme is the room's: its guests see the room as the host does.
     if (msg.type === "welcome" && msg.links) {
       const len = ui.ef_theme_lines();

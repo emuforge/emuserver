@@ -148,9 +148,15 @@ async def check(http_url, root):
     frames = await media_frames(url, room, viewer.ticket)
     assert frames > 30, f"the viewer sees the game ({frames} frames)"
     print(f"ok   the viewer sees the game ({frames} frames in a second) and the player's game socket says hello")
+    assert host.room.get("encoder") == "H.264", f"the room says its stream's encoder: {host.room.get('encoder')}"
+    await viewer.ws.send(json.dumps({"type": "decodes", "plays": ["H.264", "VP9"]}))
+    await host.until("the viewer says what their decoder takes",
+                     lambda p: next(m for m in p.room["members"] if m["id"] == viewer.you).get("plays") == ["H.264", "VP9"])
     async with websockets.connect(f"{url}/api/rooms/{room}/game?ticket={host.ticket}") as game:
         await game.recv()
         await game.send(json.dumps({"type": "stream", "id": "stream_encoder", "value": "H.265"}))
+        await host.until("the room shows the host's new encoder, which the viewer cannot decode",
+                         lambda p: p.room.get("encoder") == "H.265")
         await asyncio.sleep(1.5)
         codecs = set()
         frames = await media_frames(url, room, viewer.ticket, 1.5, codecs)

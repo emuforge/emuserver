@@ -73,6 +73,9 @@ def main():
             stream_check.wait(page, "the page watches the game", "window.__emuserver.streamed()?.picture", 30)
             stream_check.wait(page, "the page has asked its decoder", "window.__emuserver.decodes?.()", 10)
             offered = page.evaluate("window.__emuserver.decodes()")
+            said = [n for n, ok in zip(["H.264", "AV1", "H.265", "VP9"], offered["codecs"]) if ok is not False]
+            run(host.until("and tells the room",
+                           lambda p: any(m.get("plays") == said for m in p.room["members"] if m["role"] == "viewer")))
             for n, encoder in enumerate(ENCODERS):
                 if offered and offered["codecs"][n] is False:
                     print(f"--   {encoder}: this browser does not decode it, and the page does not offer it")

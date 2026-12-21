@@ -53,6 +53,14 @@ pub struct Host {
     pub stream_settings: serde_json::Map<String, serde_json::Value>,
 }
 
+impl Host {
+    /// The encoder their stream settings start a game's stream in.
+    #[must_use]
+    pub fn encoder(&self) -> &'static str {
+        forge_stream::caps::encoder_named(self.stream_settings.get("stream_encoder").and_then(|v| v.as_str()).unwrap_or(""))
+    }
+}
+
 /// A room as the list of live rooms has it.
 #[derive(Clone, Debug, Serialize)]
 pub struct Listed {
@@ -185,6 +193,15 @@ impl Room {
         Self::broadcast(inner, &FromRoom::State { room });
     }
 
+    /// The host changed the stream's encoder: everyone sees who cannot decode it.
+    pub fn set_encoder(&self, encoder: &str) {
+        let mut inner = self.lock();
+        if inner.state.encoder.as_deref() != Some(encoder) {
+            inner.state.encoder = Some(encoder.to_owned());
+            Self::changed(&mut inner);
+        }
+    }
+
     fn notice(inner: &Inner, text: impl Into<String>) {
         Self::broadcast(inner, &FromRoom::Notice { text: text.into() });
     }
@@ -216,7 +233,7 @@ impl Room {
         if name.is_empty() {
             name = format!("Guest {id}");
         }
-        let member = Member { id, name, role, client: client.chars().take(8).collect() };
+        let member = Member { id, name, role, client: client.chars().take(8).collect(), plays: None };
         let (out, rx) = mpsc::unbounded_channel();
         let host_seated = inner.state.seats.iter().flatten().any(|held| {
             inner.people.iter().any(|p| p.member.id == *held && p.member.role == Role::Host)
@@ -359,6 +376,16 @@ impl Room {
                     }
                 }
             }
+            ToRoom::Decodes { plays } => {
+                let plays: Vec<String> =
+                    plays.iter().take(8).map(|p| forge_stream::caps::encoder_named(p).to_owned()).collect();
+                if let Some(person) = inner.people.iter_mut().find(|p| p.member.id == id)
+                    && person.member.plays.as_ref() != Some(&plays)
+                {
+                    person.member.plays = Some(plays);
+                    Self::changed(&mut inner);
+                }
+            }
             ToRoom::Theme { lines } => {
                 let lines: String = lines.chars().take(4096).collect();
                 if inner.state.theme.as_deref() != Some(lines.as_str()) {
@@ -456,6 +483,7 @@ impl Rooms {
                 generation: 1,
             },
             listed,
+            encoder: Some(host.encoder().to_owned()),
             ..RoomState::default()
         };
         let room = Arc::new(Room {
@@ -552,6 +580,8 @@ impl Rooms {
                             system: stream.system.clone(),
                             generation: inner.state.game.generation + 1,
                         };
+                        // The new game's stream starts with the host's settings again.
+                        inner.state.encoder = Some(room.host.encoder().to_owned());
                         let old = std::mem::replace(&mut inner.stream, stream);
                         Room::changed(&mut inner);
                         Some(old)
@@ -701,6 +731,12 @@ pub async fn game_socket(room: Arc<Room>, member: Member, client: WebSocket, soc
                 continue;
             };
             let Ok(parsed) = serde_json::from_str::<ToGame>(text.as_str()) else { continue };
+            if member.role == Role::Host
+                && let ToGame::Stream { id, value } = &parsed
+                && id == "stream_encoder"
+            {
+                room.set_encoder(forge_stream::caps::encoder_named(value));
+            }
             if let Some(allowed) = admit(&state(), &member, parsed)
                 && u_sink.send(TungMsg::Text(allowed.to_text().into())).await.is_err()
             {
@@ -740,7 +776,7 @@ mod tests {
     use super::*;
 
     fn member(id: u32, role: Role) -> Member {
-        Member { id, name: format!("m{id}"), role, client: "web".into() }
+        Member { id, name: format!("m{id}"), role, client: "web".into(), plays: None }
     }
 
     fn state() -> RoomState {
