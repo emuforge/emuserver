@@ -7,6 +7,7 @@ import { InterfacePicture, realGpu } from "./interface-picture.js";
 import { fetchCore, fetchRomCached, getCacheStats, clearAllCaches } from "./cache.js";
 import { StreamWorker } from "./stream-client.js";
 import { MangoHud } from "./mango-hud.js";
+import { RoomMedia } from "./room-media.js";
 
 const mangoHud = new MangoHud(document.getElementById("mango-hud"));
 
@@ -347,6 +348,7 @@ let lockedOut = false;
 function lockOut(reason) {
   lockedOut = true;
   linkedRoom = null;
+  stopRoomMedia();
   endedReason.textContent = reason || "You left the co-op session.";
   const others = ["cpu-canvas", "bar-canvas", "picker-canvas", "mango-hud"].map((id) => document.getElementById(id));
   for (const el of [feCanvas, gameCanvas, touchCanvas, ...others]) el?.classList.add("hidden");
@@ -2691,6 +2693,54 @@ function joinRoom(roomId, invite = null, title = "Room", wants = null) {
 // The room of the game: its socket says who is there, the seats, the chat and the game, and the menu shows
 // it (`ef_room_heard`). A new game of the room is opened in place of the last.
 let activeRoom = null;
+let roomMedia = null;
+
+function sendRoomBinary(bytes) {
+  if (activeRoom?.ws.readyState === WebSocket.OPEN) activeRoom.ws.send(bytes);
+}
+
+function stopRoomMedia() {
+  if (!roomMedia) return;
+  roomMedia.stop();
+  roomMedia = null;
+}
+
+function createRoomMedia() {
+  stopRoomMedia();
+  roomMedia = new RoomMedia({
+    sendBinary: sendRoomBinary,
+    onFace(memberId, rgba, width, height) {
+      if (!ui || typeof ui.ef_bar_face !== "function") return;
+      const buf = writeBytes(rgba);
+      ui.ef_bar_face(memberId, buf.ptr, width, height);
+      buf.free();
+      drawBar();
+    },
+    onSpeaking(memberId, speaking) {
+      if (typeof ui?.ef_bar_speaking === "function") {
+        ui.ef_bar_speaking(memberId, speaking ? 1 : 0);
+        drawBar();
+      }
+    },
+    onStatus(message) {
+      toast(message);
+    },
+  });
+}
+
+async function setMic(on) {
+  if (!roomMedia) createRoomMedia();
+  const ok = await roomMedia.setMic(Boolean(on));
+  sendRoom({ type: "media", camera: Boolean(roomMedia.camEnabled), mic: Boolean(ok) });
+  return ok;
+}
+
+async function setCam(on) {
+  if (!roomMedia) createRoomMedia();
+  const ok = await roomMedia.setCam(Boolean(on));
+  sendRoom({ type: "media", camera: Boolean(ok), mic: Boolean(roomMedia.micEnabled) });
+  return ok;
+}
 
 function openRoom(id, { req, invite = null, stream = null, wants = null }) {
   const url = new URL(`api/rooms/${encodeURIComponent(id)}/ws`, document.baseURI);
@@ -2702,12 +2752,22 @@ function openRoom(id, { req, invite = null, stream = null, wants = null }) {
   const name = localStorage.getItem("emuserver_room_name");
   if (name && !signedIn) url.searchParams.set("name", name);
   const ws = new WebSocket(url);
+  ws.binaryType = "arraybuffer";
+  createRoomMedia();
   const room = { id, ws, req, invite, stream, ticket: null, generation: 0, isHost: false, changing: false };
   activeRoom = room;
-  ws.onmessage = (ev) => activeRoom === room && roomHeard(room, ev.data);
+  ws.onmessage = (ev) => {
+    if (activeRoom !== room) return;
+    if (ev.data instanceof ArrayBuffer) {
+      roomMedia?.onBinary(new Uint8Array(ev.data));
+      return;
+    }
+    roomHeard(room, ev.data);
+  };
   ws.onclose = () => {
     if (activeRoom !== room) return;
     activeRoom = null;
+    stopRoomMedia();
     ui?.ef_room_left();
     if (activeGame || !signedIn) {
       const reason = room.ticket
@@ -2721,6 +2781,7 @@ function openRoom(id, { req, invite = null, stream = null, wants = null }) {
 }
 
 function leaveRoom() {
+  stopRoomMedia();
   const room = activeRoom;
   if (!room) return;
   activeRoom = null;
@@ -2775,6 +2836,11 @@ function roomHeard(room, text) {
     drawBar();
   }
   if (msg.room) {
+    const prevIds = new Set((room.members || []).map((m) => m.id));
+    const nextIds = new Set(msg.room.members.map((m) => m.id));
+    for (const id of prevIds) {
+      if (!nextIds.has(id)) roomMedia?.removeMember(id);
+    }
     room.people = msg.room.members.length;
     room.seats = msg.room.seats;
     room.members = msg.room.members;
@@ -2806,6 +2872,7 @@ function roomHeard(room, text) {
     }
   } else if (msg.type === "ended") {
     activeRoom = null;
+    stopRoomMedia();
     ui?.ef_room_left();
     room.ws.onclose = null;
     room.ws.close();
