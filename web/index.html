@@ -267,6 +267,11 @@
       pointer-events: none;
       z-index: 19;
     }
+    #picker-canvas {
+      position: fixed;
+      pointer-events: none;
+      z-index: 20;
+    }
     #login-overlay {
       position: fixed;
       inset: 0;
@@ -334,6 +339,7 @@
   <div id="mango-hud" class="hidden"></div>
   <canvas id="touch-canvas" class="hidden"></canvas>
   <canvas id="bar-canvas" class="hidden"></canvas>
+  <canvas id="picker-canvas" class="hidden"></canvas>
   <canvas id="frontend-canvas" tabindex="0"></canvas>
   <div id="stream-dock" class="hidden">
     <button type="button" id="stream-mode-btn" title="Choose Auto (stream 3D/native-only cores), Stream (always stream from server), or Local (browser WASM)">Mode: Auto</button>

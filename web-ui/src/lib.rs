@@ -63,6 +63,12 @@ struct WebState {
     rgba: Vec<u8>,
     frame: UiFrame,
     batches: UiBatches,
+    /// The games menu's library on a canvas of its own on the GPU: its list, its batches, the
+    /// epoch of that canvas's GPU, and whether it draws there.
+    picker_frame: UiFrame,
+    picker_batches: UiBatches,
+    picker_epoch: u64,
+    picker_gpu: bool,
     /// Which of the page's GPUs the textures are on.
     epoch: u64,
     loading_changed: bool,
@@ -314,6 +320,10 @@ pub extern "C" fn ef_init(width: u32, height: u32, scale: f32, touch: u32) {
             rgba: Vec::new(),
             frame: UiFrame::default(),
             batches: UiBatches::default(),
+            picker_frame: UiFrame::default(),
+            picker_batches: UiBatches::default(),
+            picker_epoch: 1 << 40,
+            picker_gpu: false,
             epoch: 0,
             loading_changed: false,
             out_buf: Vec::new(),
@@ -1231,6 +1241,7 @@ pub extern "C" fn ef_bar_draw(width: u32, height: u32, scale: f32) -> usize {
         }
         sync_picker(st);
         let home_moves = st.front.home.picker_open()
+            && !st.picker_gpu
             && (View::changed(&st.front.home)
                 || View::next(&st.front.home).is_some_and(|at| at <= forge_app::clock::Instant::now()));
         let ((dw, dh), was) = st.bar_drawn;
@@ -1248,7 +1259,7 @@ pub extern "C" fn ef_bar_draw(width: u32, height: u32, scale: f32) -> usize {
                 let mut canvas = Canvas::new(&mut pixels, (width, height));
                 st.bar.draw(&mut canvas, &theme, &room);
             }
-            if let Some(area) = st.bar.picker() {
+            if let Some(area) = st.bar.picker().filter(|_| !st.picker_gpu) {
                 draw_picker(st, &mut pixels, (width, height), area);
             }
         }
@@ -1633,6 +1644,58 @@ pub extern "C" fn ef_frame() -> *const i32 {
         st.frame = frame;
         st.batches.for_page(&st.frame).as_ptr()
     })
+}
+
+/// Whether the games menu's library is drawn on a GPU canvas of its own (1), from now on; each call
+/// with 1 is a new GPU, which has no textures yet.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_picker_gpu(on: u32) {
+    with_state(|st| {
+        st.picker_gpu = on != 0;
+        st.picker_epoch += 1;
+        st.bar_drawn = ((0, 0), false);
+    });
+}
+
+/// Where the games menu has the library, as JSON `[x, y, width, height]` in the page's pixels, in
+/// the out buffer; 0 while it is closed.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_picker_rect() -> usize {
+    with_state(|st| {
+        let Some(r) = st.bar.picker().filter(|_| st.front.home.picker_open()) else { return 0 };
+        st.out_buf = serde_json::to_vec(&[r.x, r.y, r.w, r.h]).unwrap_or_default();
+        st.out_buf.len()
+    })
+}
+
+/// Whether the library in the games menu has to be drawn again.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_picker_changed() -> u32 {
+    with_state(|st| {
+        let home = &st.front.home;
+        u32::from(
+            home.picker_open()
+                && (View::changed(home) || View::next(home).is_some_and(|at| at <= forge_app::clock::Instant::now())),
+        )
+    })
+}
+
+/// The games menu's library as a list of what to draw on its GPU canvas, of `width` by `height`.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_picker_frame(width: u32, height: u32) -> *const i32 {
+    with_state(|st| {
+        let mut frame = std::mem::take(&mut st.picker_frame);
+        frame.begin((width, height), st.picker_epoch);
+        let _ = View::draw_gpu(&mut st.front.home, &mut frame);
+        st.picker_frame = frame;
+        st.picker_batches.for_page(&st.picker_frame).as_ptr()
+    })
+}
+
+/// The page drew the games menu's list: its pixels are on the GPU.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_picker_drawn() {
+    with_state(|st| st.picker_frame.uploads = Vec::new());
 }
 
 /// The page drew the list: its pixels are on the GPU, and are not kept here too.

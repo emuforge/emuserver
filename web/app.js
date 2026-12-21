@@ -101,6 +101,7 @@ function chooseDrawing() {
         },
       });
       ui.ef_set_gpu(1);
+      startPickerGpu(shaders);
       console.info(`emuforge: the interface is drawn on the GPU (${gpu})`);
       return gpu;
     } catch (e) {
@@ -1647,6 +1648,10 @@ function drawBar() {
       barShown = false;
       barCanvas.classList.add("hidden");
     }
+    if (pickerPlace) {
+      pickerPlace = "";
+      pickerCanvas.classList.add("hidden");
+    }
     setBarInset(0);
     return;
   }
@@ -1683,6 +1688,59 @@ function barSay(words) {
 
 function applyRoomSound() {
   if (gainNode) gainNode.gain.value = roomSound.muted ? 0 : roomSound.volume;
+}
+
+// The games menu's library on the GPU: the front end's own landing, on a canvas of its own over its
+// place in the menu, drawn as the interface is when it changes.
+const pickerCanvas = document.getElementById("picker-canvas");
+let pickerGpu = null;
+let pickerPlace = "";
+
+function startPickerGpu(shaders) {
+  try {
+    pickerGpu = new InterfacePicture(pickerCanvas, shaders, {
+      onBack() {
+        ui.ef_picker_gpu(1);
+        pickerPlace = "";
+      },
+      onGone() {
+        pickerGpu = null;
+        ui.ef_picker_gpu(0);
+        pickerCanvas.classList.add("hidden");
+      },
+    });
+    ui.ef_picker_gpu(1);
+  } catch (e) {
+    console.warn("emuforge: the games menu is drawn by the CPU:", e);
+    pickerGpu = null;
+  }
+}
+
+function drawPicker() {
+  if (!ui || !pickerGpu) return;
+  const len = ui.ef_picker_rect();
+  if (!len) {
+    if (pickerPlace) {
+      pickerPlace = "";
+      pickerCanvas.classList.add("hidden");
+    }
+    return;
+  }
+  const [x, y, w, h] = readOutJson(len).map((v) => Math.round(v));
+  const place = `${x},${y},${w},${h}`;
+  const moved = place !== pickerPlace;
+  if (!moved && !ui.ef_picker_changed()) return;
+  if (moved) {
+    const { dpr } = viewport();
+    Object.assign(pickerCanvas.style, { left: `${x / dpr}px`, top: `${y / dpr}px`, width: `${w / dpr}px`, height: `${h / dpr}px` });
+    if (pickerCanvas.width !== w || pickerCanvas.height !== h) [pickerCanvas.width, pickerCanvas.height] = [w, h];
+    pickerPlace = place;
+    pickerCanvas.classList.remove("hidden");
+  }
+  if (pickerGpu.lost) return;
+  const list = ui.ef_picker_frame(w, h);
+  pickerGpu.draw(uiMemory.buffer, list >>> 0);
+  ui.ef_picker_drawn();
 }
 
 // Does what the room's UI asked.
@@ -1803,6 +1861,7 @@ function loop() {
     pollGamepad();
     // The room's UI is drawn again only when it changed (`ef_bar_draw` gives 0 otherwise).
     if (activeRoom || barShown) drawBar();
+    if (pickerGpu && (activeRoom || pickerPlace)) drawPicker();
     if (!activeGame || isPaused) showPictures();
     if (((!activeGame || isPaused || isLoading) && ui.ef_changed()) || drawWanted) drawInterface();
   }
