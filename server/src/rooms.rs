@@ -24,10 +24,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::extract::ws::{Message as AxumMsg, WebSocket};
 use forge_stream::game::{FromGame, PLAYERS, ToGame};
-use forge_stream::room::{FromRoom, Game, Knock, Line, Links, MAX_LINE, Member, Role, RoomState, ToRoom};
+use forge_stream::room::{
+    FromRoom, Game, Knock, Line, Links, MAX_LINE, Member, Role, RoomState, ToRoom,
+    decode_client_frame, prefix_sender,
+};
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message as TungMsg;
 
 use crate::auth::{constant_time_eq, random_hex};
@@ -83,10 +86,77 @@ pub struct Listed {
     pub open: bool,
 }
 
+/// Messages queued for one room socket: reliable JSON text, or bounded drop-on-behind media.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Out {
+    Text(String),
+    Binary(Vec<u8>),
+}
+
+/// Maximum number of binary media frames buffered per recipient before dropping new frames.
+const MEDIA_QUEUE: usize = 64;
+
+struct OutQueue {
+    items: Mutex<(VecDeque<Out>, usize)>,
+    notify: Notify,
+}
+
+#[derive(Clone)]
+struct Outbox(Arc<OutQueue>);
+
+struct Inbox(Arc<OutQueue>);
+
+fn outbox() -> (Outbox, Inbox) {
+    let q = Arc::new(OutQueue { items: Mutex::new((VecDeque::new(), 0)), notify: Notify::new() });
+    (Outbox(Arc::clone(&q)), Inbox(q))
+}
+
+impl Outbox {
+    fn send_text(&self, text: String) {
+        let mut g = self.0.items.lock().unwrap_or_else(PoisonError::into_inner);
+        g.0.push_back(Out::Text(text));
+        drop(g);
+        self.0.notify.notify_one();
+    }
+
+    fn send_binary(&self, bytes: Vec<u8>) -> bool {
+        let mut g = self.0.items.lock().unwrap_or_else(PoisonError::into_inner);
+        if g.1 >= MEDIA_QUEUE {
+            return false;
+        }
+        g.0.push_back(Out::Binary(bytes));
+        g.1 += 1;
+        drop(g);
+        self.0.notify.notify_one();
+        true
+    }
+}
+
+impl Inbox {
+    async fn next(&self) -> Out {
+        loop {
+            let notified = self.0.notify.notified();
+            if let Some(item) = self.try_next() {
+                return item;
+            }
+            notified.await;
+        }
+    }
+
+    fn try_next(&self) -> Option<Out> {
+        let mut g = self.0.items.lock().unwrap_or_else(PoisonError::into_inner);
+        let item = g.0.pop_front()?;
+        if matches!(item, Out::Binary(_)) {
+            g.1 = g.1.saturating_sub(1);
+        }
+        Some(item)
+    }
+}
+
 struct Person {
     member: Member,
     ticket: String,
-    out: mpsc::UnboundedSender<String>,
+    out: Outbox,
 }
 
 struct PendingKnock {
@@ -216,7 +286,7 @@ impl Room {
         let text = Self::knocks_message(inner).to_text();
         for person in &inner.people {
             if person.member.role == Role::Host {
-                let _ = person.out.send(text.clone());
+                person.out.send_text(text.clone());
             }
         }
     }
@@ -224,8 +294,28 @@ impl Room {
     fn broadcast(inner: &Inner, message: &FromRoom) {
         let text = message.to_text();
         for person in &inner.people {
-            let _ = person.out.send(text.clone());
+            person.out.send_text(text.clone());
         }
+    }
+
+    /// Relays a validated client binary media frame to all other room members, prefixing the
+    /// server-assigned sender member id. Slow clients drop new binary frames instead of stalling
+    /// the room. Host, Player, and Viewer are all allowed to send mic/cam within the size cap.
+    pub fn relay_media(&self, sender: u32, frame: &[u8]) -> bool {
+        if decode_client_frame(frame).is_none() {
+            return false;
+        }
+        let inner = self.lock();
+        if !inner.people.iter().any(|p| p.member.id == sender) {
+            return false;
+        }
+        let packet = prefix_sender(sender, frame);
+        for person in &inner.people {
+            if person.member.id != sender {
+                let _ = person.out.send_binary(packet.clone());
+            }
+        }
+        true
     }
 
     fn changed(inner: &mut Inner) {
@@ -257,7 +347,7 @@ impl Room {
         name: &str,
         coming: Coming,
         client: &str,
-    ) -> Result<(u32, mpsc::UnboundedReceiver<String>), String> {
+    ) -> Result<(u32, Inbox), String> {
         let ticket = random_hex(16)?;
         let mut inner = self.lock();
         if inner.ended {
@@ -274,8 +364,16 @@ impl Room {
         if name.is_empty() {
             name = format!("Guest {id}");
         }
-        let member = Member { id, name, role, client: client.chars().take(8).collect(), plays: None };
-        let (out, rx) = mpsc::unbounded_channel();
+        let member = Member {
+            id,
+            name,
+            role,
+            client: client.chars().take(8).collect(),
+            plays: None,
+            camera: false,
+            mic: false,
+        };
+        let (out, rx) = outbox();
         let host_seated = inner.state.seats.iter().flatten().any(|held| {
             inner.people.iter().any(|p| p.member.id == *held && p.member.role == Role::Host)
         });
@@ -299,9 +397,9 @@ impl Room {
             links,
             chat: inner.chat.iter().cloned().collect(),
         };
-        let _ = out.send(welcome.to_text());
+        out.send_text(welcome.to_text());
         if role == Role::Host {
-            let _ = out.send(Self::knocks_message(&inner).to_text());
+            out.send_text(Self::knocks_message(&inner).to_text());
         }
         Self::changed(&mut inner);
         Self::notice(&inner, joined);
@@ -527,6 +625,15 @@ impl Room {
                     }
                 }
                 Self::send_knocks(&inner);
+            }
+            ToRoom::Media { camera, mic } => {
+                if let Some(person) = inner.people.iter_mut().find(|p| p.member.id == id)
+                    && (person.member.camera != camera || person.member.mic != mic)
+                {
+                    person.member.camera = camera;
+                    person.member.mic = mic;
+                    Self::changed(&mut inner);
+                }
             }
             ToRoom::End => {
                 inner.ended = true;
@@ -841,16 +948,20 @@ pub async fn knock_socket(
 
 /// Runs someone's room socket: what the room says goes out, and what they ask comes in.
 pub async fn room_socket(rooms: Arc<Rooms>, room: Arc<Room>, socket: WebSocket, name: String, coming: Coming, client: String) {
-    let Ok((id, mut rx)) = room.join(&name, coming, &client) else { return };
+    let Ok((id, rx)) = room.join(&name, coming, &client) else { return };
     rooms.plug(&room);
     let (mut sink, mut stream) = socket.split();
     let writer = tokio::spawn(async move {
-        while let Some(text) = rx.recv().await {
-            if sink.send(AxumMsg::Text(text.into())).await.is_err() {
+        loop {
+            let out = rx.next().await;
+            let sent = match out {
+                Out::Text(text) => sink.send(AxumMsg::Text(text.into())).await,
+                Out::Binary(bytes) => sink.send(AxumMsg::Binary(bytes.into())).await,
+            };
+            if sent.is_err() {
                 break;
             }
         }
-        let _ = sink.close().await;
     });
     while let Some(Ok(message)) = stream.next().await {
         match message {
@@ -858,6 +969,9 @@ pub async fn room_socket(rooms: Arc<Rooms>, room: Arc<Room>, socket: WebSocket, 
                 if let Some(ask) = ToRoom::parse(text.as_str()) {
                     rooms.hear(&room, id, ask);
                 }
+            }
+            AxumMsg::Binary(bytes) => {
+                let _ = room.relay_media(id, &bytes);
             }
             AxumMsg::Close(_) => break,
             _ => {}
@@ -970,7 +1084,15 @@ mod tests {
     use super::*;
 
     fn member(id: u32, role: Role) -> Member {
-        Member { id, name: format!("m{id}"), role, client: "web".into(), plays: None }
+        Member {
+            id,
+            name: format!("m{id}"),
+            role,
+            client: "web".into(),
+            plays: None,
+            camera: false,
+            mic: false,
+        }
     }
 
     fn state() -> RoomState {
@@ -1087,17 +1209,17 @@ mod tests {
         let (rooms, _dir) = test_rooms();
         let host = Host { profile_id: "host".into(), name: "Host".into(), stream_settings: Default::default() };
         let room = rooms.open(test_stream("s1"), host, false, false, "g1").expect("open room");
-        let (host_id, mut host_rx) = room.join("Host", Coming::Host, "web").expect("host join");
+        let (host_id, host_rx) = room.join("Host", Coming::Host, "web").expect("host join");
         // Drain host welcome + initial empty knocks.
-        let _ = host_rx.try_recv().expect("welcome");
-        let initial = host_rx.try_recv().expect("initial knocks");
+        let _ = host_rx.try_next().expect("welcome");
+        let Some(Out::Text(initial)) = host_rx.try_next() else { panic!("expected initial knocks") };
         assert!(matches!(FromRoom::parse(&initial), Some(FromRoom::Knocks { knocks }) if knocks.is_empty()));
-        while host_rx.try_recv().is_ok() {}
+        while host_rx.try_next().is_some() {}
 
         // A second user knocks to play.
         let (k1, mut k1_rx) = room.knock("p1", "Alice", Role::Player).expect("knock");
         assert!(room.knock("p1", "Alice", Role::Viewer).is_err(), "one pending knock per profile");
-        let sent = host_rx.try_recv().expect("knocks update");
+        let Some(Out::Text(sent)) = host_rx.try_next() else { panic!("expected knocks update") };
         assert!(matches!(FromRoom::parse(&sent), Some(FromRoom::Knocks { knocks }) if knocks.len() == 1 && knocks[0].wants == Role::Player));
 
         // Host admits Alice as Player.
@@ -1134,16 +1256,57 @@ mod tests {
         let (rooms, _dir) = test_rooms();
         let host = Host { profile_id: "host".into(), name: "Host".into(), stream_settings: Default::default() };
         let room = rooms.open(test_stream("s1"), host, false, false, "g1").expect("open room");
-        let (_, mut host_rx) = room.join("Host", Coming::Host, "web").expect("host join");
-        while host_rx.try_recv().is_ok() {}
+        let (_, host_rx) = room.join("Host", Coming::Host, "web").expect("host join");
+        while host_rx.try_next().is_some() {}
 
         let (k1, _) = room.knock("p1", "Alice", Role::Player).expect("knock");
-        assert!(host_rx.try_recv().is_ok());
+        assert!(host_rx.try_next().is_some());
         room.cancel_knock(&k1);
-        let cleared = host_rx.try_recv().expect("cleared knocks");
+        let Some(Out::Text(cleared)) = host_rx.try_next() else { panic!("expected cleared knocks") };
         assert!(matches!(FromRoom::parse(&cleared), Some(FromRoom::Knocks { knocks }) if knocks.is_empty()));
         // After disconnect, the user may knock again immediately.
         assert!(room.knock("p1", "Alice", Role::Viewer).is_ok());
+    }
+
+    #[test]
+    fn media_flags_broadcast_and_binary_frames_relay_with_sender_prefix() {
+        let (rooms, _dir) = test_rooms();
+        let host = Host { profile_id: "host".into(), name: "Host".into(), stream_settings: Default::default() };
+        let room = rooms.open(test_stream("s1"), host, false, false, "g1").expect("open room");
+        let (h_id, h_rx) = room.join("Host", Coming::Host, "web").expect("host");
+        let (v_id, v_rx) = room.join("Viewer", Coming::Viewer, "web").expect("viewer");
+        while h_rx.try_next().is_some() {}
+        while v_rx.try_next().is_some() {}
+
+        // Media state broadcast.
+        room.hear(h_id, ToRoom::Media { camera: true, mic: true });
+        let Some(Out::Text(state_msg)) = v_rx.try_next() else { panic!("expected state") };
+        let Some(FromRoom::State { room: state }) = FromRoom::parse(&state_msg) else {
+            panic!("expected RoomState");
+        };
+        let host_m = state.member(h_id).expect("host member");
+        assert!(host_m.camera && host_m.mic);
+        while h_rx.try_next().is_some() {}
+
+        // Valid binary frame relays to others prefixed with server-assigned sender id, never to sender.
+        let frame = forge_stream::room::encode_client_frame(
+            forge_stream::room::MEDIA_AUDIO_OPUS,
+            0,
+            &[9, 8, 7],
+        )
+        .expect("frame");
+        assert!(room.relay_media(v_id, &frame));
+        assert!(v_rx.try_next().is_none(), "sender must not receive own frame");
+        let Some(Out::Binary(got)) = h_rx.try_next() else { panic!("expected binary") };
+        assert_eq!(
+            forge_stream::room::decode_server_frame(&got),
+            Some((v_id, forge_stream::room::MEDIA_AUDIO_OPUS, 0, &[9, 8, 7][..]))
+        );
+
+        // Malformed / oversized frames are rejected.
+        assert!(!room.relay_media(v_id, &[0x99, 0, 1]));
+        let oversized = vec![0u8; forge_stream::room::MEDIA_FRAME_MAX + 1];
+        assert!(!room.relay_media(v_id, &oversized));
     }
 
     #[test]
