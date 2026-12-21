@@ -27,7 +27,7 @@ use selkies::ws::app::{
     AppCaptureHost, AppDisplay, AppStats, AppSupervisor, DynamicTokens, NoopClipboard, NoopInput,
     NoopWebcam, PushAudioHost, SingleCaptureFactory, app_websocket_handler,
 };
-use selkies::ws::host::{CaptureHandle, WsDeps};
+use selkies::ws::host::WsDeps;
 use selkies::ws::WsService;
 use serde_json::{Map, Value};
 use tokio::sync::{broadcast, mpsc};
@@ -190,8 +190,8 @@ fn parse_args() -> Result<Args, String> {
     })
 }
 
-fn codec_from_encoder(name: &str) -> Codec {
-    match name.trim().to_ascii_lowercase().as_str() {
+pub(crate) fn codec_from_encoder(name: &str) -> Codec {
+    match name.trim().to_ascii_lowercase().replace('.', "").as_str() {
         "h265enc" | "h265" | "hevc" => Codec::H265,
         "vp9enc" | "vp9" => Codec::Vp9,
         "av1enc" | "av1" => Codec::Av1,
@@ -332,10 +332,8 @@ async fn main() {
         encode_node_index: if args.use_cpu { -1 } else { 0 },
         ..Default::default()
     };
-    if let Err(e) = capture.start(initial_capture) {
-        eprintln!("failed to start encoder pipeline: {e}");
-        std::process::exit(1);
-    }
+    let capture_settings = Arc::new(Mutex::new(initial_capture.clone()));
+    capture.choose(initial_capture);
 
     let audio = match PushAudioHost::new(AudioCaptureSettings {
         sample_rate: audio::TARGET_RATE,
@@ -389,6 +387,7 @@ async fn main() {
         note: String::new(),
     }));
 
+    let capture_for_game = Arc::clone(&capture);
     let (cmd_tx, cmd_rx) = mpsc::channel(256);
     let (event_tx, _) = broadcast::channel::<SessionEvent>(128);
     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -507,6 +506,8 @@ async fn main() {
         meta,
         tokens,
         supervisor,
+        capture: capture_for_game,
+        capture_settings,
     };
 
     let selkies_router = Router::new()

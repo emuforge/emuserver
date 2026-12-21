@@ -578,7 +578,12 @@ fn admit(state: &RoomState, member: &Member, message: ToGame) -> Option<ToGame> 
             (host || !state.seats_of(member.id).is_empty()).then_some(message)
         }
         ToGame::Plug { .. } => None,
-        ToGame::Control { .. } | ToGame::Scale { .. } | ToGame::View { .. } | ToGame::Bitrate { .. } | ToGame::Quit => {
+        ToGame::Control { .. }
+        | ToGame::Scale { .. }
+        | ToGame::View { .. }
+        | ToGame::Bitrate { .. }
+        | ToGame::Stream { .. }
+        | ToGame::Quit => {
             host.then_some(message)
         }
     }

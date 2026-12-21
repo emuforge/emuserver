@@ -15,6 +15,7 @@ import http.cookiejar
 import json
 import pathlib
 import sys
+import time
 import urllib.request
 
 import websockets
@@ -85,7 +86,7 @@ async def game_hello(url, room, ticket):
         return json.loads(await ws.recv())
 
 
-async def media_frames(url, room, ticket, seconds=1.0):
+async def media_frames(url, room, ticket, seconds=1.0, codecs=None):
     frames = 0
     async with websockets.connect(f"{url}/api/rooms/{room}/media?ticket={ticket}", max_size=None) as ws:
         for text in ["_pad,1", "_frag,1", "START_VIDEO", "START_AUDIO"]:
@@ -98,6 +99,11 @@ async def media_frames(url, room, ticket, seconds=1.0):
                 continue
             if isinstance(msg, bytes) and msg[0] == 4:
                 frames += 1
+                if codecs is not None:
+                    codecs.add(msg[1] >> 4)
+                # As a player does: the newest frame is acked, which paces the stream.
+                frame_id = int.from_bytes(msg[2:4], "big")
+                await ws.send(f"CLIENT_FRAME_ACK {frame_id} 0 {time.time() * 1000:.1f}")
     return frames
 
 
@@ -135,6 +141,15 @@ async def check(http_url, root):
     frames = await media_frames(url, room, viewer.ticket)
     assert frames > 30, f"the viewer sees the game ({frames} frames)"
     print(f"ok   the viewer sees the game ({frames} frames in a second) and the player's game socket says hello")
+    async with websockets.connect(f"{url}/api/rooms/{room}/game?ticket={host.ticket}") as game:
+        await game.recv()
+        await game.send(json.dumps({"type": "stream", "id": "stream_encoder", "value": "H.265"}))
+        await asyncio.sleep(1.5)
+        codecs = set()
+        frames = await media_frames(url, room, viewer.ticket, 1.5, codecs)
+        assert frames > 10 and codecs == {5}, f"the stream is H.265 after the host chose it ({frames} frames, codecs {codecs})"
+        print(f"ok   the host's encoder change restarts the stream in H.265 ({frames} frames)")
+        await game.send(json.dumps({"type": "stream", "id": "stream_encoder", "value": "H.264"}))
     await host.ws.send(json.dumps({"type": "seat", "member": player.you, "seat": 2}))
     await player.until("the host moves the player to the third seat", lambda p: p.seats()[2] == player.you)
     await host.ws.send(json.dumps({"type": "change_game", "game_id": games[1]["id"]}))

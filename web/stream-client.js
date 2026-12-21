@@ -6,6 +6,18 @@
 // forge-stream's module, which the worker loads.
 const MODULE = "forge_stream.wasm";
 
+// The stream's own settings, which start it again: the session applies them, and a launch passes them.
+const RESTARTS = new Set([
+  "stream_encoder",
+  "stream_fullcolor",
+  "stream_rate_control",
+  "stream_crf",
+  "stream_paint_over",
+  "stream_turbo",
+  "stream_use_cpu",
+  "stream_cpu_threads",
+]);
+
 function parseBool(v) {
   if (typeof v === "boolean") return v;
   const s = String(v ?? "").trim().toLowerCase();
@@ -151,10 +163,11 @@ export class StreamWorker {
     this.statsActive = Boolean(active);
   }
 
-  // The initial `stream_*` settings that the menu resolved.
+  // The initial `stream_*` settings that the menu resolved. Those that start the stream again were
+  // given to the session when it started.
   applyInitialStreamSettings(map) {
     if (!map || typeof map !== "object") return;
-    for (const [id, value] of Object.entries(map)) this.applyStreamSetting(id, value);
+    for (const [id, value] of Object.entries(map)) if (!RESTARTS.has(id)) this.applyStreamSetting(id, value);
   }
 
   // One `stream_*` setting from the menu's Streaming page.
@@ -167,6 +180,7 @@ export class StreamWorker {
     else if (id === "stream_antialiasing") this.antiAliasing = parseBool(value);
     else if (id === "stream_scale") this.#send({ type: "scale", value: String(value || "Auto") });
     else if (id === "stream_bitrate") this.#send({ type: "bitrate", value: String(value || "Auto") });
+    else if (RESTARTS.has(id)) this.#send({ type: "stream", id, value: String(value) });
   }
 
   #applyRumble(player, low, high) {

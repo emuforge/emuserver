@@ -11,7 +11,8 @@ use axum::response::IntoResponse;
 use forge_app::standalone::{ANALOG, AXES, Input, PLAYERS, Pointer};
 use futures::{SinkExt, StreamExt};
 use parking_lot::Mutex;
-use selkies::ws::app::{AppSupervisor, DynamicTokens};
+use pixelflux::CaptureSettings;
+use selkies::ws::app::{AppCaptureHost, AppSupervisor, DynamicTokens};
 use selkies::ws::host::TokenEntry;
 use forge_stream::game::ToGame;
 use serde::Deserialize;
@@ -30,6 +31,34 @@ pub struct GameWsState {
     pub meta: Arc<Mutex<SessionMeta>>,
     pub tokens: Arc<DynamicTokens>,
     pub supervisor: Arc<AppSupervisor>,
+    /// The stream's capture, which starts again with the stream's own settings.
+    pub capture: Arc<AppCaptureHost>,
+    /// The settings that it runs with now.
+    pub capture_settings: Arc<Mutex<CaptureSettings>>,
+}
+
+/// One of the stream's own settings, by its id in the menu, into the capture's settings; `false`
+/// for an id that is not one of them.
+fn stream_setting(settings: &mut CaptureSettings, id: &str, value: &str) -> bool {
+    let on = matches!(value.trim().to_ascii_lowercase().as_str(), "on" | "true" | "1" | "yes");
+    match id {
+        "stream_encoder" => settings.codec = crate::codec_from_encoder(value),
+        "stream_fullcolor" => settings.video_fullcolor = on,
+        "stream_rate_control" => settings.video_cbr_mode = !value.trim().eq_ignore_ascii_case("crf"),
+        "stream_crf" => match value.trim().parse::<i32>() {
+            Ok(crf) => settings.video_crf = crf.clamp(10, 51),
+            Err(_) => return false,
+        },
+        "stream_paint_over" => settings.use_paint_over_quality = on,
+        "stream_turbo" => settings.video_streaming_mode = on,
+        "stream_use_cpu" => {
+            settings.use_cpu = on;
+            settings.encode_node_index = if on { -1 } else { 0 };
+        }
+        "stream_cpu_threads" => settings.cpu_encode_threading = on,
+        _ => return false,
+    }
+    true
 }
 
 /// `GET /api/health`: reports live encoder, resolution, aspect ratio, and client presence.
@@ -318,6 +347,18 @@ async fn handle_game_socket(state: GameWsState, socket: WebSocket) {
             ToGame::Bitrate { value } => {
                 let kbps = forge_app::stream::chosen_kbps(&value);
                 let _ = state.cmd_tx.try_send(SessionCommand::SetBitrate(kbps));
+            }
+            ToGame::Stream { id, value } => {
+                let mut settings = state.capture_settings.lock();
+                if !stream_setting(&mut settings, &id, &value) {
+                    continue;
+                }
+                if let Some((width, height)) = state.capture.dimensions() {
+                    settings.width = width as _;
+                    settings.height = height as _;
+                }
+                settings.video_bitrate_kbps = state.meta.lock().kbps as _;
+                state.capture.choose(settings.clone());
             }
             ToGame::Quit => {
                 let _ = state.cmd_tx.send(SessionCommand::Quit).await;
