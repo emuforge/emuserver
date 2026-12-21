@@ -138,6 +138,21 @@ export class MangoHud {
     }
   }
 
+  // A streamed picture was shown, at `now` (performance.now()): the frame times come from these when no
+  // video element is there to count them.
+  noteFrame(now) {
+    if (this.lastFrameTs > 0) {
+      const dt = now - this.lastFrameTs;
+      if (dt > 0.5 && dt < 250) {
+        this.vfcReceiving = true;
+        this.frametimes.push(dt);
+        if (this.frametimes.length > MAX_SAMPLES) this.frametimes.shift();
+        if (this.mode === "Detailed" && !this.paused) this.#drawGraph();
+      }
+    }
+    this.lastFrameTs = now;
+  }
+
   detachVideo() {
     if (this.rafVideo && this.vfcHandle !== null && typeof this.rafVideo.cancelVideoFrameCallback === "function") {
       try {

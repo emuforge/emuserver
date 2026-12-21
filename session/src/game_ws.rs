@@ -13,6 +13,7 @@ use futures::{SinkExt, StreamExt};
 use parking_lot::Mutex;
 use selkies::ws::app::{AppSupervisor, DynamicTokens};
 use selkies::ws::host::TokenEntry;
+use forge_stream::game::ToGame;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -143,62 +144,7 @@ pub async fn game_ws_handler(
     ws.on_upgrade(move |socket| handle_game_socket(state, socket))
 }
 
-/// A device pixel ratio a viewer leaves out.
-fn one() -> f64 {
-    1.0
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum ClientMessage {
-    Input {
-        #[serde(default)]
-        player: usize,
-        #[serde(default)]
-        buttons: u32,
-        #[serde(default)]
-        axes: [i16; AXES],
-        #[serde(default)]
-        pressure: Vec<u8>,
-    },
-    Pointer {
-        x: i32,
-        y: i32,
-        #[serde(default)]
-        left: bool,
-        #[serde(default)]
-        right: bool,
-        #[serde(default)]
-        on_screen: bool,
-    },
-    Keys {
-        lo: u64,
-        hi: u64,
-    },
-    Plug {
-        players: [bool; PLAYERS],
-    },
-    Control {
-        id: Value,
-        call: Value,
-    },
-    /// The stream scaling setting (`Auto`, `Off`, `2x` ... `4x`).
-    Scale {
-        value: String,
-    },
-    /// The game's rectangle on the viewer's screen in device pixels, and its device pixel ratio.
-    View {
-        width: u32,
-        height: u32,
-        #[serde(default = "one")]
-        pixel_ratio: f64,
-    },
-    /// The bitrate setting (`Auto`, or `<n> Mbps`).
-    Bitrate {
-        value: String,
-    },
-    Quit,
-}
+const _: () = assert!(forge_stream::game::AXES == AXES && forge_stream::game::PLAYERS == PLAYERS);
 
 async fn handle_game_socket(state: GameWsState, socket: WebSocket) {
     let (mut sink, mut stream) = socket.split();
@@ -285,11 +231,11 @@ async fn handle_game_socket(state: GameWsState, socket: WebSocket) {
             Message::Close(_) => break,
             _ => continue,
         };
-        let Ok(parsed) = serde_json::from_str::<ClientMessage>(&text) else {
+        let Ok(parsed) = serde_json::from_str::<ToGame>(&text) else {
             continue;
         };
         match parsed {
-            ClientMessage::Input {
+            ToGame::Input {
                 player,
                 buttons,
                 axes,
@@ -309,7 +255,7 @@ async fn handle_game_socket(state: GameWsState, socket: WebSocket) {
                         },
                     });
             }
-            ClientMessage::Pointer {
+            ToGame::Pointer {
                 x,
                 y,
                 left,
@@ -322,14 +268,14 @@ async fn handle_game_socket(state: GameWsState, socket: WebSocket) {
                     buttons: [left, right],
                 }));
             }
-            ClientMessage::Keys { lo, hi } => {
+            ToGame::Keys { lo, hi } => {
                 let held = u128::from(lo) | (u128::from(hi) << 64);
                 let _ = state.cmd_tx.try_send(SessionCommand::Keys(held));
             }
-            ClientMessage::Plug { players } => {
+            ToGame::Plug { players } => {
                 let _ = state.cmd_tx.try_send(SessionCommand::Plug(players));
             }
-            ClientMessage::Control { id, call } => {
+            ToGame::Control { id, call } => {
                 let (reply_tx, reply_rx) = oneshot::channel();
                 if state
                     .cmd_tx
@@ -354,10 +300,10 @@ async fn handle_game_socket(state: GameWsState, socket: WebSocket) {
                     });
                 }
             }
-            ClientMessage::Scale { value } => {
+            ToGame::Scale { value } => {
                 let _ = state.cmd_tx.try_send(SessionCommand::SetScale(Scale::parse(&value)));
             }
-            ClientMessage::View {
+            ToGame::View {
                 width,
                 height,
                 pixel_ratio,
@@ -369,11 +315,11 @@ async fn handle_game_socket(state: GameWsState, socket: WebSocket) {
                 };
                 let _ = state.cmd_tx.try_send(SessionCommand::SetView(view));
             }
-            ClientMessage::Bitrate { value } => {
+            ToGame::Bitrate { value } => {
                 let kbps = forge_app::stream::chosen_kbps(&value);
                 let _ = state.cmd_tx.try_send(SessionCommand::SetBitrate(kbps));
             }
-            ClientMessage::Quit => {
+            ToGame::Quit => {
                 let _ = state.cmd_tx.send(SessionCommand::Quit).await;
                 break;
             }

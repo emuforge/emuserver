@@ -1260,6 +1260,7 @@ dependencies = [
  "forge-app",
  "forge-c",
  "forge-state",
+ "forge-stream",
  "futures",
  "log",
  "parking_lot",
@@ -1589,6 +1590,15 @@ dependencies = [
 [[package]]
 name = "forge-state"
 version = "0.1.0"
+
+[[package]]
+name = "forge-stream"
+version = "0.1.0"
+dependencies = [
+ "selkies-client",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "forge-zip"
@@ -4844,6 +4854,7 @@ dependencies = [
  "regex",
  "rmp-serde",
  "rustls",
+ "selkies-client",
  "selkies-draw",
  "selkies-rtc",
  "selkies-wm",
@@ -4867,6 +4878,10 @@ dependencies = [
  "zbus",
  "zip",
 ]
+
+[[package]]
+name = "selkies-client"
+version = "0.0.0"
 
 [[package]]
 name = "selkies-draw"

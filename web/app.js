@@ -54,7 +54,6 @@ const feCanvas = document.getElementById("frontend-canvas");
 let onGpu = null;
 let onCpu = null;
 const gameCanvas = document.getElementById("game-canvas");
-const streamFrame = document.getElementById("stream-frame");
 const streamDock = document.getElementById("stream-dock");
 const streamModeBtn = document.getElementById("stream-mode-btn");
 const streamMpBtn = document.getElementById("stream-mp-btn");
@@ -385,8 +384,19 @@ function resizeCanvas() {
   requestDraw();
 }
 
+// The game's dot under a point of the page. A streamed picture is drawn at the stream's size, and the game
+// counts its own dots.
+function gameDotAt(clientX, clientY) {
+  const dot = gamePicture?.dotAt(clientX, clientY);
+  const last = gamePicture?.last;
+  if (!dot || !activeStream || !last || !worker?.lastShape) return dot;
+  const { baseWidth, baseHeight } = worker.lastShape;
+  if (!baseWidth || !baseHeight) return dot;
+  return [Math.floor((dot[0] * baseWidth) / last.width), Math.floor((dot[1] * baseHeight) / last.height)];
+}
+
 function syncStreamViewport() {
-  if (!activeStream || !ui || !worker || typeof worker.setViewportRect !== "function") return;
+  if (!activeStream || !ui || !worker || typeof worker.setView !== "function") return;
   const { w, h, dpr } = viewport();
   if (!w || !h) return;
   const baseW = worker.lastShape?.baseWidth || worker.lastShape?.width || activeStream.width || 640;
@@ -402,13 +412,7 @@ function syncStreamViewport() {
   if (!len) return;
   const view = readOutBytes(len);
   const ints = new Int32Array(view.buffer, view.byteOffset, 4);
-  const [glX, glY, glW, glH] = ints;
-  worker.setViewportRect({
-    left: glX / dpr,
-    top: (h - (glY + glH)) / dpr,
-    width: glW / dpr,
-    height: glH / dpr,
-  });
+  const [, , glW, glH] = ints;
   // The game's rectangle in the screen's own device pixels, which `Auto` stream scaling draws
   // at; `viewport()` may count fewer for the page's own drawing.
   const screenRatio = window.devicePixelRatio || 1;
@@ -978,16 +982,9 @@ async function bringSlotPicture(game, id) {
 
 async function captureStreamThumbnail() {
   try {
-    const doc = streamFrame?.contentDocument;
-    if (!doc) return null;
-    const video = doc.querySelector("video");
-    const canvas = doc.querySelector("canvas");
-    const src =
-      video && video.videoWidth > 0 && video.videoHeight > 0
-        ? { el: video, w: video.videoWidth, h: video.videoHeight }
-        : canvas && canvas.width > 0 && canvas.height > 0
-          ? { el: canvas, w: canvas.width, h: canvas.height }
-          : null;
+    if (!gamePicture?.last) return null;
+    const picture = gamePicture.alone();
+    const src = { el: picture, w: picture.width, h: picture.height };
     if (!src) return null;
     const small = document.createElement("canvas");
     small.width = Math.min(480, src.w);
@@ -1061,12 +1058,8 @@ function takeScreenshot() {
   const filename = `${(activeGame?.title || "emuforge").replace(/[^\p{L}\p{N} _-]+/gu, "").trim() || "emuforge"}.png`;
   if (activeStream) {
     try {
-      const video = streamFrame?.contentDocument?.querySelector("video");
-      if (!video || !video.videoWidth || !video.videoHeight) return;
-      const c = document.createElement("canvas");
-      c.width = video.videoWidth;
-      c.height = video.videoHeight;
-      c.getContext("2d")?.drawImage(video, 0, 0, c.width, c.height);
+      if (!gamePicture?.last) return;
+      const c = gamePicture.alone();
       const a = document.createElement("a");
       a.download = filename;
       a.href = c.toDataURL("image/png");
@@ -1144,10 +1137,6 @@ async function doMenuAction(msg) {
     case "stream_setting":
       if (msg.id === "stream_stats_overlay") {
         mangoHud.setMode(msg.value);
-        if (msg.value !== "Off") {
-          const vid = worker?.getVideoElement?.();
-          if (vid) mangoHud.attachVideo(vid);
-        }
       }
       worker?.applyStreamSetting?.(msg.id, msg.value);
       break;
@@ -1471,10 +1460,6 @@ async function executeHotkey(action) {
           const next = decoder.decode(readOutBytes(len));
           mangoHud.setMode(next);
           worker?.setStatsActive?.(next !== "Off");
-          if (next !== "Off") {
-            const vid = worker?.getVideoElement?.();
-            if (vid) mangoHud.attachVideo(vid);
-          }
           syncDirtyState();
           toast(`Stats overlay: ${next}`);
         }
@@ -1916,7 +1901,7 @@ function attachInputListeners() {
     if (!activeGame || !worker || isPaused) return;
     worker.postMessage({
       type: "pointer",
-      dot: gamePicture.dotAt(e.clientX, e.clientY),
+      dot: gameDotAt(e.clientX, e.clientY),
       buttons: [Boolean(left), Boolean(right)],
     });
   };
@@ -2253,8 +2238,14 @@ async function joinStream(summary, invite = null, isHost = false) {
 function attachStreamSession(req, summary, invite, isHost) {
   activeStream = { ...summary, isHost, invite };
   updateStreamHud();
+  const id = encodeURIComponent(summary.id);
   const sw = new StreamWorker(summary, {
-    frameEl: streamFrame,
+    paths: {
+      media: `api/streams/${id}/ws`,
+      game: `api/streams/${id}/game`,
+      save: `api/streams/${id}/save`,
+      end: `api/streams/${id}`,
+    },
     invite,
     isHost,
     onStatus(status) {
@@ -2267,23 +2258,16 @@ function attachStreamSession(req, summary, invite, isHost) {
       updateStreamHud(status);
       syncStreamViewport();
     },
-    onStats(data, videoEl) {
-      if (videoEl) mangoHud.attachVideo(videoEl);
-      mangoHud.updateStats(data);
+    onFrame(frame) {
+      if (worker !== sw) return frame.close();
+      gamePicture.showFrame(frame);
+      mangoHud.noteFrame(performance.now());
     },
-    onKeyBridge(kind, ev) {
-      const synth = new KeyboardEvent(kind, {
-        code: ev.code,
-        key: ev.key,
-        altKey: ev.altKey,
-        ctrlKey: ev.ctrlKey,
-        shiftKey: ev.shiftKey,
-        metaKey: ev.metaKey,
-        repeat: ev.repeat,
-        bubbles: true,
-        cancelable: true,
-      });
-      window.dispatchEvent(synth);
+    onSound(pcm) {
+      audioNode?.port.postMessage({ pcm }, [pcm]);
+    },
+    onVolume(volume) {
+      if (gainNode) gainNode.gain.value = volume;
     },
   });
   worker = sw;
@@ -2313,11 +2297,14 @@ function attachStreamSession(req, summary, invite, isHost) {
       ui.ef_game_runs(runs.ptr, runs.len);
       runs.free();
       setLoading(null);
-      gameCanvas.classList.add("hidden");
+      gameCanvas.classList.remove("hidden");
       feCanvas.classList.add("hidden");
-      streamFrame.classList.remove("hidden");
+      ensureGameCanvasSize();
       syncStreamViewport();
       syncTouchOverlay(true);
+      initAudio(48000).then(() => {
+        if (gainNode && sw.volume !== undefined) gainNode.gain.value = sw.volume;
+      });
     } else if (msg.type === "toast") {
       if (isPaused) menuTold(msg.text);
       else toast(msg.text);
@@ -2491,7 +2478,6 @@ function exitGame(errText = "") {
   activeStream = null;
   mangoHud.reset();
   updateStreamHud();
-  streamFrame.classList.add("hidden");
   showInTab(null);
   isPaused = false;
   isLoading = false;
@@ -2605,6 +2591,8 @@ window.__emuserver = {
   inspect: () => (ui ? readOutJson(ui.ef_inspect()) : null),
   connected: () => clientNumber !== null,
   playing: () => (activeGame ? { ...activeGame, core: coreHello?.emulator || null } : null),
+  // A streamed game: the pictures that came, and the size of the last.
+  streamed: () => (activeStream && worker ? { frames: worker.frames || 0, picture: gamePicture?.last ? [gamePicture.last.width, gamePicture.last.height] : null } : null),
 };
 
 (async () => {

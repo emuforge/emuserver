@@ -22,7 +22,7 @@ use axum::body::{Body, Bytes};
 use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
-use axum::response::{IntoResponse, Redirect, Response};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
 use rusqlite::Connection;
 use serde::Deserialize;
@@ -66,7 +66,6 @@ struct AppState {
     saves_dir: PathBuf,
     art_dir: PathBuf,
     web_dir: PathBuf,
-    selkies_web_dir: Option<PathBuf>,
     shelf: shelf::Shelf,
     desk: Arc<Desk>,
     live: Arc<live::Live>,
@@ -1526,13 +1525,11 @@ async fn api_stream_capabilities(State(state): State<Arc<AppState>>, headers: He
         return resp;
     }
     let session_bin = streams::find_session_bin().is_some();
-    let selkies_web = state.selkies_web_dir.is_some();
     let native_cores = streams::list_available_native_cores(&state.data_dir);
     let gpu = streams::gpu_available();
     Json(serde_json::json!({
         "streaming_available": session_bin && !native_cores.is_empty(),
         "session_bin": session_bin,
-        "selkies_web": selkies_web,
         "gpu_available": gpu,
         "native_cores": native_cores,
         "default_stream_systems": streams::DEFAULT_STREAM_SYSTEMS,
@@ -1844,60 +1841,6 @@ async fn api_stream_game_ws(
     ws.on_upgrade(move |socket| streams::proxy_unix_ws(socket, sock, "/api/game".into(), None))
 }
 
-async fn api_stream_view_redirect(AxumPath(id): AxumPath<String>) -> Response {
-    Redirect::temporary(&format!("/api/streams/{id}/view/")).into_response()
-}
-
-async fn api_stream_view_status(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    AxumPath(id): AxumPath<String>,
-    Query(q): Query<StreamAccessQuery>,
-) -> Response {
-    if let Err(resp) = resolve_stream_socket(&state, &headers, &id, q.invite.as_deref()) {
-        return resp;
-    }
-    Json(serde_json::json!({ "mode": "websockets", "websockets": true })).into_response()
-}
-
-async fn api_stream_view_manifest() -> Response {
-    Json(serde_json::json!({ "name": "emuforge Stream" })).into_response()
-}
-
-async fn api_stream_view_index(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    AxumPath(id): AxumPath<String>,
-    Query(q): Query<StreamAccessQuery>,
-) -> Response {
-    if let Err(resp) = resolve_stream_socket(&state, &headers, &id, q.invite.as_deref()) {
-        return resp;
-    }
-    let Some(base) = &state.selkies_web_dir else {
-        return not_found("selkies web bundle not installed (build selkies dist/web)");
-    };
-    state.pages.file(&base.join("index.html"), "text/html; charset=utf-8", &headers).await
-}
-
-async fn api_stream_view_asset(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    AxumPath((id, path)): AxumPath<(String, String)>,
-    Query(q): Query<StreamAccessQuery>,
-) -> Response {
-    if let Err(resp) = resolve_stream_socket(&state, &headers, &id, q.invite.as_deref()) {
-        return resp;
-    }
-    let Some(base) = &state.selkies_web_dir else {
-        return not_found("selkies web bundle not installed");
-    };
-    let target = if path.is_empty() { "index.html" } else { &path };
-    let Some(file) = safe_join(base, target) else {
-        return (StatusCode::BAD_REQUEST, "invalid path").into_response();
-    };
-    state.pages.file(&file, mime_for(&file), &headers).await
-}
-
 fn env_path(name: &str, default: &str) -> PathBuf {
     std::env::var_os(name).map_or_else(|| PathBuf::from(default), PathBuf::from)
 }
@@ -2025,7 +1968,6 @@ async fn main() {
     }
 
     let db = Arc::new(Mutex::new(conn));
-    let selkies_web_dir = streams::find_selkies_web_dir(&web_dir);
     let save_db = Arc::clone(&db);
     let save_dir_cb = saves_dir.clone();
     let on_stream_save: streams::SaveCallback = Arc::new(move |profile, game, emu, session, bytes| {
@@ -2065,9 +2007,8 @@ async fn main() {
     let streams_reg = streams::Streams::new(data_dir.clone(), on_stream_save, on_stream_change);
     *streams_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&streams_reg));
 
-    eprintln!("  streaming: session_bin={}, selkies_web={}, gpu={}",
+    eprintln!("  streaming: session_bin={}, gpu={}",
         streams::find_session_bin().map_or_else(|| "missing".into(), |p| p.display().to_string()),
-        selkies_web_dir.as_ref().map_or_else(|| "missing".into(), |p| p.display().to_string()),
         streams::gpu_available(),
     );
 
@@ -2080,7 +2021,6 @@ async fn main() {
         saves_dir,
         art_dir,
         web_dir,
-        selkies_web_dir,
         shelf,
         desk: Arc::new(desk),
         live,
@@ -2130,13 +2070,6 @@ async fn main() {
         .route("/api/streams/{id}/state/load", post(api_stream_load_state))
         .route("/api/streams/{id}/ws", get(api_stream_ws))
         .route("/api/streams/{id}/game", get(api_stream_game_ws))
-        .route("/api/streams/{id}/view", get(api_stream_view_redirect))
-        .route("/api/streams/{id}/view/", get(api_stream_view_index))
-        .route("/api/streams/{id}/view/manifest.json", get(api_stream_view_manifest))
-        .route("/api/streams/{id}/view/api/status", get(api_stream_view_status))
-        .route("/api/streams/{id}/view/api/websockets", get(api_stream_ws))
-        .route("/api/streams/{id}/view/api/websockets/", get(api_stream_ws))
-        .route("/api/streams/{id}/view/{*path}", get(api_stream_view_asset))
         .route("/api/settings", get(api_get_settings).put(api_put_settings))
         .route("/api/files", get(api_get_files).put(api_put_files))
         .route("/api/hotkeys", get(api_get_hotkeys).put(api_put_hotkeys))

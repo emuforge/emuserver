@@ -22,10 +22,10 @@ if [[ -f session/Cargo.toml && "${EMUSERVER_SKIP_SESSION:-0}" != 1 ]]; then
   CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_CODEGEN_UNITS=4 \
     cargo build --manifest-path session/Cargo.toml --release --locked
 fi
-if [[ ! -f ../selkies/web/selkies-web-core/dist/index.html && -f ../selkies/web/selkies-web-core/package.json ]]; then
-  npm --prefix ../selkies/web/selkies-web-core ci --no-audit --no-fund
-  npm --prefix ../selkies/web/selkies-web-core run build
-fi
+# forge-stream: what the page's stream worker runs, the app's own code for a streamed game.
+RUSTFLAGS="-C target-feature=+simd128" CARGO_PROFILE_RELEASE_PANIC=abort \
+  cargo build --manifest-path ../forge/crates/forge-stream/Cargo.toml --release --lib --target wasm32-unknown-unknown
+stream_target=$(cd ../forge && cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
 
 stage=$(mktemp -d)
 trap 'rm -rf "${stage:?}"' EXIT
@@ -34,12 +34,8 @@ cp "$target/release/emuserver" COPYING README.md "$stage/emuserver/"
 if [[ -f session/target/release/emuserver-session ]]; then
   cp session/target/release/emuserver-session "$stage/emuserver/"
 fi
-if [[ -f ../selkies/web/selkies-web-core/dist/index.html ]]; then
-  cp -a ../selkies/web/selkies-web-core/dist "$stage/emuserver/selkies-web"
-elif [[ -f ../selkies/dist/web/index.html ]]; then
-  cp -a ../selkies/dist/web "$stage/emuserver/selkies-web"
-fi
 cp -r web/icons web/*.js web/*.html web/*.webmanifest ../forge/crates/forge-wasm/js/emuforge-wasm.mjs "$stage/emuserver/web/"
+cp "$stream_target/wasm32-unknown-unknown/release/forge_stream.wasm" "$stage/emuserver/web/"
 page="$target/wasm32-unknown-unknown/release/emuserver_web.wasm"
 if command -v wasm-opt > /dev/null; then
   wasm-opt -O3 --enable-simd --enable-bulk-memory --enable-sign-ext --enable-mutable-globals \

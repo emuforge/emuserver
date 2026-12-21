@@ -1,0 +1,188 @@
+// Plays a game that runs on the server, in a worker of its own: it has the stream's socket and the game's,
+// and the browser's decoders. What is sent and what is made of what comes is forge-stream's, the same
+// code as the app's (`forge_stream::wasm`): each message goes in, and what it says to do comes out.
+//
+// From the page: `connect` (the sockets' addresses and the module's), `input`, `game` (any other message
+// for the game, as an object), `stop`. To the page: `video` (a VideoFrame, which the page closes),
+// `sound` (16-bit pairs at 48 kHz), `game` (the game's own messages, as text), `closed`.
+
+const ITEM = { none: 0, mediaText: 1, video: 2, audio: 3, reset: 4, gameText: 5, quiet: 6 };
+const POLL_MS = 25;
+// A decoder further behind than this many frames skips to the next key frame: late frames are not shown.
+const MOST_QUEUED = 4;
+
+let fs = null;
+let media = null;
+let game = null;
+let video = null;
+let audio = null;
+let audioAt = 0;
+let timer = null;
+let closed = false;
+const decoder = new TextDecoder();
+const encoder = new TextEncoder();
+
+const now = () => performance.timeOrigin + performance.now();
+
+function bytesAt(ptr, len) {
+  return new Uint8Array(fs.memory.buffer, ptr, len);
+}
+
+// Writes a message where the module takes it; the view is made after the allocation, which can grow
+// the memory.
+function put(bytes) {
+  const ptr = fs.fs_alloc(bytes.length);
+  bytesAt(ptr, bytes.length).set(bytes);
+  return bytes.length;
+}
+
+function send(socket, text) {
+  if (socket?.readyState === WebSocket.OPEN) socket.send(text);
+}
+
+function newVideo() {
+  video?.state !== "closed" && video?.close();
+  video = new VideoDecoder({
+    output: (frame) => self.postMessage({ type: "video", frame }, [frame]),
+    error: () => {
+      video = null;
+      fs.fs_need_key(now());
+      drain();
+    },
+  });
+  video.codec = null;
+}
+
+function newAudio() {
+  if (typeof AudioDecoder === "undefined") return;
+  audio = new AudioDecoder({
+    output: (data) => {
+      const frames = data.numberOfFrames;
+      const planes = [0, 1].map((plane) => {
+        const out = new Float32Array(frames);
+        data.copyTo(out, { planeIndex: Math.min(plane, data.numberOfChannels - 1), format: "f32-planar" });
+        return out;
+      });
+      data.close();
+      const pcm = new Int16Array(frames * 2);
+      for (let i = 0; i < frames; i++) {
+        pcm[i * 2] = Math.max(-1, Math.min(1, planes[0][i])) * 32767;
+        pcm[i * 2 + 1] = Math.max(-1, Math.min(1, planes[1][i])) * 32767;
+      }
+      self.postMessage({ type: "sound", pcm: pcm.buffer }, [pcm.buffer]);
+    },
+    error: () => {
+      audio = null;
+    },
+  });
+  audio.configure({ codec: "opus", sampleRate: 48000, numberOfChannels: 2 });
+}
+
+function decodeVideo() {
+  const key = fs.fs_video_key() === 1;
+  const size = fs.fs_video_size();
+  const [width, height] = [size >>> 16, size & 0xffff];
+  const codecLen = fs.fs_codec_len();
+  const codec = codecLen ? decoder.decode(bytesAt(fs.fs_codec_ptr(), codecLen)) : null;
+  if (!video || video.state === "closed") newVideo();
+  if (key && codec && (video.codec !== codec || video.width !== width || video.height !== height)) {
+    if (video.state === "configured") newVideo();
+    video.configure({ codec, codedWidth: width, codedHeight: height, optimizeForLatency: true });
+    Object.assign(video, { codec, width, height });
+  }
+  if (video.state !== "configured") {
+    fs.fs_need_key(now());
+    return;
+  }
+  if (!key && video.decodeQueueSize > MOST_QUEUED) {
+    fs.fs_need_key(now());
+    return;
+  }
+  const data = bytesAt(fs.fs_data_ptr(), fs.fs_data_len()).slice();
+  try {
+    video.decode(new EncodedVideoChunk({ type: key ? "key" : "delta", timestamp: fs.fs_video_id() * 1000, data }));
+  } catch {
+    fs.fs_lost(fs.fs_video_id());
+  }
+}
+
+function decodeAudio() {
+  if (!audio || audio.state !== "configured") return;
+  const data = bytesAt(fs.fs_data_ptr(), fs.fs_data_len()).slice();
+  audio.decode(new EncodedAudioChunk({ type: "key", timestamp: audioAt, data }));
+  audioAt += 20000;
+}
+
+// Does what the last call left to do.
+function drain() {
+  for (let kind = fs.fs_next(); kind !== ITEM.none; kind = fs.fs_next()) {
+    if (kind === ITEM.mediaText) send(media, decoder.decode(bytesAt(fs.fs_data_ptr(), fs.fs_data_len())));
+    else if (kind === ITEM.gameText) send(game, decoder.decode(bytesAt(fs.fs_data_ptr(), fs.fs_data_len())));
+    else if (kind === ITEM.video) decodeVideo();
+    else if (kind === ITEM.audio) decodeAudio();
+    else if (kind === ITEM.reset) newVideo();
+  }
+}
+
+function lost(which, why) {
+  if (closed) return;
+  closed = true;
+  self.postMessage({ type: "closed", which, reason: why });
+}
+
+async function connect(msg) {
+  const { instance } = await WebAssembly.instantiateStreaming(fetch(msg.wasm), {});
+  fs = instance.exports;
+  newVideo();
+  newAudio();
+
+  media = new WebSocket(msg.media);
+  media.binaryType = "arraybuffer";
+  media.onopen = () => {
+    fs.fs_opened();
+    drain();
+  };
+  media.onmessage = (ev) => {
+    if (typeof ev.data === "string") fs.fs_text(put(encoder.encode(ev.data)));
+    else fs.fs_binary(put(new Uint8Array(ev.data)), now());
+    drain();
+  };
+  media.onclose = () => lost("media", "The stream closed");
+
+  game = new WebSocket(msg.game);
+  game.onmessage = (ev) => typeof ev.data === "string" && self.postMessage({ type: "game", text: ev.data });
+  game.onclose = () => lost("game", "The game's connection closed");
+
+  timer = setInterval(() => {
+    fs.fs_poll(now());
+    drain();
+  }, POLL_MS);
+}
+
+function stop() {
+  closed = true;
+  clearInterval(timer);
+  for (const socket of [media, game]) {
+    if (!socket) continue;
+    socket.onclose = null;
+    socket.close();
+  }
+  if (video && video.state !== "closed") video.close();
+  if (audio && audio.state !== "closed") audio.close();
+}
+
+self.onmessage = (ev) => {
+  const msg = ev.data;
+  if (msg.type === "connect") {
+    connect(msg).catch((e) => lost("media", String(e.message || e)));
+  } else if (msg.type === "input" && fs) {
+    const [a0 = 0, a1 = 0, a2 = 0, a3 = 0] = msg.axes || [];
+    const [left = 0, right = 0] = msg.triggers || [];
+    fs.fs_input(msg.player | 0, msg.buttons >>> 0, a0 | 0, a1 | 0, a2 | 0, a3 | 0, left, right);
+    drain();
+  } else if (msg.type === "game") {
+    send(game, JSON.stringify(msg.message));
+  } else if (msg.type === "stop") {
+    stop();
+  }
+};

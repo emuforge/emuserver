@@ -65,7 +65,16 @@ export class GamePicture {
 
   // The game's next picture: four bytes for each dot.
   show(rgba, width, height) {
+    this.last?.frame?.close();
     this.last = { rgba, width, height };
+    this.#upload();
+    this.draw();
+  }
+
+  // A streamed game's next picture, as the browser's decoder gave it. It is kept until the next one.
+  showFrame(frame) {
+    this.last?.frame?.close();
+    this.last = { frame, width: frame.displayWidth, height: frame.displayHeight };
     this.#upload();
     this.draw();
   }
@@ -73,6 +82,11 @@ export class GamePicture {
   #upload() {
     const { gl, last } = this;
     if (!gl || !last) return;
+    if (last.frame) {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, last.frame);
+      this.textured = "";
+      return;
+    }
     const { rgba, width, height } = last;
     const size = `${width}x${height}`;
     if (this.textured === size) {
@@ -120,6 +134,7 @@ export class GamePicture {
 
   // Nothing is shown any more.
   clear() {
+    this.last?.frame?.close();
     this.last = null;
     this.plain?.fillRect(0, 0, this.canvas.width, this.canvas.height);
     if (!this.gl) return;
@@ -129,10 +144,11 @@ export class GamePicture {
 
   // The last picture alone, dot for dot, on a canvas of its own.
   alone() {
-    const { rgba, width, height } = this.last;
+    const { rgba, frame, width, height } = this.last;
     const canvas = document.createElement("canvas");
     [canvas.width, canvas.height] = [width, height];
-    canvas.getContext("2d").putImageData(new ImageData(rgba, width, height), 0, 0);
+    if (frame) canvas.getContext("2d").drawImage(frame, 0, 0);
+    else canvas.getContext("2d").putImageData(new ImageData(rgba, width, height), 0, 0);
     return canvas;
   }
 

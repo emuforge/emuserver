@@ -711,32 +711,6 @@ pub fn gpu_available() -> bool {
     })
 }
 
-/// Locates the built headless `selkies-web-core` client bundle (`selkies-core.js` +
-/// `index.html`), falling back to `selkies/dist/web` if only the full bundle is present.
-pub fn find_selkies_web_dir(web_dir: &Path) -> Option<PathBuf> {
-    if let Some(env_dir) = std::env::var_os("EMUSERVER_SELKIES_WEB_DIR") {
-        let p = PathBuf::from(env_dir);
-        if p.join("index.html").is_file() {
-            return Some(p);
-        }
-    }
-    for candidate in [
-        web_dir.join("selkies-core"),
-        PathBuf::from("./selkies-core"),
-        PathBuf::from("../selkies/web/selkies-web-core/dist"),
-        PathBuf::from("/opt/emuserver/selkies-core"),
-        web_dir.join("selkies"),
-        PathBuf::from("./selkies-web"),
-        PathBuf::from("../selkies/dist/web"),
-        PathBuf::from("/opt/emuserver/selkies-web"),
-    ] {
-        if candidate.join("index.html").is_file() {
-            return Some(candidate);
-        }
-    }
-    None
-}
-
 /// Lightweight HTTP/1.1 request over a local Unix domain socket.
 async fn unix_http_request(
     sock_path: &Path,

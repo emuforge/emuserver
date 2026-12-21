@@ -5,6 +5,7 @@
 /cores
 /web/emuserver_web.wasm
 /web/emuforge-wasm.mjs
+/web/forge_stream.wasm
 /showcase/
 /demo/
 __pycache__/
