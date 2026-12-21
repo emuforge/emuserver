@@ -8,6 +8,7 @@
 - [Saves and savestates](saves.md)
 - [The app with your server](app.md)
 - [People and devices](people.md)
+- [Behind a reverse proxy](reverse-proxy.md)
 - [The emulators](cores.md)
 - [When something is wrong](help.md)
 

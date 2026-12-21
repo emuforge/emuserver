@@ -94,6 +94,9 @@ The proxy has to send:
 It must not hold back what comes slowly: `/api/events` is a stream that stays open. emuserver can also be in a folder
 of a site, such as `https://example.com/games/`.
 
+For Caddy, nginx, SWAG, Traefik, Nginx Proxy Manager, OpenID Connect, and forward-auth proxies, see
+[Behind a reverse proxy](reverse-proxy.md).
+
 ## Updates
 
 ```bash
@@ -141,6 +144,12 @@ databases are written to while it runs.
 | `PUID`, `PGID` | The user that emuserver runs as. |
 | `TZ` | The time zone. |
 | `EMUSERVER_PUBLIC_URL` | The address that keys and QR codes are for. Without it, it is the one that you opened. |
+| `EMUSERVER_TRUSTED_PROXIES` | Comma-separated proxy addresses or CIDRs whose forwarded and sign-in headers are believed. |
+| `EMUSERVER_ROOT_SIGN_IN` | `false`: refuse the root key (set in the environment only). |
+| `EMUSERVER_OIDC_ISSUER`, `EMUSERVER_OIDC_CLIENT_ID`, `EMUSERVER_OIDC_CLIENT_SECRET`, `EMUSERVER_OIDC_SCOPES`, `EMUSERVER_OIDC_LABEL` | OpenID Connect provider settings (also editable via **Settings, Server, Sign-in**). |
+| `EMUSERVER_USERNAME_CLAIM`, `EMUSERVER_GROUPS_CLAIM`, `EMUSERVER_ADMIN_GROUP` | Claims for login name, groups, and admin group (default `preferred_username`, `groups`, none). |
+| `EMUSERVER_CREATE_USERS`, `EMUSERVER_HOLD_NEW_USERS`, `EMUSERVER_SIGN_IN_HOURS`, `EMUSERVER_AUTO_SIGN_IN` | Login provisioning, hold queue, max session hours (`12`), and `oidc` auto-redirect. |
+| `EMUSERVER_PROXY_AUTH_USER_HEADER`, `EMUSERVER_PROXY_AUTH_GROUPS_HEADER`, `EMUSERVER_PROXY_AUTH_LOGOUT_URL`, `EMUSERVER_PROXY_AUTH_UNCHECKED` | Forward-auth proxy headers, logout URL, and env-only self-check override. See [reverse-proxy.md](reverse-proxy.md). |
 | `EMUSERVER_CORE_DOWNLOADS` | `off`: no emulators are downloaded, and those in `/config/own-cores` are used. |
 | `EMUSERVER_STREAM_CPU` | `true`: streams are encoded on the CPU even where there is a GPU. |
 
