@@ -104,6 +104,7 @@ jobs:
           pkg-config cmake nasm clang libclang-dev
           libdrm-dev libva-dev libopus-dev libvpx-dev
           libx264-dev libx265-dev libsvtav1enc-dev libpulse-dev
+          libdav1d-dev libde265-dev
       - name: Build and package
         working-directory: emuserver
         run: |

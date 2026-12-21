@@ -33,12 +33,15 @@ RUN \
   DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     i965-va-driver-shaders \
     intel-media-va-driver-non-free \
+    libdav1d7 \
+    libde265-0 \
     libdrm2 \
     libegl-mesa0 \
     libegl1 \
     libgbm1 \
     libnvidia-egl-gbm1 \
     libopus0 \
+    libpulse0 \
     libsvtav1enc2 \
     libva-drm2 \
     libva2 \

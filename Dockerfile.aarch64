@@ -29,11 +29,14 @@ ENV HOME="/config" \
 RUN \
   apt-get update && \
   DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    libdav1d7 \
+    libde265-0 \
     libdrm2 \
     libegl-mesa0 \
     libegl1 \
     libgbm1 \
     libopus0 \
+    libpulse0 \
     libsvtav1enc2 \
     libva-drm2 \
     libva2 \
