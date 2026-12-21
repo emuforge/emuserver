@@ -79,6 +79,8 @@ struct WebState {
     bar_does: Vec<frontend::room_ui::UiDoes>,
     /// The size the room's UI was drawn at last, and whether it showed then.
     bar_drawn: ((u32, u32), bool),
+    /// When the games' art was given to the room's UI last.
+    art_at: Option<forge_app::clock::Instant>,
 }
 
 impl WebState {
@@ -317,6 +319,7 @@ pub extern "C" fn ef_init(width: u32, height: u32, scale: f32, touch: u32) {
             bar: frontend::room_ui::RoomUi::new(),
             bar_does: Vec::new(),
             bar_drawn: ((0, 0), false),
+            art_at: None,
         });
     });
 }
@@ -1139,6 +1142,12 @@ pub extern "C" fn ef_room_heard(ptr: *const u8, len: usize) -> usize {
                 words
             }
         };
+        // A guest's room looks as its host's does.
+        if let Some(room) = st.front.home.in_game().room().cloned()
+            && !room.hosting()
+        {
+            st.front.home.set_room_theme(room.state.theme.as_deref());
+        }
         st.out_buf = serde_json::json!({ "toast": toast, "beep": beep }).to_string().into_bytes();
         st.out_buf.len()
     })
@@ -1157,6 +1166,15 @@ pub extern "C" fn ef_bar_draw(width: u32, height: u32, scale: f32) -> usize {
     with_state(|st| {
         let shows = bar_shows(st);
         st.bar.set_scale(scale);
+        if st.bar.wants_art() && st.art_at.is_none_or(|at| at.elapsed() >= std::time::Duration::from_millis(400)) {
+            st.art_at = Some(forge_app::clock::Instant::now());
+            if let Some(room) = st.front.home.in_game().room().cloned() {
+                let mut ids: Vec<String> = room.games.iter().map(|(id, _)| id.clone()).collect();
+                ids.push(room.state.game.id.clone());
+                let art = st.front.home.room_art(&ids);
+                st.bar.set_art(art);
+            }
+        }
         let ((dw, dh), was) = st.bar_drawn;
         let same = (dw, dh) == (width, height) && was == shows;
         if same && (!shows || !st.bar.changed()) {
@@ -1330,7 +1348,20 @@ pub extern "C" fn ef_bar_say(ptr: *const u8, len: usize) {
 /// The room is left: the menu has none.
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_room_left() {
-    with_state(|st| st.front.home.in_game().set_room(None));
+    with_state(|st| {
+        st.front.home.in_game().set_room(None);
+        st.front.home.set_room_theme(None);
+    });
+}
+
+/// This person's theme as a room's guests see it ([`frontend::home::Home::theme_lines`]), for a
+/// host to send its room: its length in the out buffer.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_theme_lines() -> usize {
+    with_state(|st| {
+        st.out_buf = st.front.home.theme_lines().into_bytes();
+        st.out_buf.len()
+    })
 }
 
 /// What the stream runs at, in words, as the session reported it: shown under Stream scaling.

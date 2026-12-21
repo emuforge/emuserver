@@ -547,6 +547,11 @@ pub fn run_session(
             "frame_rate": c.frame_rate(),
             "square": c.square(),
             "preferred_shape": c.preferred_shape(),
+            // A front end's controls are the buttons and the sticks' directions.
+            "axes": c.axes().iter()
+                .map(|axis| json!({"names": axis.names, "pad": axis.pad, "keys": axis.keys}))
+                .collect::<Vec<_>>(),
+            "analog": c.analog(),
         });
         let mut m = meta.lock();
         m.hello = found.hello.clone();

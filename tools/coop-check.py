@@ -105,6 +105,8 @@ def main():
                  "window.__emuserver.room().chat.includes('hello from the guest')")
             shot(guest, "guest-chat.png")
             bar_click(host, "Games")
+            host.wait_for_timeout(600)
+            shot(host, "host-games.png")
             target = [h["name"] for h in host.evaluate("window.__emuserver.bar()") if h["name"].startswith("Game(")][-1]
             bar_click(host, target)
             wait(guest, "the room's next game reaches the guest", "window.__emuserver.room()?.generation === 2", 40)

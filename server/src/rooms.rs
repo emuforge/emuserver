@@ -359,6 +359,13 @@ impl Room {
                     }
                 }
             }
+            ToRoom::Theme { lines } => {
+                let lines: String = lines.chars().take(4096).collect();
+                if inner.state.theme.as_deref() != Some(lines.as_str()) {
+                    inner.state.theme = Some(lines);
+                    Self::changed(&mut inner);
+                }
+            }
             ToRoom::Release { seat } => {
                 let Some(holder) = inner.state.seats.get(seat).copied().flatten() else { return None };
                 inner.state.seats[seat] = None;

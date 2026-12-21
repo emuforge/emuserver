@@ -2478,6 +2478,11 @@ function roomHeard(room, text) {
       suggested.free();
     }
     if (msg.type === "welcome") ui.ef_bar_utc_offset(-new Date().getTimezoneOffset());
+    // The host's theme is the room's: its guests see the room as the host does.
+    if (msg.type === "welcome" && msg.links) {
+      const len = ui.ef_theme_lines();
+      if (len) sendRoom({ type: "theme", lines: decoder.decode(readOutBytes(len)) });
+    }
     syncDirtyState();
     drawBar();
   }
