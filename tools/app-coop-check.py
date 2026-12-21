@@ -143,6 +143,11 @@ def main():
             for _ in range(20):
                 app.cmd(cmd="step_frames", frames=6)
                 time.sleep(0.1)
+            app.cmd(cmd="key_press", key="F3")
+            for _ in range(30):
+                app.cmd(cmd="step_frames", frames=6)
+                time.sleep(0.1)
+            app.until("the app's stats overlay shows over the game", lambda: app.cmd(cmd="bar")["ok"].get("shows"))
             if args.shots:
                 app.cmd(cmd="render_png", path=shot("app-next-game.png"), annotate=False)
                 guest.screenshot(path=shot("guest-of-app.png"))
