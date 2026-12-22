@@ -1758,6 +1758,18 @@ function barSay(words) {
   said.free();
 }
 
+// The touch controls become those of the controller that the game reads now.
+function followController(controller) {
+  if (!ui) return;
+  const cb = writeUtf8(controller || "");
+  const changed = ui.ef_game_controller(cb.ptr, cb.len);
+  cb.free();
+  if (changed) {
+    gamePicture?.draw();
+    syncTouchOverlay(true);
+  }
+}
+
 function applyRoomSound() {
   if (gainNode) gainNode.gain.value = roomSound.muted ? 0 : roomSound.volume;
 }
@@ -2884,6 +2896,8 @@ function attachStreamSession(req, summary, invite, isHost) {
     isHost,
     onStatus(status) {
       if (status.shape > 0) coreAspect = status.shape;
+      if (status.square > 0) squareAspect = status.square;
+      followController(status.controller);
       if (ui && status.note) {
         const nb = writeUtf8(status.note);
         ui.ef_stream_note(nb.ptr, nb.len);
@@ -3078,13 +3092,7 @@ async function startGame(req) {
         const from = worker;
         requestAnimationFrame(() => from?.postMessage({ type: "shown" }));
       } else if (msg.type === "controller") {
-        const cb = writeUtf8(msg.controller || "");
-        const changed = ui.ef_game_controller(cb.ptr, cb.len);
-        cb.free();
-        if (changed) {
-          gamePicture?.draw();
-          syncTouchOverlay(true);
-        }
+        followController(msg.controller);
       } else if (msg.type === "sound") {
         audioNode?.port.postMessage({ pcm: msg.pcm }, [msg.pcm]);
       } else if (msg.type === "save") {

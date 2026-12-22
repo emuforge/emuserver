@@ -69,6 +69,7 @@ pub enum SessionEvent {
         base_width: u32,
         base_height: u32,
         shape: f64,
+        look: Look,
         zero_copy: bool,
         encoder: String,
         kbps: u32,
@@ -85,6 +86,22 @@ pub enum SessionEvent {
     },
 }
 
+/// What a player's app needs to place the picture by its own Aspect setting, and to show the touch
+/// controls that the game is played with. A game can change both while it runs.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Look {
+    pub square: f64,
+    pub preferred: Option<f64>,
+    pub controller: Option<String>,
+}
+
+impl Look {
+    fn of(session: &Session) -> Self {
+        let c = session.console_ref();
+        Self { square: c.square(), preferred: c.preferred_shape(), controller: c.controller() }
+    }
+}
+
 /// Snapshot of live session metadata shared with HTTP/WS handlers.
 #[derive(Clone, Debug)]
 pub struct SessionMeta {
@@ -95,6 +112,7 @@ pub struct SessionMeta {
     pub base_width: u32,
     pub base_height: u32,
     pub shape: f64,
+    pub look: Look,
     pub encoder: String,
     pub hardware: bool,
     pub zero_copy: bool,
@@ -561,11 +579,13 @@ pub fn run_session(
                 .map(|axis| json!({"names": axis.names, "pad": axis.pad, "keys": axis.keys}))
                 .collect::<Vec<_>>(),
             "analog": c.analog(),
+            "controller": c.controller(),
         });
         let mut m = meta.lock();
         m.hello = found.hello.clone();
         m.info = info;
         m.shape = initial_shape;
+        m.look = Look::of(&session);
     }
 
     let mut host = StreamScreenHost::new(Arc::clone(&capture), cfg.use_cpu, cfg.scale);
@@ -585,6 +605,7 @@ pub fn run_session(
     let mut frames_presented = 0u64;
     let mut last_presented: Option<((u32, u32), Sizing)> = None;
     let mut last_shape = display_shape_of(&session);
+    let mut last_look = Look::of(&session);
     let mut last_motors = [[0.0f32; 2]; PLAYERS];
     let pace = session.pace();
     let frame_rate = session.console_ref().frame_rate().clamp(15.0, 240.0);
@@ -723,9 +744,14 @@ pub fn run_session(
             if let Some((frame, sizing)) = host.presented {
                 frames_presented += 1;
                 let shape = display_shape;
-                if last_presented != Some((frame, sizing)) || (shape - last_shape).abs() > 0.01 {
+                let look = Look::of(&session);
+                if last_presented != Some((frame, sizing))
+                    || (shape - last_shape).abs() > 0.01
+                    || look != last_look
+                {
                     last_presented = Some((frame, sizing));
                     last_shape = shape;
+                    last_look.clone_from(&look);
                     let (w, h) = (sizing.width, sizing.height);
                     display.set_size(w, h);
                     if let Some(cb) = &on_resize {
@@ -759,6 +785,7 @@ pub fn run_session(
                         m.base_width = frame.0;
                         m.base_height = frame.1;
                         m.shape = shape;
+                        m.look.clone_from(&look);
                         m.encoder = encoder.clone();
                         m.hardware = hardware;
                         m.zero_copy = zero_copy;
@@ -771,6 +798,7 @@ pub fn run_session(
                         base_width: frame.0,
                         base_height: frame.1,
                         shape,
+                        look,
                         zero_copy,
                         encoder,
                         kbps,

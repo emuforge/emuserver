@@ -380,6 +380,7 @@ async fn main() {
         base_width: 640,
         base_height: 480,
         shape: 4.0 / 3.0,
+        look: runner::Look::default(),
         encoder: capture
             .stream_info()
             .map_or_else(|| "unknown".into(), |i| i.info.encoder),
