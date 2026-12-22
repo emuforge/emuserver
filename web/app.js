@@ -7,7 +7,7 @@ import { InterfacePicture, realGpu } from "./interface-picture.js";
 import { fetchCore, fetchRomCached, getCacheStats, clearAllCaches } from "./cache.js";
 import { StreamWorker } from "./stream-client.js";
 import { MangoHud } from "./mango-hud.js";
-import { RoomMedia } from "./room-media.js";
+import { RoomMedia, RoomSocket } from "./room-media.js";
 
 const mangoHud = new MangoHud(document.getElementById("mango-hud"));
 
@@ -1792,16 +1792,18 @@ function drawBar() {
     return;
   }
   const { w, h, dpr } = viewport();
-  const len = ui.ef_bar_draw(w, h, dpr);
-  if (len) {
+  const rows = ui.ef_bar_draw(w, h, dpr);
+  if (rows) {
     if (barCanvas.width !== w || barCanvas.height !== h) [barCanvas.width, barCanvas.height] = [w, h];
-    const pixels = new Uint8ClampedArray(readOutBytes(len).slice().buffer);
-    barCanvas.getContext("2d").putImageData(new ImageData(pixels, w, h), 0, 0);
+    // Only the rows that changed: someone who starts to speak is a few lines, and the game's part is none.
+    const pixels = new Uint8ClampedArray(uiMemory.buffer, ui.ef_bar_pixels() >>> 0, rows * w * 4);
+    barCanvas.getContext("2d").putImageData(new ImageData(pixels, w, rows), 0, ui.ef_bar_row());
     if (!barShown) {
       barShown = true;
       barCanvas.classList.remove("hidden");
     }
     setBarInset(ui.ef_bar_inset() / dpr);
+    roomMedia?.place(readOutJson(ui.ef_bar_live_tiles()) || [], dpr);
   }
   if (ui.ef_bar_take_nag?.()) chatBeep();
   clearTimeout(barTimer);
@@ -1920,10 +1922,8 @@ async function probeDecodes() {
 }
 
 // Does what the room's UI asked.
-function takeBar() {
-  const len = ui.ef_bar_take();
-  if (!len) return;
-  for (const does of readOutJson(len) || []) {
+function takeBar(asked = readOutJson(ui.ef_bar_take())) {
+  for (const does of asked || []) {
     if (does === "reload") {
       if (activeRoom?.game) openRoomGame(activeRoom, activeRoom.game);
     } else if (does === "fullscreen") {
@@ -1949,9 +1949,19 @@ function takeBar() {
       roomSound.muted = does.mute;
       applyRoomSound();
     } else if (does.mic !== undefined) {
-      setMic(does.mic).catch(() => {});
+      roomMedia?.set("mic", does.mic);
     } else if (does.camera !== undefined) {
-      setCam(does.camera).catch(() => {});
+      roomMedia?.set("camera", does.camera);
+    } else if (does.mute_member !== undefined) {
+      roomMedia?.mute(does.mute_member, does.off);
+    } else if (does.hide_member !== undefined) {
+      roomMedia?.hide(does.hide_member, does.off);
+    } else if (does === "devices") {
+      sayDevices();
+    } else if (does.mic_device !== undefined) {
+      roomMedia?.choose("mic", does.mic_device);
+    } else if (does.camera_device !== undefined) {
+      roomMedia?.choose("camera", does.camera_device);
     }
   }
 }
@@ -2699,66 +2709,40 @@ function joinRoom(roomId, invite = null, title = "Room", wants = null) {
 let activeRoom = null;
 let roomMedia = null;
 
-function sendRoomBinary(bytes) {
-  if (activeRoom?.ws.readyState === WebSocket.OPEN) activeRoom.ws.send(bytes);
-}
-
 function stopRoomMedia() {
-  if (!roomMedia) return;
-  roomMedia.stop();
+  roomMedia?.stop();
   roomMedia = null;
 }
 
-function createRoomMedia() {
+function createRoomMedia(socket) {
   stopRoomMedia();
-  roomMedia = new RoomMedia({
-    sendBinary: sendRoomBinary,
-    onFace(memberId, rgba, width, height) {
-      if (!ui || typeof ui.ef_bar_face !== "function") return;
-      const buf = writeBytes(rgba);
-      ui.ef_bar_face(memberId, buf.ptr, width, height);
-      buf.free();
-      drawBar();
+  roomMedia = new RoomMedia(socket, {
+    cameras: document.getElementById("bar-cameras"),
+    live(member, on) {
+      ui?.ef_bar_live(member, on ? 1 : 0);
     },
-    onLocalFace(rgba, width, height) {
-      if (!activeRoom || activeRoom.you == null || !ui || typeof ui.ef_bar_face !== "function") return;
-      if (!rgba || !width || !height) {
-        ui.ef_bar_face(activeRoom.you, 0, 0, 0);
-      } else {
-        const buf = writeBytes(rgba);
-        ui.ef_bar_face(activeRoom.you, buf.ptr, width, height);
-        buf.free();
-      }
-      drawBar();
+    speaking(member, on) {
+      ui?.ef_bar_speaking(member, on ? 1 : 0);
     },
-    onSpeaking(memberId, speaking) {
-      if (typeof ui?.ef_bar_speaking === "function") {
-        ui.ef_bar_speaking(memberId, speaking ? 1 : 0);
-        drawBar();
-      }
+    say(words) {
+      if (!ui) return;
+      barSay(words);
+      // The menu covers the bar.
+      if (isPaused) menuTold(words);
     },
-    onStatus(message) {
-      toast(message);
+    state({ camera, mic }) {
+      ui?.ef_bar_set_local_media(camera ? 1 : 0, mic ? 1 : 0);
+      sendRoom({ type: "media", camera, mic });
     },
   });
 }
 
-async function setMic(on) {
-  if (!roomMedia) createRoomMedia();
-  const ok = await roomMedia.setMic(Boolean(on));
-  ui?.ef_bar_set_local_media?.(roomMedia.camEnabled ? 1 : 0, ok ? 1 : 0);
-  sendRoom({ type: "media", camera: Boolean(roomMedia.camEnabled), mic: Boolean(ok) });
-  drawBar();
-  return ok;
-}
-
-async function setCam(on) {
-  if (!roomMedia) createRoomMedia();
-  const ok = await roomMedia.setCam(Boolean(on));
-  ui?.ef_bar_set_local_media?.(ok ? 1 : 0, roomMedia.micEnabled ? 1 : 0);
-  sendRoom({ type: "media", camera: Boolean(ok), mic: Boolean(roomMedia.micEnabled) });
-  drawBar();
-  return ok;
+async function sayDevices() {
+  const devices = await roomMedia?.devices();
+  if (!devices || !ui) return;
+  const said = writeUtf8(JSON.stringify(devices));
+  ui.ef_bar_devices(said.ptr, said.len);
+  said.free();
 }
 
 function openRoom(id, { req, invite = null, stream = null, wants = null }) {
@@ -2770,18 +2754,13 @@ function openRoom(id, { req, invite = null, stream = null, wants = null }) {
   // Someone signed in goes by their profile's name; a guest by the one they chose.
   const name = localStorage.getItem("emuserver_room_name");
   if (name && !signedIn) url.searchParams.set("name", name);
-  const ws = new WebSocket(url);
-  ws.binaryType = "arraybuffer";
-  createRoomMedia();
+  // The socket is a worker's, which keeps the webcams and the voices that come over it from this thread.
+  const ws = new RoomSocket(url);
+  createRoomMedia(ws);
   const room = { id, ws, req, invite, stream, ticket: null, generation: 0, isHost: false, changing: false };
   activeRoom = room;
   ws.onmessage = (ev) => {
-    if (activeRoom !== room) return;
-    if (ev.data instanceof ArrayBuffer) {
-      roomMedia?.onBinary(new Uint8Array(ev.data));
-      return;
-    }
-    roomHeard(room, ev.data);
+    if (activeRoom === room) roomHeard(room, ev.data);
   };
   ws.onclose = () => {
     if (activeRoom !== room) return;
@@ -2855,11 +2834,8 @@ function roomHeard(room, text) {
     drawBar();
   }
   if (msg.room) {
-    const prevIds = new Set((room.members || []).map((m) => m.id));
-    const nextIds = new Set(msg.room.members.map((m) => m.id));
-    for (const id of prevIds) {
-      if (!nextIds.has(id)) roomMedia?.removeMember(id);
-    }
+    if (msg.type === "welcome") room.you = msg.you;
+    roomMedia?.heard(msg.room, room.you);
     room.people = msg.room.members.length;
     room.seats = msg.room.seats;
     room.members = msg.room.members;
@@ -2877,7 +2853,6 @@ function roomHeard(room, text) {
     });
   } else if (msg.type === "welcome") {
     stopLoading = null;
-    room.you = msg.you;
     room.ticket = msg.ticket;
     room.isHost = Boolean(msg.links);
     room.generation = msg.room.game.generation;
@@ -3346,7 +3321,7 @@ window.__emuserver = {
       streamPlayer.port.postMessage({ type: "depth" });
       setTimeout(() => done(null), 500);
     }),
-  room: () => (activeRoom ? { id: activeRoom.id, generation: activeRoom.generation, host: activeRoom.isHost, chat: activeRoom.chat || [], seats: activeRoom.seats || [], members: activeRoom.members || [] } : null),
+  room: () => (activeRoom ? { id: activeRoom.id, generation: activeRoom.generation, you: activeRoom.you, host: activeRoom.isHost, chat: activeRoom.chat || [], seats: activeRoom.seats || [], members: activeRoom.members || [] } : null),
   // The co-op bar's places, in CSS pixels.
   bar: () => {
     if (!ui) return [];
@@ -3354,6 +3329,10 @@ window.__emuserver = {
     return (readOutJson(ui.ef_bar_hits()) || []).map(({ name, rect }) => ({ name, rect: rect.map((v) => v / dpr) }));
   },
   decodes: () => decodes,
+  // The room's webcams and voices: what of this person's is on, whose camera shows, and who speaks.
+  media: () => roomMedia?.inspect() ?? null,
+  // Does what the bar asks, as one of `ef_bar_take`'s.
+  ask: (does) => takeBar([does]),
   streamed: () => (activeStream && worker ? { frames: worker.frames || 0, counts: worker.counts || null, server: worker.server || null, rtt: worker.rtt ?? null, picture: gamePicture?.last ? [gamePicture.last.width, gamePicture.last.height] : null } : null),
 };
 

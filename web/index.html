@@ -267,6 +267,16 @@
       pointer-events: none;
       z-index: 19;
     }
+    /* The room's webcams, each under the tile that the bar leaves open for it. */
+    #bar-cameras {
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      z-index: 19;
+    }
+    #bar-cameras > div { position: absolute; display: none; overflow: hidden; }
+    #bar-cameras > div > * { position: absolute; object-fit: cover; }
+    .camera-source { position: fixed; left: 0; top: 0; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
     #picker-canvas {
       position: fixed;
       pointer-events: none;
@@ -343,6 +353,7 @@
   <canvas id="game-canvas" class="hidden"></canvas>
   <div id="mango-hud" class="hidden"></div>
   <canvas id="touch-canvas" class="hidden"></canvas>
+  <div id="bar-cameras"></div>
   <canvas id="bar-canvas" class="hidden"></canvas>
   <canvas id="picker-canvas" class="hidden"></canvas>
   <canvas id="frontend-canvas" tabindex="0"></canvas>

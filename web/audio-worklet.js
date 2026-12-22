@@ -253,3 +253,29 @@ class StreamAudio extends AudioWorkletProcessor {
 }
 
 registerProcessor("emuforge-stream-audio", StreamAudio);
+
+// A room's microphone where the browser gives a worker no sound (Firefox, Safari): its samples go down a
+// port, 1024 at a time.
+class Microphone extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.port.onmessage = (ev) => (this.line = ev.data.port);
+    this.held = new Float32Array(1024);
+    this.at = 0;
+  }
+
+  process([input]) {
+    const from = input?.[0];
+    if (!from || !this.line) return true;
+    this.held.set(from, this.at);
+    this.at += from.length;
+    if (this.at === this.held.length) {
+      this.line.postMessage(this.held, [this.held.buffer]);
+      this.held = new Float32Array(1024);
+      this.at = 0;
+    }
+    return true;
+  }
+}
+
+registerProcessor("emuforge-mic", Microphone);
