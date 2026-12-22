@@ -15,12 +15,12 @@ Games that run on the server, and playing them together.
 - **The room's bar** under the game: who is there, who holds which controller, the chat, and the server's games, of which
   the host starts the next one while everybody stays. It is laid out as SealSkin's collaboration room.
 - **Webcams and voices** in a room, between browsers and the app. A browser needs HTTPS for them.
-- **Signing in with an account:** through OpenID Connect, or a proxy that signs people in ([how](signin.md)). Keys work as
-  before.
-- **On the internet:** forward port 8443, and that is all ([how](internet.md)). An address that guesses keys is banned for
-  an hour. For those who run a reverse proxy already,
-  there are examples for the usual ones ([how](reverse-proxy.md)), and a card in the settings that says what the server
-  sees of it.
+- **Signing in with an account** of your auth provider: OpenID Connect, or a proxy that signs people in
+  ([how](signin.md)). There is a [stack](stack.md) with user names and passwords, a free domain and its certificate for a
+  server without a provider. Keys work as before.
+- **Behind a reverse proxy:** examples for Caddy, nginx, SWAG, Traefik and Nginx Proxy Manager ([how](reverse-proxy.md)),
+  and a card in the settings that says what the server sees of the proxy.
+- **Bans:** an address on the internet that guesses keys is refused for an hour ([how](internet.md#bans)).
 
 ### Better
 

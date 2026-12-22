@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Runs the setups of docs/reverse-proxy.md and docs/signin.md in Docker, from the very files that the
+"""Runs the setups of docs/reverse-proxy.md, docs/signin.md and docs/stack.md in Docker, from the very files that the
 pages show, and goes through each with Chromium and curl.
 
     tools/proxy-check.py --image IMAGE --cores FOLDER --roms FOLDER [SETUP...]
@@ -49,9 +49,9 @@ def run(*command, check=True, **more):
 # ---- The files of the pages.
 
 def blocks():
-    """Every code block of the two pages that starts with a comment: (its comment, its text)."""
+    """Every code block of the pages that starts with a comment: (its comment, its text)."""
     found = []
-    for page in ("reverse-proxy.md", "signin.md"):
+    for page in ("reverse-proxy.md", "signin.md", "stack.md"):
         text = (REPO / "docs" / page).read_text()
         for body in re.findall(r"^```\w*\n(.*?)^```", text, re.M | re.S):
             first, _, rest = body.partition("\n")
@@ -482,6 +482,69 @@ def by_proxy(form):
     return check
 
 
+def by_accounts(browser, setup):
+    """The stack with VoidAuth: its first admin, somebody invited who chooses a password, and a guest."""
+    root = setup.root()
+    arrives(setup, root)
+    link = setup.until("VoidAuth's log has the link for the first admin",
+                       lambda: re.search(rf"https://{AUTH}/\S+", setup.docker("logs", "--no-log-prefix", "voidauth")))[0]
+
+    def new_password(page, word):
+        fields = page.locator("input[type=password]")
+        fields.first.wait_for(timeout=60000)
+        for i in range(fields.count()):
+            fields.nth(i).fill(word)
+        page.locator("button[type=submit]").first.click()
+
+    def sign_in(page, who):
+        page.goto(URL)
+        page.wait_for_selector("#oidc-signin:not(.hidden)", timeout=30000)
+        page.click("#oidc-signin")
+        end = time.time() + 60
+        while not page.url.startswith(URL + "/") or "/api/" in page.url:
+            field = page.locator("input[formcontrolname=password]")
+            if page.url.startswith(f"https://{AUTH}") and field.is_visible():
+                page.fill("input[formcontrolname=email]", who)
+                field.fill(setup.passwords[who])
+                page.locator("button[type=submit]").first.click()
+                page.wait_for_timeout(1500)
+                skip = page.get_by_role("button", name="Skip")
+                if skip.is_visible():
+                    skip.click()
+                    page.wait_for_timeout(1500)
+            assert time.time() < end, f"the provider did not come back: {page.url} {page.log} {page.inner_text('body')[:300]!r}"
+            page.wait_for_timeout(250)
+        page.wait_for_function("fetch('/api/me').then(r => r.json()).then(m => m.via === 'oidc')", timeout=30000)
+        return me(page)
+
+    setup.passwords = {"auth_admin": secrets.token_urlsafe(18), "bob": secrets.token_urlsafe(18)}
+    admin = browser.page()
+    admin.goto(link)
+    new_password(admin, setup.passwords["auth_admin"])
+    admin.wait_for_timeout(2500)
+    seen = sign_in(admin, "auth_admin")
+    said("the first admin sets a password by the link, and is an admin here", seen["authenticated"] and seen["is_admin"], seen)
+
+    # The invitation, as the page makes it.
+    page = admin.context.new_page()
+    page.goto(f"https://{AUTH}/admin/invitation")
+    page.locator("input[formcontrolname=username]").fill("bob")
+    page.locator("button[type=submit]").first.click()
+    # It is in a field of its own then, to be copied.
+    find = "[...document.querySelectorAll('input')].map(i => i.value).find(v => v.includes('challenge='))"
+    page.wait_for_function(find, timeout=30000)
+    bob = browser.page()
+    bob.goto(page.evaluate(find))
+    new_password(bob, setup.passwords["bob"])
+    bob.wait_for_timeout(2500)
+    seen = sign_in(bob, "bob")
+    said("somebody invited chooses a password, and is let in with a profile", seen["authenticated"] and not seen["is_admin"], seen)
+    said("and sees the library", bob.evaluate("fetch('/api/games').then(r => r.status)") == 200)
+    ready(admin)
+    room(browser, setup, admin)
+    signs_out(bob)
+
+
 def is_open(browser, setup):
     """The mistake that the check is for: the proxy does not ask, and passes the headers on."""
     root = setup.root()
@@ -600,6 +663,23 @@ def caddy_keycloak(s):
     return by_provider(keycloak_form)
 
 
+def stack(s):
+    """The whole stack of docs/stack.md, with another domain and without DuckDNS and Let's Encrypt."""
+    here = lambda text: text.replace("{$NAME}.duckdns.org", "example.com").replace("${NAME}.duckdns.org", "example.com")
+    page = block("Caddyfile, with VoidAuth")
+    s.write("Caddyfile.page", page)
+    s.caddyfile(here(page[page.index("\n}\n") + 3:]))
+    s.write(".env", block(".env").replace("/path/to/roms", str(pathlib.Path(ARGS.roms).resolve())))
+    run("bash", "-e", "-c", block("more of .env"), cwd=s.dir)
+    s.more["duckdns"] = {"profiles": ["left out"]}
+    s.compose(here(block("compose.yaml, with VoidAuth")))
+    s.docker("build", "--quiet", "caddy")
+    run("docker", "run", "--rm", "--network", "none", "-e", "NAME=example", "-e", "DUCKDNS_TOKEN=none", "-v",
+        f"{s.dir}/Caddyfile.page:/etc/caddy/Caddyfile:ro", f"{s.project}-caddy", "caddy", "validate", "--config", "/etc/caddy/Caddyfile")
+    said("Caddy is built with its DuckDNS module, and takes the page's Caddyfile", True)
+    return by_accounts
+
+
 def caddy_forward(s):
     s.authelia()
     s.caddyfile(block("Caddyfile, forward-auth"))
@@ -658,7 +738,7 @@ SETUPS = {
     "caddy": caddy, "nginx": nginx, "swag": swag_plain, "traefik": traefik, "npm": npm,
     "caddy-authelia": caddy_authelia, "caddy-keycloak": caddy_keycloak,
     "caddy-forward": caddy_forward, "swag-forward": swag_forward, "traefik-forward": traefik_forward,
-    "caddy-tinyauth": caddy_tinyauth, "caddy-open": caddy_open,
+    "caddy-tinyauth": caddy_tinyauth, "caddy-open": caddy_open, "stack": stack,
 }
 
 

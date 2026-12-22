@@ -79,10 +79,17 @@ an invite link that needs neither an account nor the app. The room has webcams, 
 out the controllers and changes the game while everybody stays ([how](docs/coop.md)). For friends outside your home,
 forward port 8443 ([how](docs/internet.md)).
 
+### Users
+
+| Setup | Users sign in with |
+|---|---|
+| emuserver alone | A key for each device, made by the admin ([how](docs/people.md)) |
+| Behind your reverse proxy, with your auth provider | Their accounts there, over OpenID Connect or forward-auth ([proxy](docs/reverse-proxy.md), [provider](docs/signin.md)) |
+| A new stack with Caddy, VoidAuth and a free DuckDNS domain | A user name and a password ([how](docs/stack.md)) |
+
 ### On the internet
 
-Port 8443 is made to be opened to the internet: it is HTTPS, the keys are long and random, and nothing answers without
-one. An address that guesses keys is banned for an hour. Forward it in your router, and that is all ([how](docs/internet.md)). A reverse proxy is not needed.
+Forward port 8443, or your reverse proxy's port. An address that guesses keys is banned for an hour ([how](docs/internet.md)).
 
 ### Your own certificate
 
@@ -96,8 +103,6 @@ has its own window and icon. Chrome and Edge offer that only where they trust th
 takes one of your own or a reverse proxy with one.
 
 ### Reverse proxies
-
-For those who run one already ([examples](docs/reverse-proxy.md)).
 
 A proxy that does not check the certificate can be given `https://emuserver:8443`.
 

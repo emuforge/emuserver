@@ -1,21 +1,22 @@
 # Sign in with an account
 
-People can sign in with an account that they have elsewhere, in place of a key. There are three ways in, and you can
-use them together:
+emuserver takes its users from an auth provider: each account there is a profile here, and a group there makes admins. This
+is the setup for a server with several people. The ways to sign in can be used together:
 
 | Way in | For whom |
 |---|---|
-| **The root key and device keys** ([people and devices](people.md)) | You, the app, and a few people. Nothing to set up. |
-| **OpenID Connect** | Everybody with an account at Authelia, Authentik, Keycloak, Pocket ID or another provider. Guests with an invite link and the app work as before. **Take this one if you have the choice.** |
+| **OpenID Connect** | Everybody with an account at Authelia, Authentik, Keycloak, Pocket ID or another provider. Guests with an invite link and the app get in beside it. |
 | **A proxy that signs people in** (forward-auth) | A site where everything is behind such a proxy already. It keeps out guests and the app. |
+| **The root key and device keys** ([people and devices](people.md)) | The first admin, the app, and a server without a provider. |
 
-emuserver has no passwords of its own. The provider asks for them, on its own page.
+emuserver has no passwords of its own. The provider asks for them, on its own page. Without a provider yet, [A stack with
+user names and passwords](stack.md) sets one up that has a page for its users.
 
 ## Authelia, step by step
 
 This is a whole setup: Caddy, emuserver and [Authelia](https://www.authelia.com), which keeps its accounts in a file.
-If you have a provider already, go on at [Another provider](#another-provider): emuserver needs no proxy for it.
-You need what [a new proxy](reverse-proxy.md#with-a-new-proxy) needs, and a second name, `auth.example.com`,
+For a provider that runs already, go to [Another provider](#another-provider). You need what [the compose file with
+Caddy](reverse-proxy.md#complete-compose-files) needs, and a second name, `auth.example.com`,
 that leads to the same place.
 
 **1. Make the secrets.** In the folder with `compose.yaml`:
@@ -177,6 +178,7 @@ Then give emuserver the issuer, the client's ID and its secret:
 |---|---|---|
 | Keycloak | `https://keycloak.example.com/realms/home` | At the client: **Client authentication** on, and **Standard flow**. For groups, a **Group Membership** mapper with the claim name `groups` and **Full group path** off. |
 | Authentik | `https://authentik.example.com/application/o/emuserver/`, with the slash | An **OAuth2/OpenID Provider** with an application, and a **Signing Key**. The groups are in `profile`. |
+| VoidAuth | `https://auth.example.com/oidc` | `EMUSERVER_OIDC_SCOPES=openid profile email groups` |
 | Pocket ID | `https://id.example.com` | `EMUSERVER_OIDC_SCOPES=openid profile email groups` |
 
 An admin can write the same in **Settings → Server → Sign-in**, where **Test OIDC** asks the provider at once and says
@@ -328,7 +330,7 @@ in: an admin, and somebody new who has to wait.
 
 | What | With |
 |---|---|
-| OpenID Connect | Authelia 4.39.28 (the files above) and Keycloak 26.4.7, behind Caddy |
+| OpenID Connect | Authelia 4.39.28 (the files above), Keycloak 26.4.7 and VoidAuth ([its stack](stack.md)), behind Caddy |
 | Forward-auth | Authelia behind Caddy, SWAG and Traefik, and Tinyauth 5.0.7 behind Caddy |
 | A proxy that forgot to ask for a sign-in | Caddy: the check says `open`, and nobody is signed in |
 

@@ -1,8 +1,8 @@
 # Behind a reverse proxy
 
-**You do not need one.** emuserver has HTTPS and its own sign-in, and its port can be [opened to the
-internet](internet.md) as it is. This page is for you if you run a proxy already, and want emuserver to be one more site
-of it, with the certificate and the port that your other sites have.
+This page adds emuserver to a reverse proxy that runs already. [Sign in with an account](signin.md) then connects it to
+the auth provider behind that proxy. For a new proxy with a domain, a certificate and user accounts, see [A stack with user
+names and passwords](stack.md).
 
 ## What to add
 
@@ -30,9 +30,8 @@ list, the server's log says its address.
 **Do not publish port 8000.** It has no HTTPS, and is for the proxy in the same Docker network. You can publish 8443
 beside the proxy for your own network (`ports: ["8443:8443"]`).
 
-**The proxy signs nobody in.** emuserver does that as it does without one: with [keys](people.md), or with
-[accounts](signin.md) if you have a provider such as Authelia. An invite link is also in the proxy's access log, if you
-keep one.
+**Signing in** is emuserver's part: with the accounts of an [auth provider](signin.md), or with [keys](people.md). An
+invite link is also in the proxy's access log, if you keep one.
 
 **Bans need nothing in the proxy.** emuserver bans [who guesses keys](internet.md#bans) by the address that the proxy says,
 which is why it has to know the proxy.
@@ -172,11 +171,10 @@ The proxy has to:
 A proxy that can only speak HTTPS to what is behind it takes `https://emuserver:8443`, with its check of the
 certificate switched off.
 
-## With a new proxy
+## Complete compose files
 
-If you have no proxy yet and want one, for more sites than this, here is a whole setup to start from. The proxy takes
-ports 80 and 443, which your router sends to it, and `games.example.com` leads to your home. Caddy gets the certificate by
-itself and renews it. Its `Caddyfile` is [above](#caddy).
+The proxy takes ports 80 and 443, which the router sends to it, and `games.example.com` leads to your home. Caddy gets
+the certificate and renews it. Its `Caddyfile` is [above](#caddy).
 
 ```yaml
 # compose.yaml

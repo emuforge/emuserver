@@ -12,6 +12,7 @@
 - [On the internet](internet.md)
 - [Behind a reverse proxy](reverse-proxy.md)
 - [Sign in with an account](signin.md)
+- [A stack with user names and passwords](stack.md)
 - [The emulators](cores.md)
 - [When something is wrong](help.md)
 

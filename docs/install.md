@@ -79,13 +79,18 @@ server's own certificate is enough for that once you accepted it.
 With a certificate that the browser trusts, the page can also be installed as an app: **Install** in the address bar,
 or **Add to Home Screen** on a phone.
 
-## From outside, and for friends
+## Users and access from outside
 
-Forward port 8443 in your router, and open the server from anywhere. The port is made for that: [On the
-internet](internet.md) says what protects it, and how a friend joins your game by a link.
+The root key is enough to try the server and to change its settings. What comes next depends on who uses it:
 
-To sign people in with the accounts that they have at Authelia, Authentik, Keycloak or another provider, see
-[Sign in with an account](signin.md).
+| Setup | Users sign in with | Guide |
+|---|---|---|
+| emuserver alone | A key for each device, made by the admin | [People and devices](people.md) |
+| Behind your reverse proxy, with your auth provider | Their accounts there | [Behind a reverse proxy](reverse-proxy.md), then [Sign in with an account](signin.md) |
+| A new stack with Caddy, VoidAuth and a free DuckDNS domain | A user name and a password | [A stack with user names and passwords](stack.md) |
+
+Port 8443 can be forwarded to the internet in the first setup ([On the internet](internet.md)). In the others, it is the
+proxy's port.
 
 ## Updates
 

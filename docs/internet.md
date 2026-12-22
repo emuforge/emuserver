@@ -1,39 +1,32 @@
 # On the internet
 
-emuserver's port is made to be opened to the internet. Forward it in your router, and your library is with you
-everywhere, and friends can come in by a link. Nothing else is needed: no VPN and no reverse proxy.
+emuserver listens for HTTPS on port 8443, and everything goes over it: the page, the game's picture and sound, the
+controllers, the webcams and the app.
 
-1. **Forward a port** of your router, TCP 8443, to port 8443 of the computer with emuserver. The page, the
-   game's picture and sound, the controllers, the webcams and the app all use this one port.
-2. **Open `https://ADDRESS:8443`** on a phone with its Wi-Fi off. `ADDRESS` is your home's address on the internet, or a
-   name that leads to it: a domain of yours, or a free one from a dynamic DNS service.
+1. Forward TCP port 8443 of your router to port 8443 of the computer with emuserver. For an address without a port at
+   its end, forward 443 to 8443.
+2. Open `https://ADDRESS:8443` on a phone with its Wi-Fi off. `ADDRESS` is your home's address on the internet, or a name
+   that leads to it.
 
-For an address without a number at its end, forward 443 to 8443.
+With a reverse proxy, forward the proxy's port in place of this one ([Behind a reverse proxy](reverse-proxy.md)). Port 8000
+has no HTTPS, and is for the proxy alone.
 
-## What protects it
+## Access
 
-- **Keys that nobody guesses.** There are no passwords. The root key and each device's key are 192 random bits, made by the
-  server.
-- **Who guesses is banned.** Five wrong root keys from one address within a minute, and it waits for the rest of that
-  minute. Ten different wrong keys within an hour, and it gets nothing but a refusal for an hour, as
-  [fail2ban](#bans) would do it.
-- **Nothing without signing in.** The library, the games, the saves, the pictures and the rooms are only for who is signed
-  in. Everybody else gets the sign-in page.
-- **HTTPS always,** with the server's own certificate or [yours](#the-certificate).
-- **A key for each device** ([people and devices](people.md)), so that you can end one alone. Keep the root key for
-  yourself.
-- **Your games are only read,** as the folder is given with `:ro`.
-
-Publish port 8443 and never port 8000, which has no HTTPS and is for a proxy in the same Docker network. As with
-everything that is on the internet, keep it [updated](install.md#updates).
+- The root key and the device keys are 192 random bits, made by the server.
+- Without a sign-in, the server answers with the sign-in page. An invite link opens one room.
+- An address that sends five wrong root keys within a minute waits for the rest of that minute. One that sends ten
+  different wrong keys within an hour is [banned](#bans).
+- The folder of games is read only (`:ro`).
 
 ## Bans
 
-There is nothing to set up. `EMUSERVER_BAN_SECONDS` is how long a ban lasts: `86400` is a day, and `0` bans nobody.
+A banned address gets a refusal for every request, for an hour. `EMUSERVER_BAN_SECONDS` sets another time, and `0` bans
+nobody.
 
 - **Only addresses on the internet** are banned, and none of your home's network.
 - **Who is signed in goes on,** also from a banned address, as everybody in a home has the same one on the internet.
-- **The same wrong key again and again counts once.** An app that was paired with another server is no attack.
+- **The same wrong key again and again counts once.** So does an app that was paired with another server.
 - **It needs the visitor's own address.** Docker Desktop and rootless Docker may give every visitor Docker's own, and nobody is
   banned then. **Settings → Server → Sign-in** shows the address that you came from.
 - **You banned yourself?** Wait, or restart the server, which forgets its bans.
@@ -43,12 +36,9 @@ sign-in, for a fail2ban or CrowdSec of your own to read.
 
 ## The certificate
 
-The server makes its own, which encrypts as any other. As nobody vouches for it, each browser asks once if you trust it,
-and the app shows its fingerprint and asks once.
-
-To have no question, for your friends either, take a name and a certificate for it, such as a free one from Let's
-Encrypt, and [put it in `/config/ssl`](install.md#a-certificate-of-your-own). It is used within a minute, also each time
-that it is renewed.
+The server makes its own certificate at its first start. Browsers and the app ask once whether to trust it. With a
+certificate of a name that you have, nobody is asked: [put it in `/config/ssl`](install.md#a-certificate-of-your-own), or
+let a reverse proxy hold it. [A stack with user names and passwords](stack.md) gets a free domain and a certificate for it.
 
 ## Invite a friend
 
@@ -84,7 +74,3 @@ then have their own saves, and see the rooms that are open.
   or put emuserver on a rented server.
 - **It opens from outside and not from your own network.** Some routers do not lead you back in. Set
   `EMUSERVER_PUBLIC_URL` as above, and use the computer's own address at home.
-
-## If you have a reverse proxy already
-
-Then emuserver can be one more site of it: [Behind a reverse proxy](reverse-proxy.md).
