@@ -57,8 +57,32 @@ compact, detailed, or off, in the browser and in the app.
 
 ## Playing together
 
-Every streamed game is in a **room**. **Stream** starts one that only you are in; **Co-op** starts one that every
-profile of the server sees in its list of live rooms. A co-op room has its **bar** under the game, laid out as SealSkin's
+Every streamed game is in a **room**. **Stream** starts one that only you see; **Co-op** starts one that every
+profile of the server sees among its live rooms.
+
+**Getting in.** While somebody plays in co-op, a red light blinks on everyone else's home screen: **LIVE**, with the
+number of rooms, in the browser and in the app. It opens the live rooms: each with its game, its host, who plays and
+who watches, the free seats, and how long it runs. **Ask to play** or **Ask to watch** asks the host, who gets a card over
+the game with **Play**, **Watch** and **Deny**, and a chime that comes again until they answer. The game does not
+stop for it, and its controls stay the game's: click the card, or press **F8**, or **Select and Up** on a controller,
+and the card is chosen. While the host has the game's menu open, the menu says who asks. The host
+has two minutes to answer. After a no, the same person can ask again in a minute, or come in at once by a link that the
+host gives them; someone whom the host removed stays out for ten minutes.
+
+The app comes back by itself when its connection was lost. Someone who was let in before may also press
+**Return**, and the host is not asked again.
+
+**Join by link**, on the same screen, takes the link of an invite card, also in an app that is not paired with that
+server: it comes in as a guest, and asks about a certificate that nobody vouches for. In the app, copy the link first
+(on Android, its screen for a server's code takes a room's link too). The start menu and **Settings → Server** open the
+screen as well, when nobody plays.
+
+**When it ends.** Only the host ends a room: with **End Room**, or by leaving it. When the host was alone and their
+connection is lost (a phone call, a page that was closed), the game is paused and waits five minutes for them. The app
+comes back by itself, and **Return** in the live rooms goes back from any device of theirs; nobody else sees the room
+meanwhile. With others in the room the game goes on, and the room ends when the host is not back in a minute.
+
+A co-op room has its **bar** under the game, laid out as SealSkin's
 collaboration room, in the theme you chose, the same in the browser and in the app. The game is fitted above it. From
 the left:
 
@@ -83,6 +107,25 @@ the left:
   for the host's own profile. A link lets its guest into that room and nothing else on the server. When the room
   ends, or the guest leaves it or the link no longer works, their page says **This session has ended**, with
   **Sign in** for someone who has a profile here and **Close**: it never shows the server's library.
+
+**Webcams and voices.** Everyone in a room can turn on their camera and their microphone, on their own tile. The others
+see the camera in their tile and hear the voice beside the game's sound, whose volume does not change it. Whoever speaks
+is lit on everyone's bar, the speaker's own too. You can turn someone's voice or camera off for yourself: nothing of it
+is decoded then, and the others do not notice. The bar offers the microphones and cameras of your device; the choice
+is kept in the browser and works at once, also while one is on. When the browser does not let the page use one, or there is
+none, the bar says so and the button stays off. The camera's light goes off with the button, as the device is let go of.
+
+A browser gives a page the devices only over HTTPS, or on the server's own computer. What each does:
+
+| Browser | Sends a camera and a microphone | Sees and hears the others |
+|---|---|---|
+| Chrome, Edge and others on Chromium | yes | yes |
+| Firefox (computers) | yes | yes |
+| Safari 26, iOS 26 | written for it, not tried | written for it, not tried |
+| Safari 16.4 to 18 | not tried; a camera at most, as it has no sound codec for pages | not tried; cameras at most |
+
+A webcam is 240 by 180 at 30 frames a second in H.264, about 0.5 Mbps, and a voice Opus at 64 kbps, for each person who
+sends to each who receives. They pass through the server, which only hands them on.
 
 The **chat** is docked at the bar's right and grows when you write in it; a line can answer another. What is said
 while it is closed peeks over the game a moment, and who came, left or was given a controller is said in it. The handle
@@ -113,11 +156,23 @@ holds the game only while nobody else is in the room.
   Save States.
 - `web/stream-worker.js` and `web/stream-client.js`: the page's worker, with the sockets and WebCodecs, and the game as
   the page sees it.
+- `web/room-media-worker.js` has the room's socket and everything that a room's webcams and voices cost: encoding,
+  decoding, and the levels that say who speaks. The page's thread sees only the room's texts. `web/room-media.js` is the
+  page's side of it: the devices, a `<video>` for each camera, which lies under the bar's canvas where the bar leaves a
+  tile open (`RoomUi::set_live`), and a sound player with a jitter buffer for each voice (`web/audio-worklet.js`). The
+  frames reach the worker without passing the page where the browser can do so (Chromium, Safari); Firefox's page hands
+  each over. No picture is read back from the GPU, and none draws the bar again.
+- A webcam has a key frame every 2 seconds, and one as soon as someone comes in. Someone whose connection is behind
+  misses frames of it, never of a voice first; the server then leaves the camera's later frames out up to its next key
+  frame, as they need the lost one, so the picture stands still for a moment and is never garbage.
 - forge's `forge-stream`: the game's and the room's messages, the stream's receiving side (`selkies`), what a
   player decodes (`caps`), and the codec string a decoder is configured with (`codecs`), for the page and the app. The frontend's `room_ui` is the room's bar, `room_menu` the room as a
   front end has it, and `stream_play` the game in the app.
-- `tools/stream-check.py`, `tools/room-check.py`, `tools/coop-check.py` and `tools/app-coop-check.py` play a stream, a
-  room, a room in two browsers, and a room hosted by the app, on a server of their own. `tools/codec-check.py` plays
+- `tools/stream-check.py`, `tools/room-check.py`, `tools/coop-check.py`, `tools/app-coop-check.py` and
+  `tools/rooms-check.py` play a stream, a room, a room in two browsers, a room hosted by the app, and how people find
+  a room and are let in, on a server of their own. `tools/media-check.py` uses a room's webcams and voices in three
+  browsers, and `tools/app-media-check.py` sends made pictures and tones between the app and a browser in one room, and
+  looks for each on the other's screen. `tools/codec-check.py` plays
   every encoder the page offers. `room-check.py` and `codec-check.py` take `--url` and `--key` for a server that runs,
   such as an image's.
 - Selkies' side is `ws::app` in the `selkies` crate, and `AppPipeline` in pixelflux ([its documentation](https://github.com/selkies-project/selkies/blob/main/docs/embedding.md)).

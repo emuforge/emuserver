@@ -37,6 +37,7 @@ EMUSERVER_ROMS_DIR="$HOME/Roms" ./target/release/emuserver
 | `EMUSERVER_WEB_DIR` | `./web` | The page. |
 | `EMUSERVER_PUBLIC_URL` | the request's | The address that keys are for. |
 | `EMUSERVER_CORE_DOWNLOADS` | on | `off`: nothing comes from the hub. |
+| `EMUSERVER_ROOM_TIMES` | `120,60,600,60,10,25,300` | For tests, in seconds: how long someone at a room's door waits for the host, may not ask again after a no, and after being removed; how long a room with others in it waits for its host; how often a quiet socket is pinged, and how long one may be silent; how long a paused game waits for its host. |
 
 Browsers want HTTPS, or this computer, for gamepads, for clipboards and for sound with little delay.
 
@@ -47,6 +48,18 @@ cargo test -p emuserver                       # the server over HTTP and HTTPS, 
 python3 tools/browser-check.py --roms FOLDER  # the page in Chromium (needs Playwright for Python)
 python3 tools/signin-check.py                 # signing in on the page, with a made-up provider
 ```
+
+```sh
+python3 tools/media-check.py --roms FOLDER --cores FOLDER   # a room's webcams and voices, in three browsers
+python3 tools/media-cpu.py --roms FOLDER --cores FOLDER     # and what they cost each of them
+```
+
+Both use Chromium's fake camera and microphone, never the computer's own. `media-cpu.py` opens a room of two and one of
+four, and says the processor time of each browser, the session and the server with nothing on, the microphones, the
+cameras and both; `--build CHECKOUT` measures another build to compare with, and `--threads` says where the time
+goes. The fake devices are measured by themselves first. Where `perf` may count, it gives instructions too, which other
+work on the computer does not change. A game that moves all the time makes the runs alike, as one that stands still sends no
+pictures.
 
 `browser-check.py` starts a server of its own with a temporary data folder. It only reads the folder
 of games, and looks nothing up online.

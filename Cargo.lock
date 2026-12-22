@@ -1012,6 +1012,7 @@ name = "frontend"
 version = "0.2.1"
 dependencies = [
  "ab_glyph",
+ "block2 0.6.2",
  "crc32fast",
  "forge-app",
  "forge-c",
@@ -1022,8 +1023,13 @@ dependencies = [
  "forge-theme",
  "forge-zip",
  "image-webp",
+ "libc",
+ "libloading",
  "log",
  "md-5",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+ "openh264",
  "opus",
  "png 0.18.1",
  "resvg",

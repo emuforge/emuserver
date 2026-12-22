@@ -1,615 +1,503 @@
-// Browser webcam and mic capture, WebCodecs H.264/Opus encoding, and remote decoding for co-op
-// rooms. Modeled on SealSkin's client/src/ui/room/room.ts (MPL-2.0) using forge_stream::room's
-// binary framing:
-//   client -> server: [kind: u8][flags: u8][payload]
-//   server -> client: [sender_id: u32 BE][kind: u8][flags: u8][payload]
+// The webcams and voices of a room, on the page's side: this person's devices, where each camera is shown,
+// and each voice's player. The room's socket, the codecs and the levels are the worker's
+// (`room-media-worker.js`). After SealSkin's room (client/src/ui/room/room.ts, MPL-2.0).
+//
+// The bar draws none of the cameras: it leaves each tile open (`RoomUi::set_live`), and the camera is an
+// element of the page's under the bar's canvas there. No picture is read back from the GPU.
 
-export const MEDIA_VIDEO = 0x01;
-export const MEDIA_AUDIO_OPUS = 0x02;
-export const MEDIA_VIDEO_CONFIG = 0x03;
-export const MEDIA_FRAME_MAX = 256 * 1024;
+const PREFERRED = { mic: "collab_preferredMicId", camera: "collab_preferredCamId" };
+const VIDEO = { width: { ideal: 240 }, height: { ideal: 180 }, frameRate: { ideal: 30 } };
+const AUDIO = { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1, sampleRate: 48000 };
 
-const PREF_MIC_KEY = "collab_preferredMicId";
-const PREF_CAM_KEY = "collab_preferredCamId";
-
-const VIDEO_CODEC = "avc1.42E01F";
-const VIDEO_WIDTH = 240;
-const VIDEO_HEIGHT = 180;
-const VIDEO_FPS = 15;
-const VIDEO_BITRATE = 350_000;
-const VIDEO_KEY_EVERY = 60;
-
-const AUDIO_RATE = 48_000;
-const AUDIO_CHANNELS = 1;
-const AUDIO_BITRATE = 32_000;
-
-const SPEAKING_THRESHOLD = 0.025;
-const SPEAKING_HOLD_MS = 280;
-const MAX_AUDIO_LEAD_S = 0.25;
-
-function encodeClientFrame(kind, flags, payload) {
-  if (2 + payload.byteLength > MEDIA_FRAME_MAX) return null;
-  const out = new Uint8Array(2 + payload.byteLength);
-  out[0] = kind;
-  out[1] = flags;
-  out.set(payload, 2);
-  return out;
-}
-
-function decodeServerFrame(bytes) {
-  if (!(bytes instanceof Uint8Array) || bytes.byteLength < 6 || bytes.byteLength > MEDIA_FRAME_MAX + 4) {
-    return null;
-  }
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const sender = view.getUint32(0, false);
-  const kind = bytes[4];
-  const flags = bytes[5];
-  if (kind !== MEDIA_VIDEO && kind !== MEDIA_AUDIO_OPUS && kind !== MEDIA_VIDEO_CONFIG) {
-    return null;
-  }
-  return { sender, kind, flags, payload: bytes.subarray(6) };
-}
-
-export function getPreferredDevices() {
+function preferred(what) {
   try {
-    return {
-      micId: localStorage.getItem(PREF_MIC_KEY) || "",
-      camId: localStorage.getItem(PREF_CAM_KEY) || "",
+    return localStorage.getItem(PREFERRED[what]) || "";
+  } catch {
+    return "";
+  }
+}
+
+function prefer(what, id) {
+  try {
+    if (id) localStorage.setItem(PREFERRED[what], id);
+    else localStorage.removeItem(PREFERRED[what]);
+  } catch {
+    // It is for this visit then.
+  }
+}
+
+// **The room's socket**, which the worker has, in a WebSocket's shape.
+export class RoomSocket {
+  constructor(url) {
+    this.readyState = WebSocket.CONNECTING;
+    this.onopen = this.onmessage = this.onclose = this.onmedia = null;
+    this.worker = new Worker(new URL("./room-media-worker.js", import.meta.url));
+    this.caps = new Promise((done) => (this.known = done));
+    this.worker.onmessage = ({ data }) => this.#heard(data);
+    this.worker.onerror = (e) => {
+      console.warn("emuserver: the room's worker failed:", e.message);
+      if (this.readyState !== WebSocket.OPEN) this.#closed();
     };
-  } catch {
-    return { micId: "", camId: "" };
+    this.tell({ type: "open", url: String(url) });
+  }
+
+  tell(msg, transfer = []) {
+    this.worker?.postMessage(msg, transfer);
+  }
+
+  send(text) {
+    this.tell({ type: "send", text });
+  }
+
+  close() {
+    this.readyState = WebSocket.CLOSING;
+    this.tell({ type: "close" });
+    // The worker says so when it is closed; one that never does is not waited for.
+    setTimeout(() => this.#end(), 2000);
+  }
+
+  #heard(msg) {
+    if (msg.type === "text") this.onmessage?.({ data: msg.text });
+    else if (msg.type === "caps") this.known(msg);
+    else if (msg.type === "open") {
+      this.readyState = WebSocket.OPEN;
+      this.onopen?.();
+    } else if (msg.type === "close") this.#closed();
+    else this.onmedia?.(msg);
+  }
+
+  #closed() {
+    this.#end();
+    this.onclose?.();
+  }
+
+  #end() {
+    this.readyState = WebSocket.CLOSED;
+    this.worker?.terminate();
+    this.worker = null;
+    this.known({});
   }
 }
 
-export function setPreferredDevices({ micId, camId } = {}) {
-  try {
-    if (micId !== undefined) {
-      if (micId) localStorage.setItem(PREF_MIC_KEY, micId);
-      else localStorage.removeItem(PREF_MIC_KEY);
-    }
-    if (camId !== undefined) {
-      if (camId) localStorage.setItem(PREF_CAM_KEY, camId);
-      else localStorage.removeItem(PREF_CAM_KEY);
-    }
-  } catch {
-    // Ignore storage failures (private mode or blocked storage).
-  }
-}
-
-export async function listDevices() {
-  if (!navigator.mediaDevices?.enumerateDevices) {
-    return { mics: [], cams: [] };
-  }
-  try {
-    const all = await navigator.mediaDevices.enumerateDevices();
-    return {
-      mics: all.filter((d) => d.kind === "audioinput"),
-      cams: all.filter((d) => d.kind === "videoinput"),
-    };
-  } catch {
-    return { mics: [], cams: [] };
-  }
-}
-
-function hasVideoEncoder() {
-  return typeof window !== "undefined" && "VideoEncoder" in window && "VideoFrame" in window;
-}
-
-function hasVideoDecoder() {
-  return typeof window !== "undefined" && "VideoDecoder" in window && "EncodedVideoChunk" in window;
-}
-
-function hasAudioEncoder() {
-  return typeof window !== "undefined" && "AudioEncoder" in window;
-}
-
-function hasAudioDecoder() {
-  return typeof window !== "undefined" && "AudioDecoder" in window && "EncodedAudioChunk" in window;
+// Why a device was not given, in words for the bar.
+function refusal(what, e) {
+  const name = what === "camera" ? "camera" : "microphone";
+  if (e?.name === "NotAllowedError" || e?.name === "SecurityError") return `This page may not use the ${name}: allow it in the browser's settings for this site`;
+  if (e?.name === "NotFoundError" || e?.name === "OverconstrainedError") return `There is no ${name}`;
+  if (e?.name === "NotReadableError" || e?.name === "AbortError") return `The ${name} is in use by something else, or does not start`;
+  return `The ${name} does not start: ${e?.message || e}`;
 }
 
 export class RoomMedia {
-  constructor({ sendBinary, onFace, onLocalFace, onSpeaking, onStatus } = {}) {
-    this.sendBinary = sendBinary || (() => {});
-    this.onFace = onFace || (() => {});
-    this.onLocalFace = onLocalFace || (() => {});
-    this.onSpeaking = onSpeaking || (() => {});
-    this.onStatus = onStatus || (() => {});
-
-    this.micEnabled = false;
-    this.camEnabled = false;
-    this.micStream = null;
-    this.camStream = null;
-    this.micPump = null;
-    this.camTimer = null;
-    this.camVideo = null;
-    this.camCanvas = null;
-    this.camCtx = null;
-    this.videoEncoder = null;
-    this.audioEncoder = null;
-    this.videoFrameIndex = 0;
-
-    this.audioCtx = null;
-    this.remotes = new Map();
+  // `cameras` is the element the cameras are shown in. `live(member, on)`: their tile is to be left open.
+  // `speaking(member, on)`; `say(words)`, for the bar; `state({ camera, mic })`: what is on now.
+  constructor(socket, { cameras, live, speaking, say, state }) {
+    Object.assign(this, { socket, cameras, live, speaking, say, state });
+    socket.onmedia = (msg) => this.#fromWorker(msg);
+    this.you = 0;
+    this.camera = null; // { stream, close }
+    this.mic = null;
+    this.asked = { camera: 0, mic: 0 };
+    this.views = new Map(); // by member: { box, el, seen, close }
+    this.players = new Map(); // by member: the voice's worklet node
+    this.members = new Set();
+    this.hidden = new Set();
+    this.speaks = new Set();
+    this.voices = null;
+    this.stopped = false;
+    // A browser lets a page sound only after a press or a key.
+    this.wake = () => this.voices?.state === "suspended" && this.voices.resume().catch(() => {});
+    for (const type of ["pointerdown", "keydown"]) window.addEventListener(type, this.wake, true);
   }
 
-  ensureAudioContext() {
-    if (!this.audioCtx || this.audioCtx.state === "closed") {
-      try {
-        this.audioCtx = new AudioContext({ sampleRate: AUDIO_RATE });
-      } catch {
-        return null;
-      }
+  // --- This person's devices. ---
+
+  async #open(what, device) {
+    if (!navigator.mediaDevices?.getUserMedia) throw new Error("it needs a page over HTTPS");
+    const wants = what === "camera" ? VIDEO : AUDIO;
+    const ask = (more) => navigator.mediaDevices.getUserMedia(what === "camera" ? { video: { ...wants, ...more } } : { audio: { ...wants, ...more } });
+    try {
+      return await ask(device ? { deviceId: { exact: device } } : {});
+    } catch (e) {
+      // The chosen one is not there now: another, and the choice stays for when it is back.
+      if (device && ["OverconstrainedError", "NotFoundError"].includes(e?.name)) return ask({});
+      throw e;
     }
-    if (this.audioCtx.state === "suspended") {
-      this.audioCtx.resume().catch(() => {});
-    }
-    return this.audioCtx;
   }
 
-  async setCam(on, deviceId = undefined) {
+  // Turns the camera or the microphone on or off. What is on is said by `state`.
+  async set(what, on) {
+    const ask = ++this.asked[what];
     if (!on) {
-      this.stopCam();
-      return false;
+      this.#stop(what);
+      this.#tellState();
+      return;
     }
-    if (!navigator.mediaDevices?.getUserMedia) {
-      this.onStatus("Camera unavailable (requires HTTPS or localhost).");
-      return false;
-    }
-    if (!hasVideoEncoder()) {
-      this.onStatus("Camera streaming unavailable: this browser lacks WebCodecs VideoEncoder.");
-      return false;
-    }
-    const chosen = deviceId !== undefined ? deviceId : getPreferredDevices().camId;
-    const constraints = chosen
-      ? { video: { deviceId: { exact: chosen }, width: { ideal: VIDEO_WIDTH }, height: { ideal: VIDEO_HEIGHT }, frameRate: { ideal: VIDEO_FPS, max: VIDEO_FPS } } }
-      : { video: { width: { ideal: VIDEO_WIDTH }, height: { ideal: VIDEO_HEIGHT }, frameRate: { ideal: VIDEO_FPS, max: VIDEO_FPS } } };
     let stream;
     try {
-      stream = await navigator.mediaDevices.getUserMedia(constraints);
-    } catch {
-      if (chosen) {
-        try {
-          stream = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: VIDEO_WIDTH }, height: { ideal: VIDEO_HEIGHT } } });
-        } catch (err) {
-          this.onStatus(`Camera permission denied or unavailable: ${err?.message || err}`);
-          return false;
-        }
-      } else {
-        this.onStatus("Camera permission denied or no camera found.");
-        return false;
-      }
+      stream = await this.#open(what, preferred(what));
+    } catch (e) {
+      if (ask !== this.asked[what] || this.stopped) return;
+      this.say(refusal(what, e));
+      this.#tellState();
+      return;
     }
-
-    this.stopCam();
-    this.camStream = stream;
-    this.camEnabled = true;
-    this.videoFrameIndex = 0;
-
-    const encoder = new VideoEncoder({
-      output: (chunk) => {
-        const buf = new Uint8Array(chunk.byteLength);
-        chunk.copyTo(buf);
-        const flags = chunk.type === "key" ? 1 : 0;
-        const frame = encodeClientFrame(MEDIA_VIDEO, flags, buf);
-        if (frame) this.sendBinary(frame);
-      },
-      error: (err) => {
-        this.onStatus(`Camera encoder error: ${err?.message || err}`);
-        this.stopCam();
-      },
-    });
-    try {
-      encoder.configure({
-        codec: VIDEO_CODEC,
-        width: VIDEO_WIDTH,
-        height: VIDEO_HEIGHT,
-        bitrate: VIDEO_BITRATE,
-        framerate: VIDEO_FPS,
-        latencyMode: "realtime",
-        avc: { format: "annexb" },
-      });
-    } catch (err) {
-      this.onStatus(`H.264 encoder unsupported: ${err?.message || err}`);
-      encoder.close();
-      this.stopCam();
-      return false;
+    const caps = await this.socket.caps;
+    if (ask !== this.asked[what] || this.stopped) {
+      for (const track of stream.getTracks()) track.stop();
+      return;
     }
-    this.videoEncoder = encoder;
-
-    const video = document.createElement("video");
-    video.muted = true;
-    video.playsInline = true;
-    video.srcObject = stream;
-    video.play().catch(() => {});
-    this.camVideo = video;
-
-    const canvas = document.createElement("canvas");
-    canvas.width = VIDEO_WIDTH;
-    canvas.height = VIDEO_HEIGHT;
-    this.camCanvas = canvas;
-    this.camCtx = canvas.getContext("2d", { willReadFrequently: true });
-
-    const intervalMs = Math.round(1000 / VIDEO_FPS);
-    this.camTimer = setInterval(() => {
-      if (!this.camEnabled || !this.videoEncoder || this.videoEncoder.state !== "configured") return;
-      if (!this.camVideo || this.camVideo.readyState < 2) return;
-      if (this.videoEncoder.encodeQueueSize > 3) return;
-      const vw = this.camVideo.videoWidth || VIDEO_WIDTH;
-      const vh = this.camVideo.videoHeight || VIDEO_HEIGHT;
-      const scale = Math.max(VIDEO_WIDTH / vw, VIDEO_HEIGHT / vh);
-      const dw = vw * scale;
-      const dh = vh * scale;
-      this.camCtx.drawImage(this.camVideo, (VIDEO_WIDTH - dw) / 2, (VIDEO_HEIGHT - dh) / 2, dw, dh);
-      const preview = this.camCtx.getImageData(0, 0, VIDEO_WIDTH, VIDEO_HEIGHT);
-      this.onLocalFace(new Uint8Array(preview.data.buffer), VIDEO_WIDTH, VIDEO_HEIGHT);
-      const frame = new VideoFrame(this.camCanvas, { timestamp: Math.round(performance.now() * 1000) });
-      const keyFrame = this.videoFrameIndex % VIDEO_KEY_EVERY === 0;
-      this.videoFrameIndex += 1;
-      try {
-        this.videoEncoder.encode(frame, { keyFrame });
-      } catch {
-        // Ignore transient encode failures.
-      } finally {
-        frame.close();
-      }
-    }, intervalMs);
-
-    return true;
-  }
-
-  stopCam() {
-    this.camEnabled = false;
-    if (this.camTimer) {
-      clearInterval(this.camTimer);
-      this.camTimer = null;
-    }
-    if (this.videoEncoder) {
-      try {
-        if (this.videoEncoder.state !== "closed") this.videoEncoder.close();
-      } catch {
-        // Ignore close errors.
-      }
-      this.videoEncoder = null;
-    }
-    if (this.camVideo) {
-      this.camVideo.srcObject = null;
-      this.camVideo = null;
-    }
-    this.camCanvas = null;
-    this.camCtx = null;
-    if (this.camStream) {
-      for (const track of this.camStream.getTracks()) track.stop();
-      this.camStream = null;
-    }
-    this.onLocalFace(null, 0, 0);
-  }
-
-  async setMic(on, deviceId = undefined) {
-    if (!on) {
-      this.stopMic();
-      return false;
-    }
-    if (!navigator.mediaDevices?.getUserMedia) {
-      this.onStatus("Microphone unavailable (requires HTTPS or localhost).");
-      return false;
-    }
-    if (!hasAudioEncoder() || typeof MediaStreamTrackProcessor === "undefined") {
-      this.onStatus("Microphone streaming unavailable: this browser lacks WebCodecs AudioEncoder or track processor.");
-      return false;
-    }
-    const chosen = deviceId !== undefined ? deviceId : getPreferredDevices().micId;
-    const baseAudio = {
-      echoCancellation: true,
-      noiseSuppression: true,
-      autoGainControl: true,
-      channelCount: AUDIO_CHANNELS,
-      sampleRate: AUDIO_RATE,
+    this.#stop(what, true);
+    const [track] = stream.getTracks();
+    track.onended = () => {
+      if (this[what]?.stream !== stream) return;
+      this.say(what === "camera" ? "The camera went away" : "The microphone went away");
+      this.set(what, false);
     };
-    let stream;
+    this[what] = { stream, close: null };
+    // The room knows of it before its first frame comes, so that everyone has a place for it.
+    this.#tellState();
     try {
-      stream = await navigator.mediaDevices.getUserMedia({
-        audio: chosen ? { ...baseAudio, deviceId: { exact: chosen } } : baseAudio,
-      });
-    } catch {
-      if (chosen) {
-        try {
-          stream = await navigator.mediaDevices.getUserMedia({ audio: baseAudio });
-        } catch (err) {
-          this.onStatus(`Microphone permission denied or unavailable: ${err?.message || err}`);
-          return false;
-        }
-      } else {
-        this.onStatus("Microphone permission denied or no microphone found.");
-        return false;
-      }
+      if (what === "camera") this.#sendCamera(track, caps);
+      else await this.#sendMic(track, stream);
+    } catch (e) {
+      if (this[what]?.stream !== stream) return;
+      this.say(refusal(what, e));
+      this.set(what, false);
     }
+  }
 
-    this.stopMic();
-    this.micStream = stream;
-    this.micEnabled = true;
+  #tellState() {
+    this.state({ camera: Boolean(this.camera), mic: Boolean(this.mic) });
+  }
 
-    const encoder = new AudioEncoder({
-      output: (chunk) => {
-        const buf = new Uint8Array(chunk.byteLength);
-        chunk.copyTo(buf);
-        const frame = encodeClientFrame(MEDIA_AUDIO_OPUS, 0, buf);
-        if (frame) this.sendBinary(frame);
-      },
-      error: (err) => {
-        this.onStatus(`Microphone encoder error: ${err?.message || err}`);
-        this.stopMic();
-      },
-    });
-    try {
-      encoder.configure({
-        codec: "opus",
-        sampleRate: AUDIO_RATE,
-        numberOfChannels: AUDIO_CHANNELS,
-        bitrate: AUDIO_BITRATE,
-      });
-    } catch (err) {
-      this.onStatus(`Opus encoder unsupported: ${err?.message || err}`);
-      encoder.close();
-      this.stopMic();
-      return false;
+  // `again`: another device comes in its place.
+  #stop(what, again = false) {
+    const had = this[what];
+    if (!had) return;
+    this[what] = null;
+    this.socket.tell({ type: `${what}-stop` });
+    had.close?.();
+    for (const track of had.stream.getTracks()) track.stop();
+    if (what === "camera") this.#unview(this.you);
+    else if (!again) this.#speaks(this.you, false);
+  }
+
+  // The frames go to the worker without passing this thread where the browser can do so: read from a
+  // stream that is the worker's (Chromium), or from a track that is (Safari); else each new frame of a
+  // <video> is handed over (Firefox).
+  #sendCamera(track, caps) {
+    const mine = this.camera;
+    const video = this.#video(mine.stream);
+    const view = this.#view(this.you, video, () => (video.srcObject = null));
+    video.addEventListener("loadeddata", () => this.views.get(this.you) === view && this.#seen(this.you), { once: true });
+    if (typeof MediaStreamTrackProcessor !== "undefined") {
+      const { readable } = new MediaStreamTrackProcessor({ track });
+      this.socket.tell({ type: "camera", readable }, [readable]);
+      return;
     }
-    this.audioEncoder = encoder;
-
-    const [track] = stream.getAudioTracks();
-    if (!track) {
-      this.stopMic();
-      return false;
-    }
-    const processor = new MediaStreamTrackProcessor({ track });
-    const reader = processor.readable.getReader();
-    this.micPump = reader;
-    (async () => {
+    if (caps.processor) {
+      this.#sayTurn();
+      const clone = track.clone();
       try {
-        while (this.micEnabled && this.audioEncoder && this.audioEncoder.state === "configured") {
-          const { value, done } = await reader.read();
-          if (done || !value) break;
-          try {
-            if (this.micEnabled && this.audioEncoder?.state === "configured") {
-              this.audioEncoder.encode(value);
-            }
-          } finally {
-            value.close();
-          }
-        }
-      } catch {
-        // Track stopped or reader cancelled.
-      }
-    })();
-
-    return true;
-  }
-
-  stopMic() {
-    this.micEnabled = false;
-    if (this.micPump) {
-      this.micPump.cancel().catch(() => {});
-      this.micPump = null;
-    }
-    if (this.audioEncoder) {
-      try {
-        if (this.audioEncoder.state !== "closed") this.audioEncoder.close();
-      } catch {
-        // Ignore close errors.
-      }
-      this.audioEncoder = null;
-    }
-    if (this.micStream) {
-      for (const track of this.micStream.getTracks()) track.stop();
-      this.micStream = null;
-    }
-  }
-
-  remoteOf(sender) {
-    let remote = this.remotes.get(sender);
-    if (!remote) {
-      remote = {
-        videoDecoder: null,
-        waitingKey: true,
-        canvas: null,
-        ctx: null,
-        audioDecoder: null,
-        nextAudioAt: 0,
-        speaking: false,
-        speakingTimer: null,
-      };
-      this.remotes.set(sender, remote);
-    }
-    return remote;
-  }
-
-  onBinary(bytes) {
-    const parsed = decodeServerFrame(bytes);
-    if (!parsed) return;
-    if (parsed.kind === MEDIA_VIDEO) {
-      this.handleVideo(parsed.sender, parsed.flags, parsed.payload);
-    } else if (parsed.kind === MEDIA_AUDIO_OPUS) {
-      this.handleAudio(parsed.sender, parsed.payload);
-    }
-    // MEDIA_VIDEO_CONFIG is ignored safely for Annex-B streams.
-  }
-
-  handleVideo(sender, flags, payload) {
-    if (!hasVideoDecoder()) return;
-    const remote = this.remoteOf(sender);
-    const isKey = (flags & 1) !== 0;
-    if (!remote.videoDecoder) {
-      if (!isKey) return;
-      remote.canvas = document.createElement("canvas");
-      remote.ctx = remote.canvas.getContext("2d", { willReadFrequently: true });
-      const decoder = new VideoDecoder({
-        output: (frame) => {
-          try {
-            const w = frame.displayWidth || frame.codedWidth || VIDEO_WIDTH;
-            const h = frame.displayHeight || frame.codedHeight || VIDEO_HEIGHT;
-            if (remote.canvas.width !== w || remote.canvas.height !== h) {
-              remote.canvas.width = w;
-              remote.canvas.height = h;
-            }
-            remote.ctx.drawImage(frame, 0, 0, w, h);
-            const img = remote.ctx.getImageData(0, 0, w, h);
-            this.onFace(sender, new Uint8Array(img.data.buffer), w, h);
-          } finally {
-            frame.close();
-          }
-        },
-        error: () => {
-          this.closeVideoDecoder(remote);
-        },
-      });
-      try {
-        decoder.configure({ codec: VIDEO_CODEC, optimizeForLatency: true });
-      } catch {
-        decoder.close();
+        this.socket.tell({ type: "camera", track: clone }, [clone]);
         return;
+      } catch {
+        clone.stop();
       }
-      remote.videoDecoder = decoder;
-      remote.waitingKey = false;
     }
-    if (remote.waitingKey) {
-      if (!isKey) return;
-      remote.waitingKey = false;
+    mine.close = this.#handFrames(mine.stream);
+    this.socket.tell({ type: "camera" });
+  }
+
+  // A mobile WebKit whose frames do not say which way is up gives them as the sensor has them, which is
+  // upright with the device on its side: the window's orientation says how far they are from it.
+  #sayTurn() {
+    if ("rotation" in VideoFrame.prototype || typeof window.orientation !== "number") return;
+    const degrees = () => (((window.orientation + 90) % 360) + 360) % 360;
+    const tell = () => this.socket.tell({ type: "turn", degrees: degrees() });
+    window.addEventListener("orientationchange", tell);
+    this.camera.close = () => window.removeEventListener("orientationchange", tell);
+    tell();
+  }
+
+  #handFrames(stream) {
+    // One that is not in the page, or not shown, may stop.
+    const video = this.#video(stream);
+    video.className = "camera-source";
+    document.body.append(video);
+    this.waiting = 0;
+    let closed = false;
+    const next = () => (video.requestVideoFrameCallback ? video.requestVideoFrameCallback(each) : requestAnimationFrame(each));
+    const each = (_, about) => {
+      if (closed) return;
+      if (this.waiting < 2 && video.readyState >= 2) {
+        const frame = new VideoFrame(video, { timestamp: Math.round((about?.mediaTime ?? performance.now() / 1000) * 1e6) });
+        this.waiting++;
+        this.socket.tell({ type: "frame", frame }, [frame]);
+      }
+      next();
+    };
+    next();
+    return () => {
+      closed = true;
+      video.srcObject = null;
+      video.remove();
+    };
+  }
+
+  async #sendMic(track, stream) {
+    // iOS captures sound only in a session of this kind.
+    if (navigator.audioSession) navigator.audioSession.type = "play-and-record";
+    if (typeof MediaStreamTrackProcessor !== "undefined") {
+      const { readable } = new MediaStreamTrackProcessor({ track });
+      this.socket.tell({ type: "mic", readable }, [readable]);
+      return;
     }
+    const ctx = new AudioContext();
+    const mine = this.mic;
+    mine.close = () => ctx.close().catch(() => {});
+    await ctx.audioWorklet.addModule("audio-worklet.js");
+    if (this.mic !== mine) return;
+    const node = new AudioWorkletNode(ctx, "emuforge-mic", { numberOfOutputs: 0 });
+    const line = new MessageChannel();
+    node.port.postMessage({ port: line.port1 }, [line.port1]);
+    ctx.createMediaStreamSource(stream).connect(node);
+    this.socket.tell({ type: "mic", port: line.port2, rate: ctx.sampleRate }, [line.port2]);
+  }
+
+  // The microphones and cameras of this device, with the chosen ones, for the bar. Browsers name them only
+  // to a page that may use them, so it is asked for them first.
+  async devices() {
+    const all = async () => (await navigator.mediaDevices?.enumerateDevices?.()) || [];
+    let found = await all().catch(() => []);
+    const nameless = (kind) => found.some((d) => d.kind === kind) && !found.some((d) => d.kind === kind && d.label);
+    const [audio, video] = [nameless("audioinput"), nameless("videoinput")];
+    if (audio || video) {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio, video });
+        for (const track of stream.getTracks()) track.stop();
+      } catch (e) {
+        this.say(refusal(video ? "camera" : "mic", e));
+      }
+      found = await all().catch(() => []);
+    }
+    const those = (kind, word) =>
+      found
+        .filter((d) => d.kind === kind && d.deviceId && !["default", "communications"].includes(d.deviceId))
+        .map((d, n) => ({ id: d.deviceId, name: d.label || `${word} ${n + 1}` }));
+    return {
+      mics: those("audioinput", "Microphone"),
+      mic: preferred("mic"),
+      cams: those("videoinput", "Camera"),
+      cam: preferred("camera"),
+    };
+  }
+
+  // A device was chosen: kept for the next time, and used at once where the last one was on.
+  choose(what, id) {
+    prefer(what, id);
+    if (this[what]) this.set(what, true);
+  }
+
+  // --- The others. ---
+
+  // The room as it is now, and who this person is in it.
+  heard(room, you) {
+    if (this.stopped) return;
+    this.you = you;
+    const members = new Map(room.members.map((m) => [m.id, m]));
+    for (const id of this.members) if (!members.has(id)) this.#forget(id);
+    // Who comes now waits for a key frame, so the next one is.
+    if (this.camera && [...members.keys()].some((id) => !this.members.has(id))) this.socket.tell({ type: "key" });
+    this.members = new Set(members.keys());
+    for (const [id, m] of members) {
+      if (id === you) continue;
+      if (m.camera && !this.views.has(id)) this.#watch(id);
+      else if (!m.camera && this.views.has(id)) {
+        this.socket.tell({ type: "unsink", id });
+        this.#unview(id);
+      }
+      if (m.mic && !this.players.has(id)) this.#listen(id);
+      else if (!m.mic && this.players.has(id)) this.#hush(id);
+    }
+    // The bar closes a tile whose camera the room did not have yet when it was opened.
+    for (const [id, view] of this.views) if (view.seen) this.live(id, true);
+  }
+
+  // Someone's camera or voice off or on again, for this person only: nothing of it is decoded.
+  hide(id, off) {
+    if (off) this.hidden.add(id);
+    else this.hidden.delete(id);
+    this.socket.tell({ type: "hide", id, off });
+    const view = this.views.get(id);
+    if (!view) return;
+    view.seen = false;
+    this.live(id, false);
+  }
+
+  mute(id, off) {
+    this.socket.tell({ type: "mute", id, off });
+  }
+
+  #forget(id) {
+    this.#hush(id);
+    this.#unview(id);
+    this.#speaks(id, false);
+    this.hidden.delete(id);
+    this.socket.tell({ type: "forget", id });
+  }
+
+  #watch(id) {
+    if (typeof MediaStreamTrackGenerator !== "undefined") {
+      const track = new MediaStreamTrackGenerator({ kind: "video" });
+      const video = this.#video(new MediaStream([track]));
+      this.#view(id, video, () => {
+        video.srcObject = null;
+        track.stop();
+      });
+      this.socket.tell({ type: "sink", id, writable: track.writable }, [track.writable]);
+      return;
+    }
+    const canvas = document.createElement("canvas");
+    this.#view(id, canvas, () => {});
+    const offscreen = canvas.transferControlToOffscreen();
+    this.socket.tell({ type: "sink", id, canvas: offscreen }, [offscreen]);
+  }
+
+  async #listen(id) {
+    this.players.set(id, null);
     try {
-      const chunk = new EncodedVideoChunk({
-        type: isKey ? "key" : "delta",
-        timestamp: Math.round(performance.now() * 1000),
-        data: payload,
-      });
-      remote.videoDecoder.decode(chunk);
-    } catch {
-      remote.waitingKey = true;
-    }
-  }
-
-  handleAudio(sender, payload) {
-    if (!hasAudioDecoder()) return;
-    const remote = this.remoteOf(sender);
-    if (!remote.audioDecoder) {
-      const decoder = new AudioDecoder({
-        output: (data) => {
-          try {
-            this.playDecodedAudio(sender, remote, data);
-          } finally {
-            data.close();
-          }
-        },
-        error: () => {
-          this.closeAudioDecoder(remote);
-        },
-      });
-      try {
-        decoder.configure({
-          codec: "opus",
-          sampleRate: AUDIO_RATE,
-          numberOfChannels: AUDIO_CHANNELS,
-        });
-      } catch {
-        decoder.close();
-        return;
+      if (!this.voices) {
+        const ctx = new AudioContext({ sampleRate: 48000 });
+        this.voices = ctx;
+        ctx.ready = ctx.audioWorklet.addModule("audio-worklet.js");
       }
-      remote.audioDecoder = decoder;
-    }
-    try {
-      const chunk = new EncodedAudioChunk({
-        type: "key",
-        timestamp: Math.round(performance.now() * 1000),
-        data: payload,
-      });
-      remote.audioDecoder.decode(chunk);
-    } catch {
-      // Drop malformed frame.
+      const ctx = this.voices;
+      await ctx.ready;
+      this.wake();
+      if (this.players.get(id) !== null || this.voices !== ctx) return;
+      const node = new AudioWorkletNode(ctx, "emuforge-stream-audio", { outputChannelCount: [1], processorOptions: { channels: 1 } });
+      node.connect(ctx.destination);
+      const line = new MessageChannel();
+      node.port.postMessage({ type: "pcmPort", port: line.port1 }, [line.port1]);
+      this.players.set(id, node);
+      this.socket.tell({ type: "voice", id, port: line.port2 }, [line.port2]);
+    } catch (e) {
+      console.warn("emuserver: a voice is not played:", e);
     }
   }
 
-  playDecodedAudio(sender, remote, data) {
-    const frames = data.numberOfFrames;
-    if (!frames) return;
-    const samples = new Float32Array(frames);
-    data.copyTo(samples, { planeIndex: 0, format: "f32-planar" });
-
-    let sumSq = 0;
-    for (let i = 0; i < frames; i += 1) {
-      const s = samples[i];
-      sumSq += s * s;
+  #hush(id) {
+    if (!this.players.has(id)) return;
+    this.socket.tell({ type: "voice-stop", id });
+    this.players.get(id)?.disconnect();
+    this.players.delete(id);
+    // A context that plays nothing still wakes the computer up for each piece of silence.
+    if (!this.players.size) {
+      this.voices?.close().catch(() => {});
+      this.voices = null;
     }
-    const rms = Math.sqrt(sumSq / frames);
-    if (rms >= SPEAKING_THRESHOLD) {
-      if (!remote.speaking) {
-        remote.speaking = true;
-        this.onSpeaking(sender, true);
-      }
-      clearTimeout(remote.speakingTimer);
-      remote.speakingTimer = setTimeout(() => {
-        remote.speaking = false;
-        this.onSpeaking(sender, false);
-      }, SPEAKING_HOLD_MS);
-    }
-
-    const ctx = this.ensureAudioContext();
-    if (!ctx) return;
-    const buf = ctx.createBuffer(1, frames, data.sampleRate || AUDIO_RATE);
-    buf.getChannelData(0).set(samples);
-    const src = ctx.createBufferSource();
-    src.buffer = buf;
-    src.connect(ctx.destination);
-    const now = ctx.currentTime;
-    if (remote.nextAudioAt < now || remote.nextAudioAt > now + MAX_AUDIO_LEAD_S) {
-      remote.nextAudioAt = now + 0.02;
-    }
-    src.start(remote.nextAudioAt);
-    remote.nextAudioAt += buf.duration;
   }
 
-  closeVideoDecoder(remote) {
-    if (remote.videoDecoder) {
-      try {
-        if (remote.videoDecoder.state !== "closed") remote.videoDecoder.close();
-      } catch {
-        // Ignore close errors.
-      }
-      remote.videoDecoder = null;
+  // --- Where the cameras are shown. ---
+
+  #video(stream) {
+    const video = document.createElement("video");
+    Object.assign(video, { muted: true, autoplay: true, playsInline: true, disableRemotePlayback: true, srcObject: stream });
+    video.play().catch(() => {});
+    return video;
+  }
+
+  #view(id, el, close) {
+    this.#unview(id);
+    const box = document.createElement("div");
+    box.append(el);
+    this.cameras.append(box);
+    const view = { box, el, close, seen: false, at: "" };
+    this.views.set(id, view);
+    return view;
+  }
+
+  #unview(id) {
+    const view = this.views.get(id);
+    if (!view) return;
+    this.views.delete(id);
+    view.close();
+    view.box.remove();
+    if (view.seen) this.live(id, false);
+  }
+
+  #seen(id) {
+    const view = this.views.get(id);
+    if (!view || view.seen || this.hidden.has(id)) return;
+    view.seen = true;
+    this.live(id, true);
+  }
+
+  // Puts each camera where the bar left its tile open: `[{ member, rect, shown }]`, in the window's pixels.
+  place(tiles, dpr) {
+    const by = new Map(tiles.map((t) => [t.member, t]));
+    for (const [id, view] of this.views) {
+      const tile = by.get(id);
+      const at = tile ? JSON.stringify([tile, dpr]) : "";
+      if (at === view.at) continue;
+      view.at = at;
+      view.box.style.display = tile ? "block" : "none";
+      view.place = tile?.rect.map((v) => v / dpr);
+      if (!tile) continue;
+      const [[x, y, w, h], [sx, sy, sw, sh]] = [tile.rect, tile.shown].map((r) => r.map((v) => v / dpr));
+      Object.assign(view.box.style, { left: `${sx}px`, top: `${sy}px`, width: `${sw}px`, height: `${sh}px` });
+      Object.assign(view.el.style, { left: `${x - sx}px`, top: `${y - sy}px`, width: `${w}px`, height: `${h}px` });
     }
-    remote.waitingKey = true;
   }
 
-  closeAudioDecoder(remote) {
-    if (remote.audioDecoder) {
-      try {
-        if (remote.audioDecoder.state !== "closed") remote.audioDecoder.close();
-      } catch {
-        // Ignore close errors.
-      }
-      remote.audioDecoder = null;
+  #speaks(id, on) {
+    if (this.speaks.has(id) === on) return;
+    if (on) this.speaks.add(id);
+    else this.speaks.delete(id);
+    this.speaking(id, on);
+  }
+
+  #fromWorker(msg) {
+    if (this.stopped) return;
+    if (msg.type === "speaking") {
+      const id = msg.id || this.you;
+      if (!msg.on || this.members.has(id)) this.#speaks(id, msg.on);
+    } else if (msg.type === "seen") this.#seen(msg.id);
+    else if (msg.type === "frame-done") this.waiting = Math.max(0, this.waiting - 1);
+    else if (msg.type === "failed") {
+      if (!this[msg.what]) return;
+      this.say(msg.why);
+      this.set(msg.what, false);
     }
-    remote.nextAudioAt = 0;
   }
 
-  removeMember(sender) {
-    const remote = this.remotes.get(sender);
-    if (!remote) return;
-    this.remotes.delete(sender);
-    clearTimeout(remote.speakingTimer);
-    if (remote.speaking) this.onSpeaking(sender, false);
-    this.closeVideoDecoder(remote);
-    this.closeAudioDecoder(remote);
-    remote.canvas = null;
-    remote.ctx = null;
+  // For tests: what is on and what is shown.
+  inspect() {
+    return {
+      camera: Boolean(this.camera),
+      mic: Boolean(this.mic),
+      seen: [...this.views].filter(([, v]) => v.seen).map(([id]) => id),
+      places: Object.fromEntries([...this.views].filter(([, v]) => v.place).map(([id, v]) => [id, v.place])),
+      pictures: Object.fromEntries([...this.views].map(([id, v]) => [id, v.el.getVideoPlaybackQuality?.().totalVideoFrames])),
+      speaking: [...this.speaks],
+      voices: [...this.players].filter(([, node]) => node).map(([id]) => id),
+      tracks: [this.camera, this.mic].flatMap((d) => d?.stream.getTracks().map((t) => [t.kind, t.getSettings().deviceId]) || []),
+    };
   }
 
+  // The room is over: every device and everyone's media is let go of.
   stop() {
-    this.stopCam();
-    this.stopMic();
-    for (const sender of [...this.remotes.keys()]) {
-      this.removeMember(sender);
-    }
-    if (this.audioCtx) {
-      this.audioCtx.close().catch(() => {});
-      this.audioCtx = null;
-    }
+    if (this.stopped) return;
+    this.asked.camera++;
+    this.asked.mic++;
+    const on = this.camera || this.mic;
+    this.#stop("camera");
+    this.#stop("mic");
+    if (on) this.#tellState();
+    for (const id of this.members) this.#forget(id);
+    this.stopped = true;
+    for (const type of ["pointerdown", "keydown"]) window.removeEventListener(type, this.wake, true);
   }
 }

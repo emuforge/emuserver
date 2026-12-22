@@ -89,6 +89,7 @@ pub struct LaunchParams {
     pub host_profile_id: String,
     pub host_profile_name: String,
     pub multiplayer: bool,
+    pub for_room: bool,
     pub use_cpu: Option<bool>,
     pub settings: Map<String, Value>,
     pub stream_settings: Map<String, Value>,
@@ -125,18 +126,6 @@ impl Streams {
             .filter(|e| {
                 e.summary.multiplayer || e.summary.host_profile_id == profile_id || is_admin
             })
-            .map(|e| e.summary.clone())
-            .collect();
-        list.sort_by_key(|s| std::cmp::Reverse(s.started_at));
-        list
-    }
-
-    /// Lists public multiplayer sessions for SSE landing updates.
-    pub fn list_multiplayer(&self) -> Vec<StreamSummary> {
-        let mut list: Vec<StreamSummary> = self
-            .lock()
-            .values()
-            .filter(|e| e.summary.multiplayer)
             .map(|e| e.summary.clone())
             .collect();
         list.sort_by_key(|s| std::cmp::Reverse(s.started_at));
@@ -337,7 +326,7 @@ impl Streams {
             emulator_id: params.emulator_id.clone(),
             host_profile_id: params.host_profile_id.clone(),
             host_profile_name: params.host_profile_name,
-            multiplayer: params.multiplayer,
+            multiplayer: params.multiplayer && !params.for_room,
             use_cpu,
             started_at: params.now_secs,
             width: health["width"].as_u64().unwrap_or(640) as u32,

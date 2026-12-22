@@ -15,7 +15,6 @@ use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
 use crate::auth::{self, AuthIdentity};
-use crate::rooms::Room;
 use crate::{AppState, accounts, net, now_secs};
 
 /// How often the ways in of everybody connected are looked at, for a key whose time is up.
@@ -82,34 +81,14 @@ pub fn end_all_of(state: &AppState, profile_id: &str, why: &str) {
     cut(state);
 }
 
-/// Runs an open socket until it closes, or the way in that opened it is gone: that of somebody who
-/// signed in (`who`), and of somebody in a room their place in it (`seat`, the room and their
-/// ticket), which ends when they leave it or the host has them leave.
-pub async fn while_good(
-    state: Arc<AppState>,
-    who: Option<AuthIdentity>,
-    seat: Option<(Arc<Room>, String)>,
-    socket: impl Future<Output = ()>,
-) {
+/// Runs the open socket of somebody who signed in until it closes, or the way in that opened it is
+/// gone. A room ends the sockets of whoever is in it itself ([`crate::rooms::gone`]).
+pub async fn while_good(state: Arc<AppState>, who: Option<AuthIdentity>, socket: impl Future<Output = ()>) {
     let mut gone = state.live.gone();
     let ended = async {
-        loop {
-            let good = who.as_ref().is_none_or(|who| auth::still_good(&state.db(), who, now_secs()));
-            let seated = seat.as_ref().is_none_or(|(room, ticket)| room.ticketed(ticket).is_some());
-            if !good || !seated {
-                return;
-            }
-            // Nobody is told when a room's place is given up, so a seat is looked at each second.
-            let again = async {
-                if seat.is_some() {
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            };
-            tokio::select! {
-                _ = gone.changed() => {}
-                () = again => {}
+        while who.as_ref().is_none_or(|who| auth::still_good(&state.db(), who, now_secs())) {
+            if gone.changed().await.is_err() {
+                std::future::pending::<()>().await;
             }
         }
     };

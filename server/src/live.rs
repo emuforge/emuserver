@@ -13,6 +13,7 @@ use frontend::meta::link::{Audience, Desk, Tell};
 use tokio::sync::mpsc::{Receiver, Sender, channel};
 
 use crate::auth::AuthIdentity;
+use crate::rooms::Listed;
 
 /// The most that a front end may be behind. One that is further is cut off: it connects again,
 /// and asks for what it shows.
@@ -21,6 +22,8 @@ const BEHIND: usize = 4096;
 struct Client {
     to: Sender<Event>,
     who: AuthIdentity,
+    /// The live rooms as they were told last, apart from how long each has been running.
+    rooms: Option<Vec<Listed>>,
 }
 
 /// Everybody who is connected.
@@ -43,7 +46,7 @@ impl Live {
         let number = self.last.fetch_add(1, Ordering::Relaxed) + 1;
         let (to, events) = channel(BEHIND);
         let _ = to.try_send(Event::default().event("hello").data(number.to_string()));
-        self.clients().insert(number, Client { to, who });
+        self.clients().insert(number, Client { to, who, rooms: None });
         desk.enter(number);
         Events { number, events, live: self.clone(), desk }
     }
@@ -74,9 +77,20 @@ impl Live {
         self.send(Event::default().event("library").data(count.to_string()), |_, _| true);
     }
 
-    /// Broadcasts the current public multiplayer sessions snapshot to all connected front ends.
-    pub fn sessions_changed(&self, sessions_json: &str) {
-        self.send(Event::default().event("sessions").data(sessions_json.to_owned()), |_, _| true);
+    /// Tells each person's front ends the live rooms that they see (`list`), where those are
+    /// others than they were told last.
+    pub fn rooms_changed(&self, list: impl Fn(&AuthIdentity) -> Vec<Listed>) {
+        self.clients().retain(|_, client| {
+            let rooms = list(&client.who);
+            let at_rest: Vec<Listed> =
+                rooms.iter().cloned().map(|room| Listed { running_for: 0, ..room }).collect();
+            if client.rooms.as_ref() == Some(&at_rest) {
+                return true;
+            }
+            client.rooms = Some(at_rest);
+            let Ok(text) = serde_json::to_string(&rooms) else { return true };
+            client.to.try_send(Event::default().event("rooms").data(text)).is_ok()
+        });
     }
 
     /// Tells a person's connected front ends that their saves or savestates changed.

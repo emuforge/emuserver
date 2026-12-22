@@ -37,6 +37,7 @@ use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 
+use forge_stream::room::{Member, Role};
 use frontend::library::Entry;
 use frontend::meta::link::{Ask, Audience, Desk};
 use frontend::remote::{RemoteGame, SavedGame};
@@ -90,6 +91,11 @@ struct AppState {
 }
 
 impl AppState {
+    /// Tells each front end the live rooms that its person sees, where they changed.
+    fn tell_rooms(&self) {
+        self.live.rooms_changed(|who| self.rooms.seen_by(who));
+    }
+
     fn db(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -545,6 +551,7 @@ async fn api_events(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
         Err(resp) => return resp,
     };
     let events = state.live.connect(ident, state.desk.clone());
+    state.tell_rooms();
     let mut resp = Sse::new(events).keep_alive(KeepAlive::default()).into_response();
     // A proxy that gathers an answer would hold the events back.
     resp.headers_mut().insert("x-accel-buffering", HeaderValue::from_static("no"));
@@ -1616,7 +1623,7 @@ async fn api_launch_stream(
         name: ident.profile_name,
         stream_settings: req.stream_settings,
     };
-    match start_stream(&state, &host, &req.game_id, req.settings, req.use_cpu, req.multiplayer).await {
+    match start_stream(&state, &host, &req.game_id, req.settings, req.use_cpu, req.multiplayer, false).await {
         Ok(summary) => (StatusCode::CREATED, Json(summary)).into_response(),
         Err(resp) => resp,
     }
@@ -1658,6 +1665,10 @@ async fn api_open_room(
         return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "streaming disabled for this profile" })))
             .into_response();
     }
+    if req.listed && !ident.capabilities.allow_multiplayer {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "multiplayer disabled for this profile" })))
+            .into_response();
+    }
     if !state.rate_limiter.allow(&format!("stream:{}", ident.profile_id), 10, std::time::Duration::from_secs(60)) {
         return (
             StatusCode::TOO_MANY_REQUESTS,
@@ -1670,7 +1681,7 @@ async fn api_open_room(
         name: ident.profile_name,
         stream_settings: req.stream_settings,
     };
-    let stream = match start_stream(&state, &host, &req.game_id, req.settings, req.use_cpu, req.listed).await {
+    let stream = match start_stream(&state, &host, &req.game_id, req.settings, req.use_cpu, req.listed, true).await {
         Ok(summary) => summary,
         Err(resp) => return resp,
     };
@@ -1683,7 +1694,7 @@ async fn api_open_room(
 /// `GET /api/rooms`: the live rooms that the caller sees.
 async fn api_list_rooms(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     match check_auth(&state, &headers) {
-        Ok(ident) => Json(state.rooms.listed_for(&ident.profile_id)).into_response(),
+        Ok(ident) => Json(state.rooms.seen_by(&ident)).into_response(),
         Err(resp) => resp,
     }
 }
@@ -1776,7 +1787,8 @@ struct RoomJoinQuery {
 }
 
 /// `GET /api/rooms/{id}/ws`: someone's room socket. The host comes with their profile, anyone with
-/// one of its links, and any signed-in profile enters an open room or knocks for host approval.
+/// one of its links, and a profile that sees the room asks its host (`wants`: `player`, or to
+/// watch), unless the room is open or let them in before.
 async fn api_room_ws(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1788,41 +1800,52 @@ async fn api_room_ws(
     let ident = accounts::identify(&state, &headers);
     let invited = q.invite.as_deref().and_then(|token| room.invited(token));
     let rooms = Arc::clone(&state.rooms);
-    let who = ident.clone();
-    let good = move |socket: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>| {
-        gate::while_good(state, who, None, socket)
-    };
+    let ws = ws.max_message_size(rooms::MESSAGE_MAX);
     // An invite says what its holder is in the room, whoever they are signed in as; someone signed
     // in goes by their profile's name.
-    match (ident, invited) {
-        (Some(i), Some(coming)) => {
-            ws.on_upgrade(move |socket| good(Box::pin(rooms::room_socket(rooms, room, socket, i.profile_name, coming, q.client))))
+    let Some(ident) = ident else {
+        let Some(coming) = invited else { return not_found("room not found or access denied") };
+        let who = rooms::Comer { profile: None, name: q.name, client: q.client, by_link: true };
+        return ws.on_upgrade(move |socket| rooms::room_socket(rooms, room, socket, who, coming));
+    };
+    let profile = &ident.profile_id;
+    let wants = if q.wants == "player" { Role::Player } else { Role::Viewer };
+    let shut = |ws: WebSocketUpgrade, why: String| ws.on_upgrade(move |socket| rooms::shut_socket(socket, why));
+    let by_link = invited.is_some();
+    // How they come in at once; none when the host is asked.
+    let coming = if let Some(coming) = invited {
+        if let Some(why) = room.refusal(profile) {
+            return shut(ws, why);
         }
-        (None, Some(coming)) => {
-            ws.on_upgrade(move |socket| good(Box::pin(rooms::room_socket(rooms, room, socket, q.name, coming, q.client))))
+        Some(coming)
+    } else if *profile == room.host.profile_id {
+        Some(rooms::Coming::Host)
+    } else if !ident.capabilities.allow_multiplayer {
+        return not_found("room not found or access denied");
+    } else {
+        match room.door(profile, wants) {
+            rooms::Door::Open if wants == Role::Player => Some(rooms::Coming::Player),
+            rooms::Door::Open => Some(rooms::Coming::Viewer),
+            rooms::Door::Knock if rooms.may_ask(profile) => None,
+            rooms::Door::Knock => return shut(ws, "You asked many times. Try again in a minute.".into()),
+            rooms::Door::Shut(why) => return shut(ws, why),
+            rooms::Door::Unseen => return not_found("room not found or access denied"),
         }
-        (Some(i), None) if i.profile_id == room.host.profile_id => {
-            ws.on_upgrade(move |socket| {
-                good(Box::pin(rooms::room_socket(rooms, room, socket, i.profile_name, rooms::Coming::Host, q.client)))
-            })
-        }
-        (Some(i), None) if room.open() => {
-            ws.on_upgrade(move |socket| {
-                good(Box::pin(rooms::room_socket(rooms, room, socket, i.profile_name, rooms::Coming::Player, q.client)))
-            })
-        }
-        (Some(i), None) => {
-            let wants = if q.wants == "player" {
-                forge_stream::room::Role::Player
-            } else {
-                forge_stream::room::Role::Viewer
-            };
-            ws.on_upgrade(move |socket| {
-                good(Box::pin(rooms::knock_socket(rooms, room, socket, i.profile_id, i.profile_name, wants, q.client)))
-            })
-        }
-        (None, None) => not_found("room not found or access denied"),
-    }
+    };
+    let who = rooms::Comer {
+        profile: Some(profile.clone()),
+        name: ident.profile_name.clone(),
+        client: q.client,
+        by_link,
+    };
+    ws.on_upgrade(move |socket| {
+        gate::while_good(state, Some(ident), async move {
+            match coming {
+                Some(coming) => rooms::room_socket(rooms, room, socket, who, coming).await,
+                None => rooms::knock_socket(rooms, room, socket, who, wants).await,
+            }
+        })
+    })
 }
 
 #[derive(Deserialize)]
@@ -1830,13 +1853,21 @@ struct TicketQuery {
     ticket: String,
 }
 
-/// Someone in a room, by their ticket, and the socket of the game that it plays.
-fn ticketed(state: &AppState, id: &str, ticket: &str) -> Result<(Arc<rooms::Room>, forge_stream::room::Member, PathBuf), Response> {
+/// Someone in a room, what says when they no longer are, and the socket of the game that it plays.
+struct Ticketed {
+    room: Arc<rooms::Room>,
+    member: Member,
+    here: tokio::sync::watch::Receiver<()>,
+    socket: PathBuf,
+}
+
+/// Someone in a room, by their ticket.
+fn ticketed(state: &AppState, id: &str, ticket: &str) -> Result<Ticketed, Response> {
     let refused = || not_found("room not found or access denied");
     let room = state.rooms.get(id).ok_or_else(refused)?;
-    let member = room.ticketed(ticket).ok_or_else(refused)?;
+    let (member, here) = room.ticketed(ticket).ok_or_else(refused)?;
     let socket = room.socket(&state.streams).ok_or_else(refused)?;
-    Ok((room, member, socket))
+    Ok(Ticketed { room, member, here, socket })
 }
 
 /// `GET /api/rooms/{id}/media`: the stream of the room's game, for anyone in it.
@@ -1847,9 +1878,11 @@ async fn api_room_media(
     ws: WebSocketUpgrade,
 ) -> Response {
     match ticketed(&state, &id, &q.ticket) {
-        Ok((room, _, socket)) => ws.on_upgrade(move |client| {
-            let media = streams::proxy_unix_ws(client, socket, "/api/websockets".into(), None);
-            gate::while_good(state, None, Some((room, q.ticket)), media)
+        Ok(who) => ws.max_message_size(rooms::MESSAGE_MAX).on_upgrade(move |client| async move {
+            tokio::select! {
+                () = streams::proxy_unix_ws(client, who.socket, "/api/websockets".into(), None) => {}
+                () = rooms::gone(who.here) => {}
+            }
         }),
         Err(resp) => resp,
     }
@@ -1863,10 +1896,9 @@ async fn api_room_game(
     ws: WebSocketUpgrade,
 ) -> Response {
     match ticketed(&state, &id, &q.ticket) {
-        Ok((room, member, socket)) => ws.on_upgrade(move |client| {
-            let game = rooms::game_socket(Arc::clone(&room), member, client, socket);
-            gate::while_good(state, None, Some((room, q.ticket)), game)
-        }),
+        Ok(who) => ws
+            .max_message_size(rooms::MESSAGE_MAX)
+            .on_upgrade(move |client| rooms::game_socket(who.room, who.member, who.here, client, who.socket)),
         Err(resp) => resp,
     }
 }
@@ -1879,6 +1911,7 @@ async fn start_stream(
     settings: serde_json::Map<String, serde_json::Value>,
     use_cpu: Option<bool>,
     multiplayer: bool,
+    for_room: bool,
 ) -> Result<streams::StreamSummary, Response> {
     let entry = match state.shelf.list().file(game_id).cloned() {
         Some(e) => e,
@@ -1905,6 +1938,7 @@ async fn start_stream(
         host_profile_id: host.profile_id.clone(),
         host_profile_name: host.name.clone(),
         multiplayer,
+        for_room,
         use_cpu,
         settings,
         stream_settings: host.stream_settings.clone(),
@@ -2094,7 +2128,7 @@ async fn api_stream_ws(
         .filter(|s| !s.is_empty());
     let ws = if let Some(p) = &proto { ws.protocols([p.clone()]) } else { ws };
     ws.on_upgrade(move |socket| {
-        gate::while_good(state, Some(who), None, streams::proxy_unix_ws(socket, sock, "/api/websockets".into(), proto))
+        gate::while_good(state, Some(who), streams::proxy_unix_ws(socket, sock, "/api/websockets".into(), proto))
     })
 }
 
@@ -2109,7 +2143,7 @@ async fn api_stream_game_ws(
         Err(resp) => return resp,
     };
     ws.on_upgrade(move |socket| {
-        gate::while_good(state, Some(who), None, streams::proxy_unix_ws(socket, sock, "/api/game".into(), None))
+        gate::while_good(state, Some(who), streams::proxy_unix_ws(socket, sock, "/api/game".into(), None))
     })
 }
 
@@ -2277,28 +2311,14 @@ async fn main() {
             eprintln!("[emuserver] failed to persist stream save for {game}: {e}");
         }
     });
-    let live_for_streams = Arc::clone(&live);
     let rooms_slot: Arc<std::sync::OnceLock<std::sync::Weak<rooms::Rooms>>> = Arc::new(std::sync::OnceLock::new());
     let rooms_for_streams = Arc::clone(&rooms_slot);
-    let streams_slot: Arc<Mutex<Option<Arc<streams::Streams>>>> = Arc::new(Mutex::new(None));
-    let streams_slot_cb = Arc::clone(&streams_slot);
     let on_stream_change: streams::ChangeCallback = Arc::new(move || {
-        let Some(reg) = streams_slot_cb
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-        else {
-            return;
-        };
-        if let Ok(json) = serde_json::to_string(&reg.list_multiplayer()) {
-            live_for_streams.sessions_changed(&json);
-        }
         if let Some(rooms) = rooms_for_streams.get().and_then(std::sync::Weak::upgrade) {
             rooms.sweep();
         }
     });
     let streams_reg = streams::Streams::new(data_dir.clone(), on_stream_save, on_stream_change);
-    *streams_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&streams_reg));
 
     eprintln!("  streaming: session_bin={}, gpu={}",
         streams::find_session_bin().map_or_else(|| "missing".into(), |p| p.display().to_string()),
@@ -2311,12 +2331,12 @@ async fn main() {
         let app = app_for_rooms.get().and_then(std::sync::Weak::upgrade);
         Box::pin(async move {
             let Some(app) = app else { return Err("the server is stopping".to_owned()) };
-            start_stream(&app, &host, &game_id, serde_json::Map::new(), None, false)
+            start_stream(&app, &host, &game_id, serde_json::Map::new(), None, false, true)
                 .await
                 .map_err(|_| "it could not be started on the server".to_owned())
         })
     });
-    let rooms_reg = rooms::Rooms::new(Arc::clone(&streams_reg), launcher);
+    let rooms_reg = rooms::Rooms::new(Arc::clone(&streams_reg), launcher, rooms::Times::from_env());
     let _ = rooms_slot.set(Arc::downgrade(&rooms_reg));
     let state = Arc::new(AppState {
         db,
@@ -2341,6 +2361,15 @@ async fn main() {
     });
 
     let _ = app_slot.set(Arc::downgrade(&state));
+    let teller = Arc::clone(&state);
+    tokio::spawn(async move {
+        loop {
+            teller.rooms.changed().await;
+            // One change often comes with others: they are told once.
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            teller.tell_rooms();
+        }
+    });
     let app = Router::new()
         .route("/api/me", get(api_me))
         .route("/api/auth/login", post(api_login).layer(DefaultBodyLimit::max(4096)))
