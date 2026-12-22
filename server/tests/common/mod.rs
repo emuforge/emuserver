@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -30,11 +31,30 @@ impl Drop for Server {
     }
 }
 
+/// A port for a server of a test. It is not one that a connection takes for its own end, which are
+/// from 32768 up on Linux, nor one that this program gave before: two servers on one port are one
+/// that stops, and a test that talks to the other's.
 pub fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
-        .expect("a port")
-        .port()
+    static GIVEN: AtomicU32 = AtomicU32::new(0);
+    loop {
+        let next = std::process::id().wrapping_mul(97).wrapping_add(GIVEN.fetch_add(1, Ordering::Relaxed));
+        let port = 11_000 + (next % 20_000) as u16;
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+}
+
+/// Ends this program when the one that started it is gone, also one that was killed: a stand-in for
+/// `emuserver-session` ends with its server, as that does.
+pub fn end_with_parent() {
+    let parent = std::os::unix::process::parent_id();
+    std::thread::spawn(move || {
+        while std::os::unix::process::parent_id() == parent {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        std::process::exit(0);
+    });
 }
 
 /// An answer: its status, its headers (names in lower case), and its body.
@@ -156,10 +176,13 @@ impl Server {
         for (name, value) in env {
             command.env(name, value);
         }
-        let child = command.spawn().expect("the server");
+        let mut child = command.spawn().expect("the server");
         let url = format!("http://127.0.0.1:{port}");
         let end = Instant::now() + Duration::from_secs(60);
         while ureq::get(format!("{url}/api/auth/config")).call().is_err() {
+            if let Some(status) = child.try_wait().expect("its state") {
+                panic!("the server stopped ({status}): {}", std::fs::read_to_string(home.path().join("log")).unwrap_or_default());
+            }
             assert!(Instant::now() < end, "the server did not start");
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -600,14 +623,7 @@ pub fn serve_session() {
         words.nth(1).unwrap_or_default().to_owned()
     };
     let saves = after("--save-out");
-    // It ends with the server, also one that a test killed.
-    let server = std::os::unix::process::parent_id();
-    std::thread::spawn(move || {
-        while std::os::unix::process::parent_id() == server {
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        std::process::exit(0);
-    });
+    end_with_parent();
     let listener = std::os::unix::net::UnixListener::bind(after("--unix")).expect("the socket");
     for stream in listener.incoming() {
         let Ok(mut stream) = stream else { continue };

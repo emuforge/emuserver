@@ -1,8 +1,9 @@
 //! End-to-end integration test exercising `frontend::server_client::ServerClient` against the
 //! real `emuserver` binary in an isolated temporary directory.
 
+mod common;
+
 use std::fs;
-use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -33,11 +34,6 @@ impl Drop for ServerGuard {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
-}
-
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    listener.local_addr().expect("local addr").port()
 }
 
 fn wait_for_server(client: &ServerClient) {
@@ -75,7 +71,7 @@ fn server_client_roundtrip_against_live_emuserver() {
     // Create a fake .wasm core file so list_cores sees one.
     fs::write(cores_dir.join("nesemu.wasm"), b"\0asm\x01\0\0\0").unwrap();
 
-    let port = free_port();
+    let port = common::free_port();
     let base_url = format!("http://127.0.0.1:{port}");
     let child = Command::new(env!("CARGO_BIN_EXE_emuserver"))
         .env("EMUSERVER_BIND", format!("127.0.0.1:{port}"))
@@ -236,7 +232,7 @@ fn of_version_1(at: &std::path::Path) {
 fn a_certificate_of_its_own_is_asked_about_and_then_trusted() {
     use frontend::server_sync::{Failed, pair, sync};
     let tmp = TempDir::new("emuserver-tls");
-    let (plain, secure) = (free_port(), free_port());
+    let (plain, secure) = (common::free_port(), common::free_port());
     let serve = || {
         let child = Command::new(env!("CARGO_BIN_EXE_emuserver"))
             .env("EMUSERVER_BIND", format!("127.0.0.1:{plain}"))

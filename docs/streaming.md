@@ -77,10 +77,11 @@ server: it comes in as a guest, and asks about a certificate that nobody vouches
 (on Android, its screen for a server's code takes a room's link too). The start menu and **Settings → Server** open the
 screen as well, when nobody plays.
 
-**When it ends.** Only the host ends a room: with **End Room**, or by leaving it. When the host was alone and their
-connection is lost (a phone call, a page that was closed), the game is paused and waits five minutes for them. The app
+**When it ends.** Only the host ends a room: with **End Room**, or by leaving it or closing the app. When the host was
+alone and their connection is lost (a phone call, a page that was closed), the game is paused and waits five minutes for them. The app
 comes back by itself, and **Return** in the live rooms goes back from any device of theirs; nobody else sees the room
 meanwhile. With others in the room the game goes on, and the room ends when the host is not back in a minute.
+Its rooms and games end with the server.
 
 A co-op room has its **bar** under the game, laid out as SealSkin's
 collaboration room, in the theme you chose, the same in the browser and in the app. The game is fitted above it. From
