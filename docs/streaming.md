@@ -114,7 +114,9 @@ holds the game only while nobody else is in the room.
   player decodes (`caps`), and the codec string a decoder is configured with (`codecs`), for the page and the app. The frontend's `room_ui` is the room's bar, `room_menu` the room as a
   front end has it, and `stream_play` the game in the app.
 - `tools/stream-check.py`, `tools/room-check.py`, `tools/coop-check.py` and `tools/app-coop-check.py` play a stream, a
-  room, a room in two browsers, and a room hosted by the app, on a server of their own. `tools/codec-check.py` plays
+  room, a room in two browsers, and a room hosted by the app, on a server of their own. `tools/app-media-check.py`
+  sends made pictures and tones between the app and a browser in one room, and looks for each on the other's screen.
+  `tools/codec-check.py` plays
   every encoder the page offers. `room-check.py` and `codec-check.py` take `--url` and `--key` for a server that runs,
   such as an image's.
 - Selkies' side is `ws::app` in the `selkies` crate, and `AppPipeline` in pixelflux ([its documentation](https://github.com/selkies-project/selkies/blob/main/docs/embedding.md)).
