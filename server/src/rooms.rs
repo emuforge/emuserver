@@ -27,7 +27,7 @@ use std::pin::pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use axum::extract::ws::{Message as AxumMsg, WebSocket};
+use axum::extract::ws::{Message as AxumMsg, WebSocket, close_code};
 use forge_stream::game::{FromGame, PLAYERS, ToGame};
 use forge_stream::room::{
     FromRoom, Game, Knock, Line, Links, MAX_LINE, Member, Role, RoomState, ToRoom,
@@ -35,6 +35,7 @@ use forge_stream::room::{
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
+use serde_json::json;
 use tokio::sync::{Notify, oneshot, watch};
 use tokio_tungstenite::tungstenite::Message as TungMsg;
 
@@ -61,12 +62,14 @@ pub struct Times {
     pub denied: Duration,
     /// Until someone whom the host sent away may ask again.
     pub kicked: Duration,
-    /// For its host to come (back), before it ends.
+    /// For its host to come (back) while others are in it, before it ends.
     pub host: Duration,
     /// Between two signs of life that it asks of a socket.
     pub ping: Duration,
     /// For a sign of life, before a socket counts as gone.
     pub silent: Duration,
+    /// For its host to come back to a paused game, when nobody else is in it.
+    pub alone: Duration,
 }
 
 impl Default for Times {
@@ -77,7 +80,8 @@ impl Default for Times {
             kicked: Duration::from_secs(600),
             host: Duration::from_secs(60),
             ping: Duration::from_secs(10),
-            silent: Duration::from_secs(40),
+            silent: Duration::from_secs(25),
+            alone: Duration::from_secs(300),
         }
     }
 }
@@ -96,6 +100,7 @@ impl Times {
             &mut times.host,
             &mut times.ping,
             &mut times.silent,
+            &mut times.alone,
         ];
         for (time, text) in all.into_iter().zip(set.split(',')) {
             if let Some(chosen) = text.trim().parse().ok().and_then(|s| Duration::try_from_secs_f32(s).ok())
@@ -191,6 +196,8 @@ pub struct Listed {
     pub listed: bool,
     /// Whether signed-in profiles may enter without host approval.
     pub open: bool,
+    /// Whether its game waits for its host, whose connection was lost.
+    pub paused: bool,
 }
 
 /// Messages queued for one room socket: reliable JSON text, or bounded drop-on-behind media.
@@ -199,6 +206,10 @@ pub enum Out {
     Text(String),
     Binary(Arc<[u8]>),
 }
+
+/// How long a game's or a stream's socket is silent before it is pinged: a proxy ends one that
+/// nothing goes over, many of them after a minute.
+pub const KEEP_OPEN: Duration = Duration::from_secs(25);
 
 /// The most media frames, and bytes of them, that wait for someone before new ones are dropped.
 const MEDIA_QUEUE: usize = 64;
@@ -390,6 +401,8 @@ struct Inner {
     admitted: HashMap<String, Role>,
     /// Since when no host is in it.
     host_gone: Option<Instant>,
+    /// The stream whose game waits for the host, who was alone and lost their connection.
+    paused: Option<String>,
     chat: VecDeque<Line>,
     next_id: u32,
     next_knock: u64,
@@ -409,6 +422,10 @@ pub struct Room {
     since: Instant,
     times: Times,
     inner: Mutex<Inner>,
+    /// Held while the game is paused for a host who is gone, or goes on for one who is back.
+    pausing: tokio::sync::Mutex<()>,
+    /// Told when somebody comes or goes, and when the game is another one.
+    turns: watch::Sender<()>,
     /// Rung when the list of live rooms may be another one.
     bell: Arc<Notify>,
 }
@@ -530,7 +547,9 @@ impl Room {
         } else {
             inner.admitted.get(profile).copied()
         };
-        if inner.ended || !(yours == Some(Role::Host) || (inner.listed && multiplayer)) {
+        // One whose host is away, with nobody in it, is only theirs to come back to.
+        let shown = inner.listed && multiplayer && !(inner.paused.is_some() && inner.people.is_empty());
+        if inner.ended || !(yours == Some(Role::Host) || shown) {
             return None;
         }
         let seated = |id: u32| inner.state.seats.contains(&Some(id));
@@ -549,6 +568,7 @@ impl Room {
             running_for: self.since.elapsed().as_secs(),
             listed: inner.listed,
             open: inner.open,
+            paused: inner.paused.is_some(),
         })
     }
 
@@ -597,6 +617,7 @@ impl Room {
         let room = inner.state.clone();
         Self::broadcast(inner, &FromRoom::State { room });
         self.bell.notify_one();
+        self.turns.send_replace(());
     }
 
     /// The host changed the stream's encoder: everyone sees who cannot decode it.
@@ -678,6 +699,7 @@ impl Room {
         }
         if role == Role::Host {
             inner.host_gone = None;
+            inner.paused = None;
         }
         inner.people.push(Person {
             member,
@@ -705,6 +727,9 @@ impl Room {
         Self::notice(&inner, joined);
         if role == Role::Player && seat.is_none() {
             Self::tell(&inner, id, "Every seat is taken: you watch until one is free.");
+        }
+        if inner.paused.is_some() {
+            Self::tell(&inner, id, "The host is away. The game goes on when they are back.");
         }
         Ok((id, rx))
     }
@@ -759,7 +784,7 @@ impl Room {
         }
     }
 
-    /// Someone left: their seats are free again. Whether they were the last host in it.
+    /// Someone left: their seats are free again. Whether they were its host, and no other is in it.
     pub fn leave(&self, id: u32) -> bool {
         let mut inner = self.lock();
         let Some(at) = inner.people.iter().position(|p| p.member.id == id) else { return false };
@@ -1096,6 +1121,8 @@ impl Rooms {
             since: Instant::now(),
             times: self.times,
             bell: Arc::clone(&self.bell),
+            pausing: tokio::sync::Mutex::new(()),
+            turns: watch::channel(()).0,
             inner: Mutex::new(Inner {
                 state,
                 stream,
@@ -1104,6 +1131,7 @@ impl Rooms {
                 refused: HashMap::new(),
                 admitted: HashMap::new(),
                 host_gone: Some(Instant::now()),
+                paused: None,
                 chat: VecDeque::new(),
                 next_id: 1,
                 next_knock: 1,
@@ -1116,8 +1144,7 @@ impl Rooms {
         }))
     }
 
-    /// Ends the room unless a host comes in time: one who opened it and never came, or whose page
-    /// closed or lost its connection.
+    /// Ends a new room unless its host comes in time.
     fn expect_host(self: &Arc<Self>, room: &Arc<Room>) {
         let Some(since) = room.lock().host_gone else { return };
         let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
@@ -1155,12 +1182,12 @@ impl Rooms {
         self.asked.allow(profile_id, 10, Duration::from_secs(60))
     }
 
-    /// A profile is gone, or its login is: its rooms end, and it is in no other.
-    pub fn forget(self: &Arc<Self>, profile_id: &str) {
+    /// A profile is gone, or its login is: its rooms end with `reason`, and it is in no other.
+    pub fn end_of(self: &Arc<Self>, profile_id: &str, reason: &str) {
         let rooms: Vec<Arc<Room>> = self.lock().values().cloned().collect();
         for room in rooms {
             if room.host.profile_id == profile_id {
-                self.end_because(&room, "The host left the room");
+                self.end_because(&room, reason);
                 continue;
             }
             let theirs: Vec<u32> = {
@@ -1195,12 +1222,87 @@ impl Rooms {
         }
     }
 
-    /// Someone left a room.
-    pub fn leave(self: &Arc<Self>, room: &Arc<Room>, id: u32) {
-        if room.leave(id) {
-            self.expect_host(room);
-        }
+    /// Someone left a room. Whether its host is gone with them.
+    fn leave(&self, room: &Arc<Room>, id: u32) -> bool {
+        let last = room.leave(id);
         self.plug(room);
+        last
+    }
+
+    /// **Waits for a host whose connection was lost.** While others are in the room, its game goes
+    /// on, and the room ends after [`Times::host`]. When nobody is, the game is paused, and they have
+    /// [`Times::alone`].
+    async fn keep(&self, room: &Arc<Room>) {
+        let mut turns = room.turns.subscribe();
+        let Some(since) = room.lock().host_gone else { return };
+        let away = |inner: &Inner| inner.host_gone == Some(since) && !inner.ended;
+        loop {
+            let (stream, paused, alone) = {
+                let inner = room.lock();
+                if !away(&inner) {
+                    return;
+                }
+                (inner.stream.id.clone(), inner.paused.clone(), inner.people.is_empty())
+            };
+            if (alone || paused.is_some()) && paused.as_ref() != Some(&stream) {
+                let _pausing = room.pausing.lock().await;
+                {
+                    let mut inner = room.lock();
+                    if !away(&inner) {
+                        return;
+                    }
+                    inner.paused = Some(stream);
+                    room.changed(&mut inner);
+                }
+                if !self.control(room, "pause").await {
+                    // It runs on: it is asked again.
+                    {
+                        let mut inner = room.lock();
+                        if away(&inner) {
+                            inner.paused = None;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                continue;
+            }
+            let until = since + if paused.is_some() { self.times.alone } else { self.times.host };
+            tokio::select! {
+                () = tokio::time::sleep_until(until.into()) => {
+                    if away(&room.lock()) {
+                        self.end_because(room, "The host left the room");
+                    }
+                    return;
+                }
+                _ = turns.changed() => {}
+            }
+        }
+    }
+
+    /// Calls the control interface of the room's game, and waits for its answer, for a moment.
+    /// Whether one came.
+    async fn control(&self, room: &Arc<Room>, call: &str) -> bool {
+        let Some(socket) = room.socket(&self.streams) else { return false };
+        let asked = ToGame::Control { id: json!("room"), call: json!({ "call": call }) };
+        let answered = async {
+            let unix = tokio::net::UnixStream::connect(&socket).await.ok()?;
+            let (mut ws, _) = tokio_tungstenite::client_async("ws://localhost/api/game", unix).await.ok()?;
+            ws.send(TungMsg::Text(asked.to_text().into())).await.ok()?;
+            while let Some(Ok(message)) = ws.next().await {
+                if let TungMsg::Text(text) = message
+                    && matches!(FromGame::parse(text.as_str()), Some(FromGame::ControlReply { .. }))
+                {
+                    let _ = ws.close(None).await;
+                    return Some(());
+                }
+            }
+            None
+        };
+        let answered = tokio::time::timeout(Duration::from_secs(5), answered).await.ok().flatten().is_some();
+        if !answered {
+            log::warn!("room {}: its game did not answer to {call}", room.id);
+        }
+        answered
     }
 
     /// Tells the game which controllers are plugged in: where a seat is held.
@@ -1330,10 +1432,11 @@ pub async fn knock_socket(rooms: Arc<Rooms>, room: Arc<Room>, mut socket: WebSoc
         Ok(k) => k,
         Err(reason) => return turn_away(socket, reason).await,
     };
+    let knocking = Knocking { room: Arc::clone(&room), id: knock_id };
     let times = rooms.times;
     let text = format!("Waiting for {} to let you in", room.host.name);
     if socket.send(AxumMsg::Text(FromRoom::Waiting { text }.to_text().into())).await.is_err() {
-        return room.cancel_knock(&knock_id);
+        return;
     }
     let mut patience = pin!(tokio::time::sleep(times.knock));
     let mut ping = tokio::time::interval(times.ping);
@@ -1342,21 +1445,22 @@ pub async fn knock_socket(rooms: Arc<Rooms>, room: Arc<Room>, mut socket: WebSoc
         tokio::select! {
             said = &mut answer => break said.unwrap_or_else(|_| Err("The room ended".into())),
             () = &mut patience => {
-                room.cancel_knock(&knock_id);
+                room.cancel_knock(&knocking.id);
                 // The host may have answered just now.
                 break answer.try_recv().unwrap_or_else(|_| Err(format!("{} did not answer", room.host.name)));
             }
             _ = ping.tick() => {
                 if heard.elapsed() > times.silent || socket.send(AxumMsg::Ping(Default::default())).await.is_err() {
-                    return room.cancel_knock(&knock_id);
+                    return;
                 }
             }
             message = socket.recv() => match message {
-                Some(Ok(AxumMsg::Close(_)) | Err(_)) | None => return room.cancel_knock(&knock_id),
+                Some(Ok(AxumMsg::Close(_)) | Err(_)) | None => return,
                 Some(Ok(_)) => heard = Instant::now(),
             }
         }
     };
+    drop(knocking);
     match decision {
         Ok(Role::Viewer) => room_socket(rooms, room, socket, who, Coming::Viewer).await,
         Ok(_) => room_socket(rooms, room, socket, who, Coming::Player).await,
@@ -1367,7 +1471,16 @@ pub async fn knock_socket(rooms: Arc<Rooms>, room: Arc<Room>, mut socket: WebSoc
 /// Runs someone's room socket: what the room says goes out, and what they ask comes in, until
 /// they leave, are sent away, or show no sign of life.
 pub async fn room_socket(rooms: Arc<Rooms>, room: Arc<Room>, socket: WebSocket, who: Comer, coming: Coming) {
-    let (id, rx) = match room.join(who, coming) {
+    let hosts = coming == Coming::Host;
+    let joined = {
+        // Its game is not paused while its host comes in.
+        let _pausing = if hosts { Some(room.pausing.lock().await) } else { None };
+        if hosts && room.lock().paused.is_some() {
+            rooms.control(&room, "resume").await;
+        }
+        room.join(who, coming)
+    };
+    let (id, rx) = match joined {
         Ok(joined) => joined,
         Err(reason) => return turn_away(socket, reason).await,
     };
@@ -1391,11 +1504,13 @@ pub async fn room_socket(rooms: Arc<Rooms>, room: Arc<Room>, socket: WebSocket, 
         }
         let _ = sink.send(AxumMsg::Close(None)).await;
     });
+    let mut here = Here { rooms, room, id, writer: writer.abort_handle(), lost: false };
+    let (rooms, room) = (&here.rooms, &here.room);
     let mut asks = Meter::new(Duration::from_secs(10), 120, 256 * 1024);
     let mut media = Meter::new(Duration::from_secs(1), 240, 2 * 1024 * 1024);
-    loop {
+    let lost = loop {
         let message = tokio::select! {
-            _ = &mut writer => break,
+            _ = &mut writer => break true,
             message = tokio::time::timeout(times.silent, stream.next()) => message,
         };
         match message {
@@ -1403,7 +1518,7 @@ pub async fn room_socket(rooms: Arc<Rooms>, room: Arc<Room>, socket: WebSocket, 
                 if asks.takes(text.len())
                     && let Some(ask) = ToRoom::parse(text.as_str())
                 {
-                    rooms.hear(&room, id, ask);
+                    rooms.hear(room, id, ask);
                 }
             }
             Ok(Some(Ok(AxumMsg::Binary(bytes)))) => {
@@ -1411,20 +1526,76 @@ pub async fn room_socket(rooms: Arc<Rooms>, room: Arc<Room>, socket: WebSocket, 
                     let _ = room.relay_media(id, &bytes);
                 }
             }
-            Ok(Some(Ok(AxumMsg::Close(_)) | Err(_)) | None) | Err(_) => break,
+            // A client that is done closes with no code. A page that is closed or loaded again, and
+            // a proxy that stops, give another one.
+            Ok(Some(Ok(AxumMsg::Close(frame)))) => break frame.is_some_and(|f| f.code != close_code::NORMAL),
+            Ok(Some(Err(_)) | None) | Err(_) => break true,
             Ok(Some(Ok(_))) => {}
         }
+    };
+    here.lost = lost;
+    let (rooms, room) = (Arc::clone(rooms), Arc::clone(room));
+    drop((here, stream));
+    if hosts && lost {
+        let keeping = Keeping { rooms: &rooms, room: &room };
+        rooms.keep(&room).await;
+        std::mem::forget(keeping);
     }
-    writer.abort();
-    rooms.leave(&room, id);
 }
 
-/// What someone in a room may say on the stream's own socket: that it plays, and how far behind
-/// it is. Its settings are the game's socket's ([`admit`]).
-pub fn plays_stream(text: &str) -> bool {
-    matches!(text, "START_VIDEO" | "START_AUDIO" | "REQUEST_KEYFRAME")
-        || text.starts_with("CLIENT_FRAME_ACK ")
-        || text.starts_with('_')
+/// Someone whose room socket is open. They leave the room with it, however it ends. A room that its
+/// host leaves ends, unless only their connection was lost.
+struct Here {
+    rooms: Arc<Rooms>,
+    room: Arc<Room>,
+    id: u32,
+    writer: tokio::task::AbortHandle,
+    lost: bool,
+}
+
+/// A room that waits for its host. It ends when the waiting does before its time, as when the way
+/// in that they came by is taken away.
+struct Keeping<'a> {
+    rooms: &'a Arc<Rooms>,
+    room: &'a Arc<Room>,
+}
+
+impl Drop for Keeping<'_> {
+    fn drop(&mut self) {
+        let gone = self.room.lock().host_gone.is_some();
+        if gone && tokio::runtime::Handle::try_current().is_ok() {
+            self.rooms.end_because(self.room, "The host left the room");
+        }
+    }
+}
+
+impl Drop for Here {
+    fn drop(&mut self) {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            // What the room said last, as why it ended, still goes out.
+            let writer = self.writer.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                writer.abort();
+            });
+            let last = self.rooms.leave(&self.room, self.id);
+            if last && !self.lost {
+                self.rooms.end_because(&self.room, "The host left the room");
+            }
+        }
+    }
+}
+
+/// A knock that waits for its answer. It is taken back with its socket.
+struct Knocking {
+    room: Arc<Room>,
+    id: String,
+}
+
+impl Drop for Knocking {
+    fn drop(&mut self) {
+        self.room.cancel_knock(&self.id);
+    }
 }
 
 /// What a message to the game becomes from someone: it is held to what they may do, and a
@@ -1502,7 +1673,17 @@ pub async fn game_socket(
         }
     };
     let down = async {
-        while let Some(Ok(message)) = u_stream.next().await {
+        loop {
+            let message = match tokio::time::timeout(KEEP_OPEN, u_stream.next()).await {
+                Ok(Some(Ok(message))) => message,
+                Ok(_) => break,
+                Err(_) => {
+                    if c_sink.send(AxumMsg::Ping(Vec::new().into())).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+            };
             let TungMsg::Text(text) = message else {
                 if matches!(message, TungMsg::Close(_)) {
                     break;
@@ -1612,7 +1793,6 @@ mod tests {
             host_profile_id: "host".into(),
             host_profile_name: "Host".into(),
             multiplayer: false,
-            for_room: true,
             use_cpu: true,
             started_at: 0,
             width: 640,
@@ -1821,12 +2001,6 @@ mod tests {
         assert!(!camera(1, 0), "this one needs the one that was left out");
         assert!(camera(2, 0), "another camera is whole");
         assert!(camera(1, 1) && camera(1, 0));
-    }
-
-    #[test]
-    fn only_what_playing_a_stream_takes_passes_to_it() {
-        assert!(plays_stream("START_VIDEO") && plays_stream("CLIENT_FRAME_ACK 1 0 0.0 1") && plays_stream("_pad,1"));
-        assert!(!plays_stream("SETTINGS,{}") && !plays_stream("kd,65") && !plays_stream("STOP_VIDEO"));
     }
 
     #[test]

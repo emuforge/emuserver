@@ -7,8 +7,8 @@ emuserver is under the [MPL-2.0](COPYING). It is built from:
   `pixelflux` and `pcmflux` crates encode and send the picture and the sound, and its web player
   (`selkies-web-core`) shows them in the page. The Selkies logo is the project's own.
 - **[SealSkin](https://github.com/selkies-project/sealskin)** (MPL-2.0), by the **Selkies project** and its
-  contributors: emuserver's OpenID Connect sign-in, reverse-proxy header check, root-key controls, reverse-proxy
-  guides, and a room's webcams and voices in the browser (`web/room-media.js` and its worker, after
+  contributors: emuserver's OpenID Connect sign-in, reverse-proxy header check, lockout after wrong keys, root-key controls,
+  reverse-proxy guides, and a room's webcams and voices in the browser (`web/room-media.js` and its worker, after
   `client/src/ui/room/room.ts`) follow SealSkin's design and documentation.
 - **x264** (GPL-2.0-or-later), by **VideoLAN** and the x264 developers, and **x265** (GPL-2.0-or-later), by
   **MulticoreWare**, are linked into `emuserver-session` for software H.264 and H.265, as Selkies' default build has

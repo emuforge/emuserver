@@ -508,6 +508,20 @@ pub extern "C" fn ef_set_server_info(ptr: *const u8, len: usize) {
     });
 }
 
+/// Shows an admin the sign-in settings and logins: `{"view": GET /api/server/signin, "note": text or
+/// null}`, the note being what to say of what was done to them.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_set_server_signin(ptr: *const u8, len: usize) {
+    #[derive(Deserialize)]
+    struct Said {
+        view: frontend::signin::SignInView,
+        note: Option<String>,
+    }
+    if let Ok(said) = serde_json::from_str::<Said>(read_str(ptr, len)) {
+        with_state(|st| st.front.set_server_signin(said.view, said.note));
+    }
+}
+
 /// Loads persisted `settings.txt` text from `emuserver`.
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_set_settings(ptr: *const u8, len: usize) {
@@ -649,7 +663,8 @@ enum RoomsTold {
     Line(frontend::live_rooms::Line),
     Waiting(String),
     Said(String),
-    Left(bool),
+    /// They are in it.
+    Left {},
 }
 
 /// Tells the screen of the live rooms what the page heard, as JSON.
@@ -670,7 +685,7 @@ pub extern "C" fn ef_rooms_tell(ptr: *const u8, len: usize) {
                 home.rooms.told(Some(Asking::Said(says)));
                 true
             }
-            RoomsTold::Left(_) => {
+            RoomsTold::Left {} => {
                 home.rooms.left();
                 true
             }

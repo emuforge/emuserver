@@ -4,7 +4,9 @@
 mod accounts;
 mod admin;
 mod auth;
+mod gate;
 mod live;
+mod lockout;
 mod net;
 mod oidc;
 mod proxy_auth;
@@ -79,6 +81,7 @@ struct AppState {
     streams: Arc<streams::Streams>,
     rooms: Arc<rooms::Rooms>,
     rate_limiter: Arc<streams::RateLimiter>,
+    lockout: lockout::Lockout,
     /// `EMUSERVER_TRUSTED_PROXIES`.
     proxies: net::Proxies,
     /// The sign-in settings of the environment, under what an admin wrote ([`signin::load`]).
@@ -239,14 +242,18 @@ async fn api_login(
     Json(req): Json<LoginReq>,
 ) -> Response {
     // By the browser's address, which a client cannot make up: `X-Forwarded-For` counts only from
-    // a trusted proxy.
-    let bucket = net::client_ip(&state.proxies, &headers).map_or_else(|| "unknown".to_owned(), |ip| ip.to_string());
-    if !state.rate_limiter.allow(&format!("login:{bucket}"), 20, std::time::Duration::from_secs(60)) {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(serde_json::json!({ "error": "too many login attempts, try again shortly" })),
-        )
-            .into_response();
+    // a trusted proxy. Behind one that is not trusted everybody has its address, and a stranger's
+    // wrong keys do not keep the right one out.
+    let source = net::source(&state.proxies, &headers);
+    let shared = net::behind_a_stranger(&state.proxies, &headers);
+    let locked = |left: u64| {
+        let error = format!("too many wrong keys: try again in {left} seconds");
+        let mut answer = (StatusCode::TOO_MANY_REQUESTS, Json(serde_json::json!({ "error": error }))).into_response();
+        answer.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(left));
+        answer
+    };
+    if !shared && let Some(left) = state.lockout.left(&source) {
+        return locked(left);
     }
     let raw = req.key.trim();
     let cleaned = raw.split('@').next().unwrap_or(raw).trim();
@@ -266,6 +273,7 @@ async fn api_login(
         ("admin".to_owned(), admin::profile_name(&state.db(), "admin"), true, None)
     } else if cleaned.starts_with("efk_") {
         let Some(ident) = admin::verify_api_key(&state.db(), cleaned, now_secs()) else {
+            log::warn!("A device key that is not known, or ended, was refused from {source}");
             return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "invalid or expired key" })))
                 .into_response();
         };
@@ -274,9 +282,19 @@ async fn api_login(
         }
         (ident.profile_id, ident.profile_name, ident.is_admin, ident.key_id)
     } else {
+        if let Some(left) = state.lockout.left(&source) {
+            return locked(left);
+        }
+        state.lockout.count(&source);
+        log::warn!("A wrong key was refused from {source}");
         return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "invalid key" })))
             .into_response();
     };
+    log::info!(
+        "{} signed in from {source} with {}",
+        net::printable(&profile_name),
+        key_id.as_deref().map_or_else(|| "the root key".to_owned(), |id| format!("the key {id}")),
+    );
     let token = {
         let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         match auth::create_session(&db, &profile_id, is_admin, key_id.as_deref(), now_secs()) {
@@ -310,9 +328,8 @@ async fn api_logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
     if let Some(token) = auth::extract_token(&headers) {
         let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         auth::delete_session(&db, &token);
-        drop(db);
-        state.live.cut(|who| who.session_token.as_deref() == Some(token.as_str()));
     }
+    gate::cut(&state);
     let mut resp = Json(serde_json::json!({ "ok": true, "logout_url": logout_url })).into_response();
     if let Ok(val) = HeaderValue::from_str(&auth::clear_cookie_header()) {
         resp.headers_mut().insert(header::SET_COOKIE, val);
@@ -1116,7 +1133,7 @@ async fn api_server_info(State(state): State<Arc<AppState>>, headers: HeaderMap)
         let db = state.db();
         let folders = if ident.is_admin { admin::list_folders(&db) } else { Vec::new() };
         let keys = if ident.is_admin { admin::list_keys(&db, now) } else { Vec::new() };
-        (folders, keys, admin::list_profiles(&db))
+        (folders, keys, profiles_for(&db, &ident))
     };
     let creds = frontend::meta::creds::Credentials::read(&state.data_dir);
     Json(serde_json::json!({
@@ -1147,12 +1164,19 @@ struct ProfileSwitchReq {
     id: String,
 }
 
+/// The profiles that somebody is told of: all of them an admin, and anybody else their own.
+fn profiles_for(db: &Connection, who: &auth::AuthIdentity) -> Vec<admin::ProfileInfo> {
+    let mut all = admin::list_profiles(db);
+    all.retain(|p| who.is_admin || p.id == who.profile_id);
+    all
+}
+
 async fn api_server_list_profiles(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if let Err(resp) = check_auth(&state, &headers) {
-        return resp;
-    }
-    let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    Json(admin::list_profiles(&db)).into_response()
+    let ident = match check_auth(&state, &headers) {
+        Ok(i) => i,
+        Err(resp) => return resp,
+    };
+    Json(profiles_for(&state.db(), &ident)).into_response()
 }
 
 async fn api_server_create_profile(
@@ -1178,16 +1202,18 @@ async fn api_server_delete_profile(
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
-    if let Err(resp) = check_admin(&state, &headers) {
-        return resp;
-    }
-    let ok = {
-        let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        admin::delete_profile(&db, &id)
+    let ident = match check_admin(&state, &headers) {
+        Ok(i) => i,
+        Err(resp) => return resp,
     };
+    if id == ident.owner {
+        let error = "an admin does not delete their own profile";
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": error }))).into_response();
+    }
+    let ok = admin::delete_profile(&state.db(), &id);
     if ok {
-        state.live.cut(|who| who.profile_id == id);
-        state.rooms.forget(&id);
+        log::info!("{} deleted the profile {}", net::printable(&ident.profile_name), net::printable(&id));
+        gate::end_all_of(&state, &id, "The host is not on this server any more");
     }
     Json(serde_json::json!({ "ok": ok })).into_response()
 }
@@ -1267,7 +1293,7 @@ async fn api_server_create_key(
         Ok(i) => i,
         Err(resp) => return resp,
     };
-    let target_profile = req.profile_id.unwrap_or(ident.profile_id);
+    let target_profile = req.profile_id.unwrap_or_else(|| ident.profile_id.clone());
     let client = req.client.unwrap_or_default();
     let res = {
         let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1276,6 +1302,12 @@ async fn api_server_create_key(
     let public_url = public_url_for(&state, &headers);
     match res {
         Ok((info, key)) => {
+            log::info!(
+                "{} made the key {} for {}",
+                net::printable(&ident.profile_name),
+                info.id,
+                net::printable(&info.profile),
+            );
             let pairing_string = frontend::qr::pairing_text(&key, &public_url);
             let browser_url = frontend::qr::build_browser_link(&public_url, &key);
             (
@@ -1299,15 +1331,17 @@ async fn api_server_revoke_key(
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
-    if let Err(resp) = check_key_admin(&state, &headers) {
-        return resp;
-    }
+    let ident = match check_key_admin(&state, &headers) {
+        Ok(i) => i,
+        Err(resp) => return resp,
+    };
     let ok = {
         let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         admin::revoke_key(&db, &id)
     };
     if ok {
-        state.live.cut(|who| who.key_id.as_deref() == Some(id.as_str()));
+        log::info!("{} revoked the key {}", net::printable(&ident.profile_name), net::printable(&id));
+        gate::cut(&state);
     }
     Json(serde_json::json!({ "ok": ok })).into_response()
 }
@@ -1529,11 +1563,6 @@ struct StreamLaunchReq {
 #[derive(Deserialize)]
 struct StreamPatchReq {
     multiplayer: bool,
-}
-
-#[derive(Deserialize)]
-struct StreamAccessQuery {
-    invite: Option<String>,
 }
 
 async fn api_stream_capabilities(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -1779,38 +1808,44 @@ async fn api_room_ws(
         let who = rooms::Comer { profile: None, name: q.name, client: q.client, by_link: true };
         return ws.on_upgrade(move |socket| rooms::room_socket(rooms, room, socket, who, coming));
     };
-    let profile = ident.profile_id;
+    let profile = &ident.profile_id;
+    let wants = if q.wants == "player" { Role::Player } else { Role::Viewer };
+    let shut = |ws: WebSocketUpgrade, why: String| ws.on_upgrade(move |socket| rooms::shut_socket(socket, why));
+    let by_link = invited.is_some();
+    // How they come in at once; none when the host is asked.
+    let coming = if let Some(coming) = invited {
+        if let Some(why) = room.refusal(profile) {
+            return shut(ws, why);
+        }
+        Some(coming)
+    } else if *profile == room.host.profile_id {
+        Some(rooms::Coming::Host)
+    } else if !ident.capabilities.allow_multiplayer {
+        return not_found("room not found or access denied");
+    } else {
+        match room.door(profile, wants) {
+            rooms::Door::Open if wants == Role::Player => Some(rooms::Coming::Player),
+            rooms::Door::Open => Some(rooms::Coming::Viewer),
+            rooms::Door::Knock if rooms.may_ask(profile) => None,
+            rooms::Door::Knock => return shut(ws, "You asked many times. Try again in a minute.".into()),
+            rooms::Door::Shut(why) => return shut(ws, why),
+            rooms::Door::Unseen => return not_found("room not found or access denied"),
+        }
+    };
     let who = rooms::Comer {
         profile: Some(profile.clone()),
-        name: ident.profile_name,
+        name: ident.profile_name.clone(),
         client: q.client,
-        by_link: invited.is_some(),
+        by_link,
     };
-    if let Some(coming) = invited {
-        return match room.refusal(&profile) {
-            Some(why) => ws.on_upgrade(move |socket| rooms::shut_socket(socket, why)),
-            None => ws.on_upgrade(move |socket| rooms::room_socket(rooms, room, socket, who, coming)),
-        };
-    }
-    if profile == room.host.profile_id {
-        return ws.on_upgrade(move |socket| rooms::room_socket(rooms, room, socket, who, rooms::Coming::Host));
-    }
-    if !ident.capabilities.allow_multiplayer {
-        return not_found("room not found or access denied");
-    }
-    let wants = if q.wants == "player" { Role::Player } else { Role::Viewer };
-    let coming = if wants == Role::Player { rooms::Coming::Player } else { rooms::Coming::Viewer };
-    match room.door(&profile, wants) {
-        rooms::Door::Open => ws.on_upgrade(move |socket| rooms::room_socket(rooms, room, socket, who, coming)),
-        rooms::Door::Knock if rooms.may_ask(&profile) => {
-            ws.on_upgrade(move |socket| rooms::knock_socket(rooms, room, socket, who, wants))
-        }
-        rooms::Door::Knock => ws.on_upgrade(move |socket| {
-            rooms::shut_socket(socket, "You asked many times. Try again in a minute.".into())
-        }),
-        rooms::Door::Shut(why) => ws.on_upgrade(move |socket| rooms::shut_socket(socket, why)),
-        rooms::Door::Unseen => not_found("room not found or access denied"),
-    }
+    ws.on_upgrade(move |socket| {
+        gate::while_good(state, Some(ident), async move {
+            match coming {
+                Some(coming) => rooms::room_socket(rooms, room, socket, who, coming).await,
+                None => rooms::knock_socket(rooms, room, socket, who, wants).await,
+            }
+        })
+    })
 }
 
 #[derive(Deserialize)]
@@ -1842,17 +1877,15 @@ async fn api_room_media(
     Query(q): Query<TicketQuery>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let who = match ticketed(&state, &id, &q.ticket) {
-        Ok(who) => who,
-        Err(resp) => return resp,
-    };
-    ws.max_message_size(rooms::MESSAGE_MAX).on_upgrade(move |client| async move {
-        let only = Some(rooms::plays_stream as fn(&str) -> bool);
-        tokio::select! {
-            () = streams::proxy_unix_ws(client, who.socket, "/api/websockets".into(), None, only) => {}
-            () = rooms::gone(who.here) => {}
-        }
-    })
+    match ticketed(&state, &id, &q.ticket) {
+        Ok(who) => ws.max_message_size(rooms::MESSAGE_MAX).on_upgrade(move |client| async move {
+            tokio::select! {
+                () = streams::proxy_unix_ws(client, who.socket, "/api/websockets".into(), None) => {}
+                () = rooms::gone(who.here) => {}
+            }
+        }),
+        Err(resp) => resp,
+    }
 }
 
 /// `GET /api/rooms/{id}/game`: the room's game, as its holder may drive it (`rooms::game_socket`).
@@ -1929,25 +1962,6 @@ async fn api_patch_stream(
     };
     match state.streams.set_multiplayer(&id, &ident.profile_id, ident.is_admin, req.multiplayer) {
         Ok(summary) => Json(summary).into_response(),
-        Err((code, msg)) => (
-            StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST),
-            Json(serde_json::json!({ "error": msg })),
-        )
-            .into_response(),
-    }
-}
-
-async fn api_stream_invite(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
-    let ident = match check_auth(&state, &headers) {
-        Ok(i) => i,
-        Err(resp) => return resp,
-    };
-    match state.streams.ensure_invite(&id, &ident.profile_id, ident.is_admin) {
-        Ok(token) => Json(serde_json::json!({ "token": token })).into_response(),
         Err((code, msg)) => (
             StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST),
             Json(serde_json::json!({ "error": msg })),
@@ -2082,38 +2096,28 @@ async fn api_delete_stream(
     }
 }
 
+/// Who opens a stream's own socket, and where it is.
 fn resolve_stream_socket(
     state: &AppState,
     headers: &HeaderMap,
     id: &str,
-    invite: Option<&str>,
-) -> Result<PathBuf, Response> {
-    let ident = accounts::identify(state, headers);
-    let (profile_id, is_admin) = match &ident {
-        Some(i) => (Some(i.profile_id.as_str()), i.is_admin),
-        None => (None, false),
-    };
-    if ident.is_none() && invite.is_none() {
-        return Err(
-            (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "unauthorized" })))
-                .into_response(),
-        );
-    }
-    state
+) -> Result<(auth::AuthIdentity, PathBuf), Response> {
+    let ident = check_auth(state, headers)?;
+    let socket = state
         .streams
-        .socket_for(id, profile_id, is_admin, invite)
-        .ok_or_else(|| not_found("stream session not found or access denied"))
+        .socket_for(id, &ident.profile_id, ident.is_admin)
+        .ok_or_else(|| not_found("stream session not found or access denied"))?;
+    Ok((ident, socket))
 }
 
 async fn api_stream_ws(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
-    Query(q): Query<StreamAccessQuery>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let sock = match resolve_stream_socket(&state, &headers, &id, q.invite.as_deref()) {
-        Ok(s) => s,
+    let (who, sock) = match resolve_stream_socket(&state, &headers, &id) {
+        Ok(found) => found,
         Err(resp) => return resp,
     };
     let proto = headers
@@ -2124,7 +2128,7 @@ async fn api_stream_ws(
         .filter(|s| !s.is_empty());
     let ws = if let Some(p) = &proto { ws.protocols([p.clone()]) } else { ws };
     ws.on_upgrade(move |socket| {
-        streams::proxy_unix_ws(socket, sock, "/api/websockets".into(), proto, None)
+        gate::while_good(state, Some(who), streams::proxy_unix_ws(socket, sock, "/api/websockets".into(), proto))
     })
 }
 
@@ -2132,14 +2136,15 @@ async fn api_stream_game_ws(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
-    Query(q): Query<StreamAccessQuery>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let sock = match resolve_stream_socket(&state, &headers, &id, q.invite.as_deref()) {
-        Ok(s) => s,
+    let (who, sock) = match resolve_stream_socket(&state, &headers, &id) {
+        Ok(found) => found,
         Err(resp) => return resp,
     };
-    ws.on_upgrade(move |socket| streams::proxy_unix_ws(socket, sock, "/api/game".into(), None, None))
+    ws.on_upgrade(move |socket| {
+        gate::while_good(state, Some(who), streams::proxy_unix_ws(socket, sock, "/api/game".into(), None))
+    })
 }
 
 fn env_path(name: &str, default: &str) -> PathBuf {
@@ -2198,6 +2203,7 @@ async fn main() {
     let (root_key, created) =
         auth::load_or_create_root_key(&data_dir).expect("root key initialization failed");
     let proxies = net::Proxies::from_env();
+    tokio::spawn(proxies.clone().follow());
     let signin_env = signin::Settings::from_env();
     let root_key_hash = auth::sha256_hex(root_key.as_bytes());
     let saves_dir = data_dir.join("saves");
@@ -2207,6 +2213,7 @@ async fn main() {
     let db_path = data_dir.join("emuserver.sqlite");
     let conn = init_db(&db_path).expect("database initialization failed");
     admin::init_tables(&conn, now_secs()).expect("admin table initialization failed");
+    auth::tidy_sessions(&conn, &root_key_hash, now_secs());
     admin::seed_folders_if_empty(&conn, &roms_dirs, now_secs());
     let active_roms_dirs = admin::list_folders(&conn);
     let live = Arc::new(live::Live::default());
@@ -2265,7 +2272,7 @@ async fn main() {
         active_roms_dirs.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "),
     );
     if created {
-        eprintln!("  root key (generated, saved to {}/root_key): {root_key}", data_dir.display());
+        eprintln!("  root key:  made, and in {}/root_key", data_dir.display());
     } else {
         eprintln!("  root key:  loaded from {}/root_key", data_dir.display());
     }
@@ -2275,12 +2282,18 @@ async fn main() {
     if !proxies.is_empty() {
         eprintln!("  trusted proxies: {}", proxies.text());
     }
+    if signin_env.proxy_enabled() && net::set_public_url().is_none() && !signin_env.proxy_auth_unchecked {
+        eprintln!("  proxy sign-in: off until EMUSERVER_PUBLIC_URL is set");
+    }
 
     let db = Arc::new(Mutex::new(conn));
     let save_db = Arc::clone(&db);
     let save_dir_cb = saves_dir.clone();
     let on_stream_save: streams::SaveCallback = Arc::new(move |profile, game, emu, session, bytes| {
         let conn = save_db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if admin::profile_role(&conn, profile).is_none() {
+            return;
+        }
         let new = saves::NewSave {
             profile,
             game,
@@ -2340,10 +2353,11 @@ async fn main() {
         streams: Arc::clone(&streams_reg),
         rooms: rooms_reg,
         rate_limiter: Arc::new(streams::RateLimiter::default()),
+        lockout: lockout::Lockout::from_env(),
         proxies,
         signin_env,
         oidc: Arc::new(oidc::Oidc::default()),
-        proxy_check: Arc::new(proxy_auth::Check::default()),
+        proxy_check: Arc::new(proxy_auth::Check::new(net::set_public_url())),
     });
 
     let _ = app_slot.set(Arc::downgrade(&state));
@@ -2358,10 +2372,11 @@ async fn main() {
     });
     let app = Router::new()
         .route("/api/me", get(api_me))
-        .route("/api/auth/login", post(api_login))
+        .route("/api/auth/login", post(api_login).layer(DefaultBodyLimit::max(4096)))
         .route("/api/auth/logout", post(api_logout))
         .route("/api/auth/config", get(accounts::api_auth_config))
-        .route(proxy_auth::CHECK_PATH, get(accounts::api_proxy_check))
+        .route(proxy_auth::CHECK_PATHS[0], get(accounts::api_proxy_check))
+        .route(proxy_auth::CHECK_PATHS[1], get(accounts::api_proxy_check))
         .route("/api/auth/oidc/login", get(accounts::api_oidc_login))
         .route("/api/auth/oidc/callback", get(accounts::api_oidc_callback))
         .route("/api/server/signin", get(accounts::api_signin_get).put(accounts::api_signin_put))
@@ -2401,7 +2416,6 @@ async fn main() {
         .route("/api/streams/capabilities", get(api_stream_capabilities))
         .route("/api/streams", get(api_list_streams).post(api_launch_stream))
         .route("/api/streams/{id}", patch(api_patch_stream).delete(api_delete_stream))
-        .route("/api/streams/{id}/invite", post(api_stream_invite))
         .route("/api/streams/{id}/save", post(api_stream_flush_save))
         .route("/api/streams/{id}/state/save", post(api_stream_save_state))
         .route("/api/streams/{id}/state/load", post(api_stream_load_state))
@@ -2420,10 +2434,12 @@ async fn main() {
         .route("/", get(serve_index))
         .route("/{*path}", get(serve_static))
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
+        .layer(axum::middleware::from_fn_with_state(Arc::clone(&state), gate::gate))
         // Every request carries the address it came from, which a client cannot make up.
         .layer(axum::middleware::from_fn(net::stamp_peer))
-        .with_state(state);
+        .with_state(Arc::clone(&state));
 
+    tokio::spawn(gate::look(state));
     if let Some((bind, cert, key)) = secure {
         tokio::spawn(serve_secure(app.clone(), bind, cert, key));
     }

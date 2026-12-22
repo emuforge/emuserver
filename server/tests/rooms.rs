@@ -27,7 +27,8 @@ fn the_game() {
     let log = std::env::var("FAKE_LOG").expect("where it writes");
     let note = move |what: String| {
         let mut file = std::fs::OpenOptions::new().append(true).create(true).open(&log).expect("the log");
-        writeln!(file, "{what}").expect("a line");
+        // In one piece, as it hears several sockets at once.
+        file.write_all(format!("{what}\n").as_bytes()).expect("a line");
     };
     if std::env::var("FAKE_GAME").is_ok_and(|game| game.contains("Slow")) {
         std::thread::sleep(Duration::from_millis(700));
@@ -40,7 +41,13 @@ fn the_game() {
                 let _ = ws.send(Said::Text(hello.into())).await;
                 while let Some(Ok(said)) = ws.recv().await {
                     match said {
-                        Said::Text(text) => note(format!("{name} {}", text.as_str())),
+                        Said::Text(text) => {
+                            note(format!("{name} {}", text.as_str()));
+                            if let Ok(ToGame::Control { id, .. }) = serde_json::from_str(text.as_str()) {
+                                let reply = json!({ "type": "control_reply", "id": id, "reply": {} });
+                                let _ = ws.send(Said::Text(reply.to_string().into())).await;
+                            }
+                        }
                         Said::Binary(bytes) => note(format!("{name} {} bytes", bytes.len())),
                         _ => {}
                     }
@@ -79,6 +86,7 @@ impl Drop for Server {
 struct Person {
     id: String,
     key: String,
+    key_id: String,
 }
 
 impl Server {
@@ -104,28 +112,37 @@ impl Server {
         );
         std::fs::write(at("session"), script).expect("the session");
         std::fs::set_permissions(at("session"), std::fs::Permissions::from_mode(0o755)).expect("it runs");
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .and_then(|l| l.local_addr())
-            .expect("a port")
-            .port();
-        let child = Command::new(env!("CARGO_BIN_EXE_emuserver"))
-            .env("EMUSERVER_BIND", format!("127.0.0.1:{port}"))
-            .env("EMUSERVER_CORE_DOWNLOADS", "off")
-            .env("EMUSERVER_DATA_DIR", at("data"))
-            .env("EMUSERVER_ROMS_DIR", at("library"))
-            .env("EMUSERVER_CORES_DIR", at("cores"))
-            .env("EMUSERVER_WEB_DIR", at("web"))
-            .env("EMUSERVER_SESSION_BIN", at("session"))
-            .env("EMUSERVER_NATIVE_CORES_DIR", at("native"))
-            .env("EMUSERVER_ROOM_TIMES", times)
-            .env("FAKE_LOG", at("game.log"))
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("the server");
-        let mut server = Self { home, child, at: format!("127.0.0.1:{port}"), root: String::new() };
-        wait("the server", || TcpStream::connect(&server.at).is_ok());
-        server.root = std::fs::read_to_string(server.home.path().join("data/root_key")).expect("a key").trim().into();
+        // Another program may take the port meanwhile: then the server stops, and takes another one.
+        let server = loop {
+            let port = std::net::TcpListener::bind("127.0.0.1:0")
+                .and_then(|l| l.local_addr())
+                .expect("a port")
+                .port();
+            let mut child = Command::new(env!("CARGO_BIN_EXE_emuserver"))
+                .env("EMUSERVER_BIND", format!("127.0.0.1:{port}"))
+                .env("EMUSERVER_CORE_DOWNLOADS", "off")
+                .env("EMUSERVER_DATA_DIR", at("data"))
+                .env("EMUSERVER_ROMS_DIR", at("library"))
+                .env("EMUSERVER_CORES_DIR", at("cores"))
+                .env("EMUSERVER_WEB_DIR", at("web"))
+                .env("EMUSERVER_SESSION_BIN", at("session"))
+                .env("EMUSERVER_NATIVE_CORES_DIR", at("native"))
+                .env("EMUSERVER_ROOM_TIMES", times)
+                .env("FAKE_LOG", at("game.log"))
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("the server");
+            let (mut stopped, mut root) = (false, String::new());
+            wait("the server", || {
+                stopped = child.try_wait().expect("its state").is_some();
+                root = std::fs::read_to_string(at("data/root_key")).unwrap_or_default();
+                stopped || (!root.is_empty() && TcpStream::connect(("127.0.0.1", port)).is_ok())
+            });
+            if !stopped {
+                break Self { child, at: format!("127.0.0.1:{port}"), root: root.trim().into(), home };
+            }
+        };
         wait("its games", || {
             let games = server.ask(&server.root, "GET", "/api/games", &Value::Null).1;
             games.as_array().is_some_and(|g| g.len() == 2 && g.iter().all(|g| !g["game"].is_null()))
@@ -152,7 +169,8 @@ impl Server {
         let made = self.ask(&self.root, "POST", "/api/server/profiles", &json!({ "name": name })).1;
         let id = made["id"].as_str().expect("a profile").to_owned();
         let made = self.ask(&self.root, "POST", "/api/server/keys", &json!({ "name": "it", "profile_id": id })).1;
-        Person { id, key: made["key"].as_str().expect("a key").to_owned() }
+        let of = |what: &str| made[what].as_str().expect("a key").to_owned();
+        Person { id, key: of("key"), key_id: made["info"]["id"].as_str().expect("its id").to_owned() }
     }
 
     fn game(&self, file: &str) -> String {
@@ -202,6 +220,11 @@ impl Server {
     /// Someone comes in, and is let in at once.
     fn enter(&self, room: &str, who: Option<&Person>, how: &str) -> Result<In, String> {
         Ok(self.at_door(room, who, how)?.welcomed())
+    }
+
+    /// Whether the room is not there for them.
+    fn enter_fails(&self, room: &str, who: &Person) -> bool {
+        self.at_door(room, Some(who), "").is_err()
     }
 
     /// What the game was told so far on one of its sockets.
@@ -468,8 +491,8 @@ fn a_solo_room_is_only_its_hosts_and_its_links() {
 
 #[test]
 fn a_host_who_does_not_answer_or_goes_away() {
-    // A host has 5 seconds to answer, and 6 to come back.
-    let server = Server::start("5,0.3,0.3,6");
+    // A host has 5 seconds to answer, and 6 to come back, whether others are in it or not.
+    let server = Server::start("5,0.3,0.3,6,10,25,6");
     let [ann, bob] = ["Ann", "Bob"].map(|name| server.person(name));
     let (room, mut host) = server.host(&ann, true);
     let mut door = server.at_door(&room, Some(&bob), "&wants=player").expect("the door");
@@ -501,6 +524,113 @@ fn a_host_who_does_not_answer_or_goes_away() {
     assert_eq!(server.ask(&ann.key, "POST", "/api/rooms", &body).0, 201);
     assert_eq!(server.rooms(&bob).len(), 1);
     wait("the empty room's end", || server.rooms(&bob).is_empty());
+}
+
+/// What the game was asked by the room: to pause and to go on, in their order.
+fn paused_and_resumed(server: &Server) -> Vec<String> {
+    let calls = server.heard("game").into_iter().filter_map(|said| match serde_json::from_str(&said).ok()? {
+        ToGame::Control { call, .. } => call["call"].as_str().map(str::to_owned),
+        _ => None,
+    });
+    calls.collect()
+}
+
+fn hears(server: &Server, calls: &[&str]) {
+    let end = Instant::now() + Duration::from_secs(20);
+    while paused_and_resumed(server) != calls {
+        assert!(Instant::now() < end, "not {calls:?}, but {:#?}", server.heard("game"));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn streams(server: &Server, who: &Person) -> Vec<Value> {
+    server.ask(&who.key, "GET", "/api/streams", &Value::Null).1.as_array().expect("a list").clone()
+}
+
+#[test]
+fn a_host_who_was_alone_comes_back_to_the_game_where_it_was() {
+    // Others would wait for her for a second, and her own game waits for a minute.
+    let server = Server::start("60,60,60,1,10,25,60");
+    let [ann, bob] = ["Ann", "Bob"].map(|name| server.person(name));
+    let (room, host) = server.host(&ann, true);
+    let stream = streams(&server, &ann)[0]["id"].clone();
+    drop(host);
+    hears(&server, &["pause"]);
+    assert!(server.rooms(&bob).is_empty(), "nobody is in it");
+    let hers = &server.rooms(&ann)[0];
+    assert_eq!((&hers["yours"], &hers["paused"]), (&json!("host"), &json!(true)));
+    std::thread::sleep(Duration::from_secs(2));
+
+    let host = server.enter(&room, Some(&ann), "").expect("she is back");
+    assert_eq!(paused_and_resumed(&server), ["pause", "resume"], "before she is in it");
+    assert_eq!(streams(&server, &ann)[0]["id"], stream, "it is the same game");
+    let seen = &server.rooms(&bob)[0];
+    assert_eq!((&seen["id"], &seen["paused"]), (&json!(room), &json!(false)));
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(server.rooms(&bob).len(), 1, "the time that she was away is over");
+
+    // Once more, and this time her key is taken away meanwhile.
+    drop(host);
+    hears(&server, &["pause", "resume", "pause"]);
+    let revoked = server.ask(&server.root, "DELETE", &format!("/api/server/keys/{}", ann.key_id), &Value::Null);
+    assert_eq!(revoked.0, 200);
+    let all = || server.ask(&server.root, "GET", "/api/streams", &Value::Null).1.as_array().map_or(0, Vec::len);
+    wait("the end of her game", || all() == 0);
+}
+
+#[test]
+fn a_paused_game_ends_when_its_host_does_not_come_back() {
+    let server = Server::start("60,60,60,60,10,25,2");
+    let ann = server.person("Ann");
+    let (room, host) = server.host(&ann, true);
+    drop(host);
+    hears(&server, &["pause"]);
+    wait("its end", || server.rooms(&ann).is_empty() && streams(&server, &ann).is_empty());
+    assert!(server.enter_fails(&room, &ann), "the room is gone");
+}
+
+#[test]
+fn a_host_who_leaves_ends_the_room_at_once() {
+    let server = Server::start("60,60,60,60,10,25,60");
+    let [ann, bob] = ["Ann", "Bob"].map(|name| server.person(name));
+    let (_, mut host) = server.host(&ann, true);
+    host.socket.0.close(None).expect("closed");
+    wait("its end", || server.rooms(&ann).is_empty() && streams(&server, &ann).is_empty());
+
+    // Also with others in it.
+    let (room, mut host) = server.host(&ann, true);
+    let mut door = server.at_door(&room, Some(&bob), "&wants=player").expect("the door");
+    door.waits();
+    host.answer(Some(Role::Player));
+    let mut player = door.welcomed();
+    host.socket.0.close(None).expect("closed");
+    assert_eq!(player.socket.ends(), "The host left the room");
+    assert!(paused_and_resumed(&server).is_empty());
+}
+
+#[test]
+fn a_game_with_others_in_it_goes_on_for_a_while_without_its_host() {
+    let server = Server::start("60,60,60,4,10,25,60");
+    let [ann, bob] = ["Ann", "Bob"].map(|name| server.person(name));
+    let play_with_bob = || {
+        let (room, mut host) = server.host(&ann, true);
+        let mut door = server.at_door(&room, Some(&bob), "&wants=player").expect("the door");
+        door.waits();
+        host.answer(Some(Role::Player));
+        (room, host, door.welcomed())
+    };
+    let (_, host, mut player) = play_with_bob();
+    drop(host);
+    assert_eq!(player.socket.ends(), "The host left the room");
+    assert!(paused_and_resumed(&server).is_empty(), "he played on until then");
+
+    // When he leaves too, nobody plays, and it waits for her.
+    let (room, host, player) = play_with_bob();
+    drop(host);
+    drop(player);
+    hears(&server, &["pause"]);
+    std::thread::sleep(Duration::from_secs(5));
+    server.enter(&room, Some(&ann), "").expect("she is back");
 }
 
 #[test]
