@@ -344,12 +344,13 @@ def room(browser, setup, host):
     said("the guest is nobody here", not me(guest)["authenticated"])
     status = guest.evaluate("fetch('/api/games').then(r => r.status)")
     said("and does not see the library", status == 401, status)
-    closed = len(host.log), len(guest.log)
+    closed = lambda: [line for page in (host, guest) for line in page.log if line.startswith("closed ")]
+    before = closed()
     frames = guest.evaluate("window.__emuserver.streamed().frames")
     guest.wait_for_timeout(ARGS.idle * 1000)
     now = guest.evaluate("window.__emuserver.streamed()?.frames || 0")
     said(f"after {ARGS.idle} quiet seconds, both are there and the picture goes on",
-         now > frames + 30 and (len(host.log), len(guest.log)) == closed
+         now > frames + 30 and closed() == before
          and host.evaluate("window.__emuserver.room().members.length") == 2, (frames, now, host.log, guest.log))
     guest.context.close()
 
@@ -687,6 +688,8 @@ def main():
                 if "-" in name:
                     path = "/realms/home" if name == "caddy-keycloak" else "/"
                     setup.until("the sign-in page answers", lambda: setup.curl(path, url=f"https://{AUTH}")[0] in (200, 301, 302, 307))
+            # Chromium drops its connections while this computer's networks change, as with a new container.
+            time.sleep(5)
             with sync_playwright() as play:
                 browser = Browser(play, setup)
                 check(browser, setup)

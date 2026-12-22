@@ -23,6 +23,9 @@ const LOOK_UP: Duration = Duration::from_secs(2);
 /// thrown away first.
 pub const PEER_HEADER: &str = "x-emuserver-peer";
 
+/// A proxy's name, and the addresses that it has.
+type Named = (String, Vec<IpAddr>);
+
 /// The reverse proxies in front of this server, as addresses or networks (`10.0.0.5`,
 /// `172.16.0.0/12`, `fd00::/8`), or by name: that of a container (`caddy`) is the simplest there, as
 /// its address can be another one after a restart.
@@ -30,7 +33,7 @@ pub const PEER_HEADER: &str = "x-emuserver-peer";
 pub struct Proxies {
     nets: Vec<(IpAddr, u32)>,
     /// Each name with the addresses that it has now, which [`Proxies::follow`] keeps.
-    names: Arc<RwLock<Vec<(String, Vec<IpAddr>)>>>,
+    names: Arc<RwLock<Vec<Named>>>,
     text: String,
 }
 
@@ -109,7 +112,7 @@ impl Proxies {
         }
     }
 
-    fn known(&self) -> std::sync::RwLockReadGuard<'_, Vec<(String, Vec<IpAddr>)>> {
+    fn known(&self) -> std::sync::RwLockReadGuard<'_, Vec<Named>> {
         self.names.read().unwrap_or_else(PoisonError::into_inner)
     }
 
