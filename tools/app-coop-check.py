@@ -9,9 +9,9 @@ The app runs headless (`--agent`) with a temporary data folder that is paired wi
 tools/stream-check.py otherwise; the folder of games needs two games of a system whose core is there.
 """
 
+import os
 import argparse
 import json
-import os
 import pathlib
 import queue
 import shutil
@@ -31,8 +31,9 @@ class App:
     """The native app, driven over its agent interface."""
 
     def __init__(self, exe, data, *options):
-        # The cores keep their saves in folders of their own, which --data-dir does not move.
-        env = dict(os.environ, **{f"XDG_{kind}_HOME": f"{data}/xdg-{kind.lower()}" for kind in ("DATA", "CONFIG", "CACHE")})
+        # The cores keep their saves in the person's own folders unless these say otherwise.
+        env = dict(os.environ, **{f"XDG_{what}_HOME": os.path.join(data, what.lower())
+                                  for what in ("DATA", "CONFIG", "CACHE")})
         self.process = subprocess.Popen([exe, "--data-dir", data, "--agent", *options], env=env, stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=open(f"{data}/stderr.log", "w"),
                                         text=True, bufsize=1)
