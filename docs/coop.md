@@ -66,7 +66,8 @@ controller the bar, and the game back. From the left:
 ![The host changes the game while everyone stays](pictures/coop-games-dark.webp)
 
 The host's saves are the game's, as when they play alone, and the menu's other pages are the host's: a guest's menu has
-their controls, the volume and **Leave Room**. The host's menu holds the game only while nobody else is in the room.
+their controls, what of the stream is their device's own (the stats overlay, anti-aliasing and the volume), a screenshot
+and **Leave Room**. The server takes nothing else about the game or its stream from a guest. The host's menu holds the game only while nobody else is in the room.
 
 Someone whose browser or app cannot decode the stream is tagged on their tile, and in the People list for a viewer, who
 has none: `Can't decode H.265`, or `H.265 full color` where it is the full color (4:4:4). They read the same over the

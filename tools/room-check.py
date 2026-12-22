@@ -62,6 +62,8 @@ class Person:
     async def listen(self):
         try:
             async for text in self.ws:
+                if isinstance(text, bytes):
+                    continue  # Someone's webcam or voice.
                 msg = json.loads(text)
                 self.said.append(msg)
                 if msg["type"] == "state":
