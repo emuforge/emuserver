@@ -146,7 +146,7 @@ docker compose logs voidauth
 ```
 
 The first start builds Caddy with its DuckDNS module, which takes a few minutes. VoidAuth's log has a link to set the password
-of its first admin, `auth_admin`. The certificate is there a minute or two after the start; `docker compose logs caddy` says
+of its first admin, `auth_admin`. The certificate is there within a minute or two of the start; `docker compose logs caddy` says
 how far it is.
 
 1. Open the link, and set the password.
@@ -201,4 +201,7 @@ What to back up: `config`, `voidauth` and `.env`.
 
 `tools/proxy-check.py` starts these files with a made-up domain and certificate: the first admin sets a password by the link,
 somebody invited chooses theirs and signs in, and a guest joins a room by an invite link. Caddy is built with the DuckDNS
-module, and takes this `Caddyfile`. Getting a domain and its certificate from DuckDNS and Let's Encrypt was left out.
+module, and takes this `Caddyfile`.
+
+With a real DuckDNS name, Caddy got the wildcard certificate from Let's Encrypt with no port forwarded, and the first
+admin signed in over it. The duckdns container was left out of both.
