@@ -354,13 +354,21 @@ fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
+/// Why someone may not come in, and until when.
+struct Refused {
+    until: Instant,
+    why: &'static str,
+    /// The host sent them away, rather than not letting them in.
+    removed: bool,
+}
+
 struct Inner {
     state: RoomState,
     stream: StreamSummary,
     people: Vec<Person>,
     knocks: Vec<PendingKnock>,
-    /// The profiles that may not come in until then, and why.
-    refused: HashMap<String, (Instant, &'static str)>,
+    /// The profiles that may not come in for a while.
+    refused: HashMap<String, Refused>,
     /// The profiles that were let in: they come back without asking.
     admitted: HashMap<String, Role>,
     /// Since when no host is in it.
@@ -467,10 +475,13 @@ impl Room {
         if inner.open { Door::Open } else { Door::Knock }
     }
 
-    /// Why a profile may not come in now, even by a link.
+    /// Why a profile may not come in now, even by a link: the host removed them. Who was only denied
+    /// comes in by a link that the host gives them.
     #[must_use]
     pub fn refusal(&self, profile: &str) -> Option<String> {
-        self.lock().refusal(profile)
+        let mut inner = self.lock();
+        let why = inner.refusal(profile);
+        why.filter(|_| inner.refused[profile].removed)
     }
 
     /// Someone in it, by the ticket that it gave them, and what says when they no longer are.
@@ -645,6 +656,8 @@ impl Room {
         let joined = format!("{} has joined the room.", member.name);
         if let (Some(profile), Role::Player | Role::Viewer) = (&who.profile, role) {
             inner.admitted.insert(profile.clone(), role);
+            // The link that they came in by overrules a no from before.
+            inner.refused.remove(profile);
         }
         if role == Role::Host {
             inner.host_gone = None;
@@ -889,7 +902,8 @@ impl Room {
                 if let Some(profile) = profile.filter(|p| *p != self.host.profile_id) {
                     inner.admitted.remove(&profile);
                     let until = Instant::now() + self.times.kicked;
-                    inner.refused.insert(profile, (until, "The host removed you from this room."));
+                    let why = "The host removed you from this room.";
+                    inner.refused.insert(profile, Refused { until, why, removed: true });
                 }
                 // The link that let them in is still theirs: the room gets others.
                 if by_link && let (Ok(play), Ok(watch)) = (random_hex(16), random_hex(16)) {
@@ -927,8 +941,9 @@ impl Room {
                     }
                     None => {
                         let until = Instant::now() + self.times.denied;
-                        inner.refused.insert(pending.profile_id, (until, "The host said no this time."));
-                        let _ = pending.reply.send(Err("The host said no this time.".into()));
+                        let why = "The host said no this time.";
+                        inner.refused.insert(pending.profile_id, Refused { until, why, removed: false });
+                        let _ = pending.reply.send(Err(why.into()));
                     }
                 }
                 Self::send_knocks(&inner);
@@ -957,11 +972,11 @@ impl Room {
 }
 
 impl Inner {
-    /// Why a profile may not come in now.
+    /// Why a profile may not ask to come in now.
     fn refusal(&mut self, profile: &str) -> Option<String> {
         let now = Instant::now();
-        self.refused.retain(|_, (until, _)| *until > now);
-        let (until, why) = self.refused.get(profile)?;
+        self.refused.retain(|_, refused| refused.until > now);
+        let Refused { until, why, .. } = self.refused.get(profile)?;
         Some(format!("{why} You can ask again in {}.", in_words(*until - now)))
     }
 }
@@ -1657,6 +1672,10 @@ mod tests {
         assert!(why.contains("a minute"), "{why}");
         assert!(matches!(room.door("p1", Role::Player), Door::Shut(_)));
         assert_eq!(room.door("p2", Role::Player), Door::Knock, "others may ask");
+        assert_eq!(room.refusal("p1"), None, "the host may still give them a link");
+        let (alice, _alice_rx) = room.join(profile("p1"), Coming::Player).expect("by the link");
+        room.leave(alice);
+        assert_eq!(room.door("p1", Role::Player), Door::Open, "and then they come back as others do");
     }
 
     #[test]
