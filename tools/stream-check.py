@@ -27,16 +27,20 @@ HERE = pathlib.Path(__file__).resolve().parent.parent
 GPU = ["--ignore-gpu-blocklist", "--use-angle=vulkan", "--enable-features=Vulkan,PlatformHEVCDecoderSupport"]
 
 
-def start_server(roms, cores):
-    data = tempfile.TemporaryDirectory(prefix="emuserver-stream-")
+def free_port():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
+        return s.getsockname()[1]
+
+
+def start_server(roms, cores, **settings):
+    data = tempfile.TemporaryDirectory(prefix="emuserver-stream-")
+    port = free_port()
     env = dict(os.environ, EMUSERVER_BIND=f"127.0.0.1:{port}", EMUSERVER_DATA_DIR=data.name,
                EMUSERVER_ROMS_DIR=os.path.abspath(roms), EMUSERVER_WEB_DIR=str(HERE / "web"),
                EMUSERVER_CORES_DIR=str(HERE / "cores"), EMUSERVER_CORE_DOWNLOADS="off",
                EMUSERVER_NATIVE_CORES_DIR=os.path.abspath(cores),
-               EMUSERVER_SESSION_BIN=str(HERE / "session/target/release/emuserver-session"))
+               EMUSERVER_SESSION_BIN=str(HERE / "session/target/release/emuserver-session"), **settings)
     log = open(pathlib.Path(data.name, "server.log"), "w")
     server = subprocess.Popen([HERE / "target/release/emuserver"], env=env, stdout=log, stderr=log)
     url = f"http://127.0.0.1:{port}"

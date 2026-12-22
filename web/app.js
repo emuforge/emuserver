@@ -63,17 +63,6 @@ const feCanvas = document.getElementById("frontend-canvas");
 let onGpu = null;
 let onCpu = null;
 const gameCanvas = document.getElementById("game-canvas");
-const streamDock = document.getElementById("stream-dock");
-const streamModeBtn = document.getElementById("stream-mode-btn");
-const streamMpBtn = document.getElementById("stream-mp-btn");
-const streamRoomsBtn = document.getElementById("stream-rooms-btn");
-const streamRoomsPanel = document.getElementById("stream-rooms-panel");
-const streamRoomsList = document.getElementById("stream-rooms-list");
-const streamHud = document.getElementById("stream-hud");
-const streamStatus = document.getElementById("stream-status");
-const streamHudMenu = document.getElementById("stream-hud-menu");
-const streamHudMp = document.getElementById("stream-hud-mp");
-const streamHudInvite = document.getElementById("stream-hud-invite");
 const touchCanvas = document.getElementById("touch-canvas");
 const touchCtx = touchCanvas.getContext("2d");
 let gamePicture = null;
@@ -186,9 +175,6 @@ let wasmCoresById = new Map();
 let gamesById = new Map();
 let lastPadSig = "";
 let streamCaps = { streaming_available: false, native_cores: [], default_stream_systems: ["xbox", "n64"], gpu_available: false };
-let streamMode = localStorage.getItem("emuserver_stream_mode") || "auto"; // "auto" | "stream" | "local"
-let streamMultiplayer = localStorage.getItem("emuserver_stream_mp") === "true";
-let liveStreams = [];
 let activeStream = null;
 
 const BTN = {
@@ -579,15 +565,13 @@ async function refreshServerInfo() {
 
 async function refreshLibrary() {
   // What is coming is asked first: what came meanwhile is in the list.
-  const [coming, ready, games, caps, streams] = await Promise.all([
+  const [coming, ready, games, caps] = await Promise.all([
     apiJson("api/cores/coming"),
     apiJson("api/cores"),
     apiJson("api/games"),
     apiJson("api/streams/capabilities").catch(() => null),
-    apiJson("api/rooms").catch(() => []),
   ]);
   if (caps) streamCaps = caps;
-  if (Array.isArray(streams)) liveStreams = streams;
   wasmCoresById = new Map(ready.map((c) => [c.id, c]));
   const cores = [...coming.map((id) => ({ id, coming: true })), ...ready];
   coresById = new Map(cores.map((c) => [c.id, c]));
@@ -602,154 +586,45 @@ async function refreshLibrary() {
   const scBuf = writeUtf8(JSON.stringify(streamCaps.native_cores || []));
   ui.ef_set_server_stream_cores(scBuf.ptr, scBuf.len);
   scBuf.free();
-  updateStreamDock();
   await refreshServerInfo();
   requestDraw();
 }
 
-function updateStreamDock() {
-  const pubCount = liveStreams.length;
-  // Home UI now renders Play, Stream, and Co-op natively across all themes; only show the
-  // floating dock when other server users have active rooms to join or knock on.
-  if (!streamCaps.streaming_available || activeGame || pubCount === 0) {
-    streamDock.classList.add("hidden");
-    streamRoomsPanel.classList.add("hidden");
-    return;
-  }
-  streamDock.classList.remove("hidden");
-  streamModeBtn.classList.add("hidden");
-  streamMpBtn.classList.add("hidden");
-  streamRoomsBtn.textContent = `Live (${pubCount})`;
-  streamRoomsBtn.classList.toggle("on", pubCount > 0);
-  renderLiveRooms();
+// --- The live co-op rooms, which the app draws ---
+
+// `tells`: `{rooms}`, `{line}` (open, connecting or lost), `{waiting}`, `{said}` or `{left}`.
+function tellRooms(tells) {
+  if (!ui) return;
+  const sb = writeUtf8(JSON.stringify(tells));
+  ui.ef_rooms_tell(sb.ptr, sb.len);
+  sb.free();
+  requestDraw();
 }
 
-function renderLiveRooms() {
-  if (!liveStreams.length) {
-    streamRoomsList.innerHTML = '<div style="color:#96a2b8;font-size:12px;">No live rooms right now. Start a game to host one, or use Invite inside a session.</div>';
-    return;
-  }
-  streamRoomsList.innerHTML = "";
-  for (const s of liveStreams) {
-    const row = document.createElement("div");
-    row.className = "room-row";
-    const meta = document.createElement("div");
-    meta.className = "room-meta";
-    const title = document.createElement("div");
-    title.className = "room-title";
-    title.textContent = s.title || s.game_id;
-    const sub = document.createElement("div");
-    sub.className = "room-sub";
-    sub.textContent = `${s.host} · ${s.system.toUpperCase()} · ${s.players} playing, ${s.people} in the room`;
-    meta.append(title, sub);
-    const actions = document.createElement("div");
-    actions.style.display = "flex";
-    actions.style.gap = "6px";
-    if (s.open) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.textContent = "Join";
-      btn.addEventListener("click", () => {
-        streamRoomsPanel.classList.add("hidden");
-        joinRoom(s.id, null, s.title);
-      });
-      actions.append(btn);
-    } else {
-      for (const [label, wants] of [["Ask to play", "player"], ["Ask to watch", "viewer"]]) {
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.textContent = label;
-        btn.addEventListener("click", () => {
-          streamRoomsPanel.classList.add("hidden");
-          joinRoom(s.id, null, s.title, wants);
-        });
-        actions.append(btn);
-      }
-    }
-    row.append(meta, actions);
-    streamRoomsList.append(row);
-  }
+// Asks to come into a room, or comes back to one. The rooms' screen shows the wait.
+function askRoom(id, { invite = null, title = "Room", wants = null } = {}) {
+  leaveRoom();
+  openRoom(id, { req: { game_id: "", title, system: "", emulator_id: "" }, invite, wants, asks: true });
 }
 
-streamModeBtn?.addEventListener("click", () => {
-  streamMode = streamMode === "auto" ? "stream" : streamMode === "stream" ? "local" : "auto";
-  localStorage.setItem("emuserver_stream_mode", streamMode);
-  updateStreamDock();
-});
-
-streamMpBtn?.addEventListener("click", () => {
-  streamMultiplayer = !streamMultiplayer;
-  localStorage.setItem("emuserver_stream_mp", String(streamMultiplayer));
-  updateStreamDock();
-});
-
-streamRoomsBtn?.addEventListener("click", () => {
-  streamRoomsPanel.classList.toggle("hidden");
-  if (!streamRoomsPanel.classList.contains("hidden")) {
-    apiJson("api/rooms").then((list) => {
-      if (Array.isArray(list)) liveStreams = list;
-      updateStreamDock();
-    }).catch(() => {});
-  }
-});
-
-streamHudMenu?.addEventListener("click", () => {
-  if (activeGame) setPaused(!isPaused);
-});
-
-streamHudMp?.addEventListener("click", async () => {
-  if (!activeStream || !activeStream.isHost) return;
-  const next = !activeStream.multiplayer;
+async function followRoomLink() {
+  const raw = await askText("Join by link", "Paste the link of a room.", "", `${location.origin}${location.pathname}#room=...&invite=...`);
+  if (!raw?.trim()) return;
+  let link;
   try {
-    const updated = await apiJson(`api/streams/${encodeURIComponent(activeStream.id)}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ multiplayer: next }),
-    });
-    activeStream.multiplayer = Boolean(updated.multiplayer);
-    updateStreamHud();
-    toast(activeStream.multiplayer ? "Listed in Live Rooms" : "Unlisted (Solo)");
-  } catch (e) {
-    toast(String(e.message || e));
+    link = new URL(raw.trim());
+  } catch {
+    link = null;
   }
-});
-
-streamHudInvite?.addEventListener("click", async () => {
-  if (!activeStream || !activeStream.isHost) return;
-  try {
-    const res = await apiJson(`api/streams/${encodeURIComponent(activeStream.id)}/invite`, {
-      method: "POST",
-    });
-    const url = new URL(window.location.href);
-    url.searchParams.set("join", activeStream.id);
-    url.searchParams.set("invite", res.token);
-    await navigator.clipboard?.writeText(url.href).catch(() => {});
-    toast("Invite link copied!");
-  } catch (e) {
-    toast(String(e.message || e));
-  }
-});
-
-function updateStreamHud(status = null) {
-  if (!activeStream) {
-    streamHud.classList.add("hidden");
-    return;
-  }
-  // The room is in the app's own menu: the page has no chrome of its own over a stream.
-  streamHud.classList.add("hidden");
-  if (status) {
-    mangoHud.setStreamMeta(status);
-    const zc = status.zero_copy ? " 0-copy" : "";
-    streamStatus.textContent = `${status.encoder || activeStream.encoder}${zc} · ${status.width}x${status.height}`;
+  const said = new URLSearchParams(link?.hash.slice(1));
+  if (!link || !/^https?:$/.test(link.protocol) || !said.get("room") || !said.get("invite")) {
+    tellRooms({ said: "That is not the link of a room" });
+  } else if (link.origin === location.origin && link.pathname === location.pathname) {
+    tellRooms({ waiting: "Coming in..." });
+    askRoom(said.get("room"), { invite: said.get("invite") });
   } else {
-    mangoHud.setStreamMeta(activeStream);
-    const zc = activeStream.zero_copy ? " 0-copy" : "";
-    streamStatus.textContent = `${activeStream.encoder}${zc} · ${activeStream.width}x${activeStream.height}`;
+    window.location.assign(link);
   }
-  streamHudMp.classList.toggle("hidden", !activeStream.isHost);
-  streamHudInvite.classList.toggle("hidden", !activeStream.isHost);
-  streamHudMp.textContent = activeStream.multiplayer ? "Multiplayer" : "Solo";
-  streamHudMp.classList.toggle("on", Boolean(activeStream.multiplayer));
 }
 
 // --- What happens on the server, as it does, and what the frontend asks of its metadata worker ---
@@ -780,19 +655,12 @@ function connectEvents() {
     clearTimeout(libraryTimer);
     libraryTimer = setTimeout(() => refreshLibrary().catch(() => {}), 100);
   });
-  events.addEventListener("sessions", () => {
-    apiJson("api/rooms")
-      .then((list) => {
-        if (!Array.isArray(list)) return;
-        liveStreams = list;
-        updateStreamDock();
-      })
-      .catch(() => {});
-  });
+  events.addEventListener("rooms", (e) => tellRooms({ rooms: JSON.parse(e.data) }));
   events.addEventListener("saves", () => {
     if (activeGame) refreshSlots().catch(() => {});
   });
   events.onerror = () => {
+    tellRooms({ line: "lost" });
     // The browser connects again by itself, unless the server refused.
     if (events?.readyState === EventSource.CLOSED) {
       clientNumber = null;
@@ -970,6 +838,8 @@ async function dispatchFrontAction(raw) {
       body: JSON.stringify({ id: msg.id }),
     });
     await bringPersonsFiles();
+    // What the server says from now on is for the other person.
+    connectEvents();
     await refreshServerInfo();
     toast("Switched profile");
   } else if (msg.action === "server_pair") {
@@ -995,6 +865,12 @@ async function dispatchFrontAction(raw) {
       }
       window.location.href = target;
     }
+  } else if (msg.action === "rooms_join") {
+    askRoom(msg.room, { title: msg.title, wants: msg.wants });
+  } else if (msg.action === "rooms_link") {
+    await followRoomLink();
+  } else if (msg.action === "rooms_cancel") {
+    if (activeRoom?.asks) leaveRoom();
   } else if (msg.action === "server_revoke_key") {
     await apiJson(`api/server/keys/${encodeURIComponent(msg.id)}`, { method: "DELETE" });
     await refreshServerInfo();
@@ -1018,6 +894,7 @@ async function dispatchFrontAction(raw) {
     events?.close();
     events = null;
     clientNumber = null;
+    tellRooms({ rooms: [] });
     showLogin();
   }
 }
@@ -1779,7 +1656,7 @@ const roomSound = { volume: 1, muted: false };
 
 function drawBar() {
   if (!ui) return;
-  if (!activeRoom) {
+  if (!activeRoom || activeRoom.asks) {
     if (barShown) {
       barShown = false;
       barCanvas.classList.add("hidden");
@@ -2628,8 +2505,6 @@ function shouldStreamGame(req) {
 }
 
 async function startStreamedGame(req) {
-  streamDock.classList.add("hidden");
-  streamRoomsPanel.classList.add("hidden");
   setLoading({
     title: req.title,
     system: req.system,
@@ -2669,9 +2544,8 @@ async function startStreamedGame(req) {
   }
 }
 
-// Comes into a room that someone else hosts: from the list of live rooms, or by one of its links.
-function joinRoom(roomId, invite = null, title = "Room", wants = null) {
-  const req = { game_id: "", title, system: "", emulator_id: "" };
+// The game of a room that someone else hosts is what is played now.
+function openGameOfRoom(req) {
   activeGame = req;
   coreAspect = 0;
   squareAspect = 0;
@@ -2680,18 +2554,22 @@ function joinRoom(roomId, invite = null, title = "Room", wants = null) {
   keyHeld.clear();
   isPaused = false;
   fastForward = false;
-  streamDock.classList.add("hidden");
-  streamRoomsPanel.classList.add("hidden");
+}
+
+// Comes into a room by its link, as the page opens.
+function joinRoom(roomId, invite = null, title = "Room") {
+  const req = { game_id: "", title, system: "", emulator_id: "" };
+  openGameOfRoom(req);
   stopLoading = () => exitGame("");
   setLoading({
     title,
     system: "",
     emulator_id: "",
-    phase: wants ? "Asking the host..." : "Joining the room...",
+    phase: "Joining the room...",
     progress: 0.5,
     detail: "",
   });
-  openRoom(roomId, { req, invite, wants });
+  openRoom(roomId, { req, invite });
 }
 
 // The room of the game: its socket says who is there, the seats, the chat and the game, and the menu shows
@@ -2761,7 +2639,7 @@ async function setCam(on) {
   return ok;
 }
 
-function openRoom(id, { req, invite = null, stream = null, wants = null }) {
+function openRoom(id, { req, invite = null, stream = null, wants = null, asks = false }) {
   const url = new URL(`api/rooms/${encodeURIComponent(id)}/ws`, document.baseURI);
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
   url.searchParams.set("client", "web");
@@ -2773,7 +2651,7 @@ function openRoom(id, { req, invite = null, stream = null, wants = null }) {
   const ws = new WebSocket(url);
   ws.binaryType = "arraybuffer";
   createRoomMedia();
-  const room = { id, ws, req, invite, stream, ticket: null, generation: 0, isHost: false, changing: false };
+  const room = { id, ws, req, invite, stream, asks, ticket: null, generation: 0, isHost: false, changing: false };
   activeRoom = room;
   ws.onmessage = (ev) => {
     if (activeRoom !== room) return;
@@ -2788,7 +2666,9 @@ function openRoom(id, { req, invite = null, stream = null, wants = null }) {
     activeRoom = null;
     stopRoomMedia();
     ui?.ef_room_left();
-    if (activeGame || !signedIn) {
+    if (room.asks) {
+      tellRooms({ said: "The room is not there any more, or the connection was lost" });
+    } else if (activeGame || !signedIn) {
       const reason = room.ticket
         ? "You left the room"
         : signedIn
@@ -2827,6 +2707,18 @@ function roomHeard(room, text) {
     msg = JSON.parse(text);
   } catch {
     return;
+  }
+  if (room.asks) {
+    // Nothing is in the way of the screen yet, which says how it goes.
+    if (msg.type === "waiting") return tellRooms({ waiting: msg.text });
+    if (msg.type === "ended") {
+      leaveRoom();
+      return tellRooms({ said: msg.reason });
+    }
+    if (msg.type !== "welcome") return;
+    room.asks = false;
+    tellRooms({ left: true });
+    openGameOfRoom(room.req);
   }
   if (ui) {
     const address = `${location.origin}${location.pathname}`;
@@ -2929,7 +2821,7 @@ async function openRoomGame(room, game) {
 
 function attachStreamSession(req, summary, invite, isHost) {
   activeStream = { ...summary, isHost, invite };
-  updateStreamHud();
+  mangoHud.setStreamMeta(activeStream);
   const id = encodeURIComponent(summary.id);
   const room = activeRoom;
   const roomId = room && encodeURIComponent(room.id);
@@ -2957,7 +2849,7 @@ function attachStreamSession(req, summary, invite, isHost) {
         ui.ef_stream_note(nb.ptr, nb.len);
         nb.free();
       }
-      updateStreamHud(status);
+      mangoHud.setStreamMeta(status || activeStream);
       syncStreamViewport();
     },
     onFrame(frame) {
@@ -3058,8 +2950,6 @@ async function startGame(req) {
   if (shouldStreamGame(req)) {
     return startStreamedGame(req);
   }
-  streamDock.classList.add("hidden");
-  streamRoomsPanel.classList.add("hidden");
 
   // The core, the game and its save come at once. How far it is, is how much of them is there.
   const parts = new Map();
@@ -3207,7 +3097,6 @@ function exitGame(errText = "") {
   activeGame = null;
   activeStream = null;
   mangoHud.reset();
-  updateStreamHud();
   showInTab(null);
   isPaused = false;
   isLoading = false;
@@ -3232,7 +3121,6 @@ function exitGame(errText = "") {
     eb.free();
     requestDraw();
   }
-  updateStreamDock();
   feCanvas.focus();
 }
 

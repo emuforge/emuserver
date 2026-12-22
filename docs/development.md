@@ -36,6 +36,7 @@ EMUSERVER_ROMS_DIR="$HOME/Roms" ./target/release/emuserver
 | `EMUSERVER_WEB_DIR` | `./web` | The page. |
 | `EMUSERVER_PUBLIC_URL` | the request's | The address that keys are for. |
 | `EMUSERVER_CORE_DOWNLOADS` | on | `off`: nothing comes from the hub. |
+| `EMUSERVER_ROOM_TIMES` | `120,60,600,60,10,40` | For tests, in seconds: how long someone at a room's door waits for the host, may not ask again after a no, and after being removed; how long a room waits for its host; how often a quiet socket is pinged, and how long one may be silent. |
 
 Browsers want HTTPS, or this computer, for gamepads, for clipboards and for sound with little delay.
 
