@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Plays a room in two browsers on this machine's GPU, through the room's bar: the host starts Co-op and
 copies the link to play from the invite card, a guest with no profile on the server comes in by it and
-chooses a name, the host drags a controller onto the guest, the guest writes in the chat, and the host
-changes the game from the games menu while the guest keeps their controllers.
+chooses a name, the host drags a controller onto the guest, names them the speaker, mutes them, looks at
+their own tile's buttons and has the whole screen, the guest writes in the chat, and the host changes the
+game from the games menu while the guest keeps their controllers.
 
     tools/coop-check.py --roms FOLDER --cores FOLDER [--shots FOLDER]
 
@@ -94,7 +95,35 @@ def main():
             host.mouse.up()
             wait(host, f"the host drags controller {free + 1} onto the guest",
                  f"window.__emuserver.room().seats[{free}] === {guest_id}")
+            bar_click(host, f"Star({guest_id})")
+            for who, page in [("host", host), ("guest", guest)]:
+                wait(page, f"the {who} is told that the guest is the speaker",
+                     f"window.__emuserver.room().speaker === {guest_id}")
+            bar_click(host, f"MuteVoice({guest_id})")
             shot(host, "host-bar.png")
+            bar_click(host, f"MuteVoice({guest_id})")
+            # The buttons on one's own tile are there while it is pointed at, and what they do is asked of the page.
+            x, y, w, h = [h for h in host.evaluate("window.__emuserver.bar()") if h["name"] == "MediaSettings"][0]["rect"]
+            host.mouse.move(x + w / 2, y + h / 2)
+            host.wait_for_timeout(250)
+            shot(host, "host-own-tile.png")
+            bar_click(host, "MediaSettings")
+            wait(host, "the settings of the room open", bar_has("SettingsClose"))
+            host.wait_for_timeout(500)
+            shot(host, "host-settings.png")
+            bar_click(host, "SettingsClose")
+            bar_click(host, "Fullscreen")
+            wait(host, "the whole page has the screen, with the bar",
+                 "document.fullscreenElement === document.documentElement && " + bar_has("Fullscreen"))
+            host.wait_for_timeout(300)
+            shot(host, "host-fullscreen.png")
+            bar_click(host, "Fullscreen")
+            wait(host, "the button gives the screen back", "!document.fullscreenElement")
+            bar_click(host, "Fullscreen")
+            wait(host, "the whole screen again", "document.fullscreenElement")
+            # As a browser does when Escape is pressed: the page is only told.
+            host.evaluate("document.exitFullscreen()")
+            wait(host, "leaving it the browser's way keeps the room", "!document.fullscreenElement && " + bar_has("Fullscreen"))
             wait(guest, "the guest's bar shows", bar_has("Chat"))
             assert not any(guest.evaluate(bar_has(n)) for n in ["InviteFront", "Games", "Box"]), \
                 "a guest neither invites, changes the game nor hands out controllers"
@@ -108,6 +137,7 @@ def main():
             host.wait_for_timeout(1500)
             shot(host, "host-games.png")
             # The library as the landing shows it is in the games menu: the next game, and Enter.
+            before = guest.evaluate("window.__emuserver.streamed().frames")
             for key in ["ArrowRight", "ArrowLeft"]:
                 host.keyboard.press(key)
                 host.wait_for_timeout(300)
@@ -116,8 +146,9 @@ def main():
                 if guest.evaluate("window.__emuserver.room()?.generation") == 2:
                     break
             wait(guest, "the room's next game reaches the guest", "window.__emuserver.room()?.generation === 2", 40)
-            first = guest.evaluate("window.__emuserver.streamed()?.frames || 0")
-            wait(guest, "and its pictures come", f"(window.__emuserver.streamed()?.frames || 0) > {first} + 30", 30)
+            # The next game's stream counts its pictures from none.
+            wait(guest, "and its pictures come",
+                 f"(n => n > 30 && n < {before})(window.__emuserver.streamed()?.frames || 0)", 30)
             wait(host, "and the host's", "window.__emuserver.streamed()?.frames > 30", 30)
             assert guest.evaluate(f"window.__emuserver.room().seats[{free}]") == guest_id, "the guest keeps the controller"
             shot(guest, "guest-next-game.png")
