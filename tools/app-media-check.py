@@ -12,7 +12,9 @@ import argparse
 import io
 import pathlib
 import shutil
+import socket
 import tempfile
+import threading
 import time
 
 from PIL import Image
@@ -68,21 +70,63 @@ def greens(tile):
     return sum(g > r + 50 and g > b + 50 for r, g, b in pixels) / len(pixels)
 
 
+def lit(tile):
+    """Whether the ring around someone who speaks is there: its colour, down both of a tile's sides."""
+    ring = lambda p: 70 < p[0] < 150 and p[1] > 190 and 130 < p[2] < 215
+    w, h = tile.size
+    sides = [[*range(6)], [*range(w - 6, w)]]
+    # Below the badges.
+    found = [any(ring(tile.getpixel((x, int(h * y)))) for x in side) for side in sides for y in (0.35, 0.45, 0.55, 0.65, 0.75)]
+    return sum(found) >= 7
+
+
 def lights(look, seconds=6):
-    """Whether a tile's edge changes and changes back: the ring around someone who speaks."""
-    edges, end = [], time.time() + seconds
-    while time.time() < end:
-        tile = look()
-        w, h = tile.size
-        # Down both sides, below the badges: what moves in the picture is at one or two of them.
-        edge = [tile.getpixel((x, int(h * y))) for x in (1, w - 2) for y in (0.35, 0.45, 0.55, 0.65, 0.75)]
-        moved = lambda a, b: max(abs(m - n) for m, n in zip(a, b)) > 40
-        if not edges or sum(map(moved, edge, edges[-1])) >= 7:
-            edges.append(edge)
-        if len(edges) >= 3:
-            return True
+    """Whether a tile lights up and goes dark again."""
+    seen, end = set(), time.time() + seconds
+    while time.time() < end and len(seen) < 2:
+        seen.add(lit(look()))
         time.sleep(0.05)
-    return False
+    return len(seen) == 2
+
+
+class Relay:
+    """Stands between the app and the server, so that the app's connections can be lost."""
+
+    def __init__(self, port):
+        self.to, self.open = port, []
+        self.door = socket.create_server(("127.0.0.1", 0))
+        self.url = f"http://127.0.0.1:{self.door.getsockname()[1]}"
+        threading.Thread(target=self.listen, daemon=True).start()
+
+    def listen(self):
+        while True:
+            near, _ = self.door.accept()
+            far = socket.create_connection(("127.0.0.1", self.to))
+            self.open += [near, far]
+            for a, b in ((near, far), (far, near)):
+                a.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                threading.Thread(target=self.carry, args=(a, b), daemon=True).start()
+
+    @staticmethod
+    def carry(a, b):
+        try:
+            while data := a.recv(65536):
+                b.sendall(data)
+        except OSError:
+            pass
+        for end in (a, b):
+            try:
+                end.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def cut(self):
+        lost, self.open = self.open, []
+        for end in lost:
+            try:
+                end.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
 
 
 def main():
@@ -94,10 +138,11 @@ def main():
     args.add_argument("--chromium", default=shutil.which("chromium") or shutil.which("google-chrome"))
     args = args.parse_args()
     server, data, url = stream_check.start_server(args.roms, args.cores)
+    relay = Relay(int(url.rsplit(":", 1)[1]))
     root = pathlib.Path(data.name, "root_key").read_text().strip()
     app_data = tempfile.TemporaryDirectory(prefix="emuforge-app-")
     pathlib.Path(app_data.name, "settings.txt").write_text(
-        f"server = check|Check|{url}|Admin|{root}\nactive_server = check\n")
+        f"server = check|Check|{relay.url}|Admin|{root}\nactive_server = check\n")
     app = App(args.app, app_data.name, "--test-media")
     shots = pathlib.Path(args.shots or app_data.name)
     try:
@@ -209,6 +254,14 @@ def main():
             app.until("and sees the app's camera", late_sees, 10)
             print(f"     {time.time() - start:.1f} s after the link was opened")
             late.context.close()
+
+            before = member(True)["id"]
+            relay.cut()
+            app.until("the app comes back after its connection was lost",
+                      lambda: app_hits() and member(True) and member(True)["id"] != before, 20)
+            app.until("and the room knows that its camera and microphone still run",
+                      lambda: app_hits() and member(True)["camera"] and member(True)["mic"], 10)
+            app.until("and the browser sees it again", lambda: find_colours(page_shot()), 10)
 
             app_toggle("CamToggle")
             app_toggle("MicToggle")
