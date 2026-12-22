@@ -128,14 +128,26 @@ class Camera {
   // `scales`: whether the browser's encoder scales a frame to its own size (Chromium's does).
   constructor(scales) {
     this.scales = scales;
-    this.size = null;
     this.lastAt = -Infinity;
     this.keyAt = -Infinity;
+    this.#newEncoder();
+  }
+
+  #newEncoder() {
     this.wantsKey = true;
-    this.encoder = new VideoEncoder({
+    this.size = null;
+    const encoder = new VideoEncoder({
       output: (chunk) => send(VIDEO, chunk.type === "key" ? 1 : 0, chunk),
-      error: (e) => this.fail(String(e?.message || e)),
+      error: (e) => this.encoder === encoder && this.#refused(String(e?.message || e)),
     });
+    this.encoder = encoder;
+  }
+
+  // An encoder does not take every camera's own frames: such a camera's are drawn first.
+  #refused(why) {
+    if (camera !== this || !this.scales) return this.fail(why);
+    this.scales = false;
+    this.#newEncoder();
   }
 
   static config(width, height) {

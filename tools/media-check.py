@@ -151,14 +151,24 @@ def main():
             }""")
             using = dict(media(guest.page)["tracks"])["video"]
             other = next(d for d in devices if d != using)
-            ask(guest.page, "devices")
-            ask(guest.page, {"camera_device": other})
+            media_cpu.toggle(guest.page, "MediaSettings")
+            until(guest.page, "the settings list the devices", "window.__emuserver.bar().some(h => h.name === 'CamPick(2)')", 5)
+            guest.page.wait_for_timeout(300)
+            shot(guest.page, "devices.png")
+            # The first is the system's choice, then the browser's devices in its order.
+            x, y, w, h = media_cpu.bar_place(guest.page, f"CamPick({devices.index(other) + 1})")
+            guest.page.mouse.click(x + w / 2, y + h / 2)
             until(guest.page, "Sam's other camera", f"window.__emuserver.media().tracks.some(t => t[1] === '{other}')", 5)
-            until(host.page, "the host sees it", f"window.__emuserver.media().seen.includes({sam})", 5)
+            guest.page.wait_for_timeout(1000)
+            before = media(host.page)["pictures"][str(sam)]
+            host.page.wait_for_timeout(1000)
+            more = media(host.page)["pictures"][str(sam)] - before
+            assert more > 15 and media(guest.page)["camera"], f"the host sees {more} pictures of it in a second"
             assert guest.page.evaluate("localStorage.getItem('collab_preferredCamId')") == other
-            ok("Sam changes to another camera while it is on, and it is kept")
+            guest.page.keyboard.press("Escape")
+            ok("Sam changes to another camera in the bar's settings while it is on, and it is kept")
 
-            guest.page.evaluate("navigator.mediaDevices.getUserMedia = async () => { throw new DOMException('no', 'NotAllowedError'); }")
+            guest.page.evaluate("() => { navigator.mediaDevices.getUserMedia = async () => { throw new DOMException('no', 'NotAllowedError'); }; }")
             media_cpu.toggle(guest.page, "MicToggle")
             until(host.page, "the microphone is off", f"!window.__emuserver.room().members.find(m => m.id === {sam}).mic", 5)
             media_cpu.toggle(guest.page, "MicToggle")

@@ -480,6 +480,7 @@ export class RoomMedia {
       mic: Boolean(this.mic),
       seen: [...this.views].filter(([, v]) => v.seen).map(([id]) => id),
       places: Object.fromEntries([...this.views].filter(([, v]) => v.place).map(([id, v]) => [id, v.place])),
+      pictures: Object.fromEntries([...this.views].map(([id, v]) => [id, v.el.getVideoPlaybackQuality?.().totalVideoFrames])),
       speaking: [...this.speaks],
       voices: [...this.players].filter(([, node]) => node).map(([id]) => id),
       tracks: [this.camera, this.mic].flatMap((d) => d?.stream.getTracks().map((t) => [t.kind, t.getSettings().deviceId]) || []),

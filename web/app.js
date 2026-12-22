@@ -2750,6 +2750,7 @@ async function sayDevices() {
   const said = writeUtf8(JSON.stringify(devices));
   ui.ef_bar_devices(said.ptr, said.len);
   said.free();
+  drawBar();
 }
 
 function openRoom(id, { req, invite = null, stream = null, wants = null }) {
