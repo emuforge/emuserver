@@ -75,6 +75,7 @@ export class RoomSocket {
     this.readyState = WebSocket.CLOSED;
     this.worker?.terminate();
     this.worker = null;
+    this.known({});
   }
 }
 
@@ -189,13 +190,14 @@ export class RoomMedia {
     const mine = this.camera;
     const video = this.#video(mine.stream);
     const view = this.#view(this.you, video, () => (video.srcObject = null));
-    this.#firstFrame(video, () => this.views.get(this.you) === view && this.#seen(this.you));
+    video.addEventListener("loadeddata", () => this.views.get(this.you) === view && this.#seen(this.you), { once: true });
     if (typeof MediaStreamTrackProcessor !== "undefined") {
       const { readable } = new MediaStreamTrackProcessor({ track });
       this.socket.tell({ type: "camera", readable }, [readable]);
       return;
     }
     if (caps.processor) {
+      this.#sayTurn();
       const clone = track.clone();
       try {
         this.socket.tell({ type: "camera", track: clone }, [clone]);
@@ -206,6 +208,17 @@ export class RoomMedia {
     }
     mine.close = this.#handFrames(mine.stream);
     this.socket.tell({ type: "camera" });
+  }
+
+  // A mobile WebKit whose frames do not say which way is up gives them as the sensor has them, which is
+  // upright with the device on its side: the window's orientation says how far they are from it.
+  #sayTurn() {
+    if ("rotation" in VideoFrame.prototype || typeof window.orientation !== "number") return;
+    const degrees = () => (((window.orientation + 90) % 360) + 360) % 360;
+    const tell = () => this.socket.tell({ type: "turn", degrees: degrees() });
+    window.addEventListener("orientationchange", tell);
+    this.camera.close = () => window.removeEventListener("orientationchange", tell);
+    tell();
   }
 
   #handFrames(stream) {
@@ -336,7 +349,7 @@ export class RoomMedia {
   }
 
   #watch(id) {
-    if (typeof MediaStreamTrackGenerator !== "undefined" && window.__exp !== "canvas") {
+    if (typeof MediaStreamTrackGenerator !== "undefined") {
       const track = new MediaStreamTrackGenerator({ kind: "video" });
       const video = this.#video(new MediaStream([track]));
       this.#view(id, video, () => {
@@ -394,11 +407,6 @@ export class RoomMedia {
     Object.assign(video, { muted: true, autoplay: true, playsInline: true, disableRemotePlayback: true, srcObject: stream });
     video.play().catch(() => {});
     return video;
-  }
-
-  #firstFrame(video, then) {
-    if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(then);
-    else video.addEventListener("playing", then, { once: true });
   }
 
   #view(id, el, close) {

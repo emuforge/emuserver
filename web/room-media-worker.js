@@ -6,10 +6,10 @@
 //
 // From the page: `open` (the room's address), `send`, `close`; `camera` (a source of frames: a `readable`,
 // a `track` or the page's own `frame`s), `turn`, `key`, `camera-stop`; `mic` (a `readable`, or a `port` with
-// its `rate`), `mic-stop`; and of someone else `sink` (where their camera is shown), `voice` (the port of
-// their player), `hide`, `mute`, `forget`.
-// To the page: `caps`, `open`, `close`, `text`, `camera-runs`, `mic-runs`, `failed` (`what`, `why`),
-// `frame-done`, `seen` (someone's first picture is shown) and `speaking`.
+// its `rate`), `mic-stop`; and of someone else `sink` (where their camera is shown) and `unsink`, `voice` (the
+// port of their player) and `voice-stop`, `hide`, `mute`, `forget`.
+// To the page: `caps`, `open`, `close`, `text`, `failed` (`what`, `why`), `frame-done`, `seen` (someone's
+// first picture is shown) and `speaking`.
 
 const VIDEO = 0x01;
 const AUDIO = 0x02;
@@ -32,16 +32,8 @@ let ws = null;
 const say = (msg, transfer) => self.postMessage(msg, transfer || []);
 const now = () => performance.now();
 
-say({
-  type: "caps",
-  processor: typeof MediaStreamTrackProcessor !== "undefined",
-  generator: typeof VideoTrackGenerator !== "undefined",
-  canvas: typeof OffscreenCanvas !== "undefined",
-  videoEncoder: typeof VideoEncoder !== "undefined",
-  videoDecoder: typeof VideoDecoder !== "undefined",
-  audioEncoder: typeof AudioEncoder !== "undefined",
-  audioDecoder: typeof AudioDecoder !== "undefined",
-});
+// Whether a camera's track can be read here (Safari).
+say({ type: "caps", processor: typeof MediaStreamTrackProcessor !== "undefined" });
 
 function send(kind, flags, chunk) {
   if (ws?.readyState !== 1 || chunk.byteLength + 2 > FRAME_MAX) return;
@@ -254,7 +246,6 @@ async function startCamera(source) {
     return;
   }
   camera = new Camera(Boolean(source.readable));
-  say({ type: "camera-runs" });
   if (source.readable || source.track) camera.read(source);
 }
 
@@ -348,7 +339,6 @@ function startMic({ readable, port, rate }) {
   mic = new Mic();
   if (readable) mic.read(readable);
   else mic.listen(port, rate);
-  say({ type: "mic-runs" });
 }
 
 // --- The others. ---
@@ -405,14 +395,9 @@ class Other {
     this.waitsForKey = true;
   }
 
-  // Where the pictures go: a generator's `writable`, one that this worker makes, or a canvas.
-  sink({ writable, canvas, generate }) {
+  // Where the pictures go: the `writable` of a <video>'s track (Chromium), or a canvas.
+  sink({ writable, canvas }) {
     this.unsink();
-    if (generate) {
-      const generator = new VideoTrackGenerator();
-      writable = generator.writable;
-      say({ type: "track", id: this.id, track: generator.track }, [generator.track]);
-    }
     this.writer = writable?.getWriter();
     this.canvas = canvas;
     this.seen = false;

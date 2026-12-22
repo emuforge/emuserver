@@ -81,6 +81,25 @@ the left:
   ends, or the guest leaves it or the link no longer works, their page says **This session has ended**, with
   **Sign in** for someone who has a profile here and **Close**: it never shows the server's library.
 
+**Webcams and voices.** Everyone in a room can turn on their camera and their microphone, on their own tile. The others
+see the camera in their tile and hear the voice beside the game's sound, whose volume does not change it. Whoever speaks
+is lit on everyone's bar, the speaker's own too. You can turn someone's voice or camera off for yourself: nothing of it
+is decoded then, and the others do not notice. The bar offers the microphones and cameras of your device; the choice
+is kept in the browser and works at once, also while one is on. When the browser does not let the page use one, or there is
+none, the bar says so and the button stays off. The camera's light goes off with the button, as the device is let go of.
+
+A browser gives a page the devices only over HTTPS, or on the server's own computer. What each does:
+
+| Browser | Sends a camera and a microphone | Sees and hears the others |
+|---|---|---|
+| Chrome, Edge and others on Chromium | yes | yes |
+| Firefox (computers) | yes | yes |
+| Safari 26, iOS 26 | written for it, not tried | written for it, not tried |
+| Safari 16.4 to 18 | camera only: it has no sound codec for pages | cameras only |
+
+A webcam is 240 by 180 at 30 frames a second in H.264, about 0.5 Mbps, and a voice Opus at 64 kbps, for each person who
+sends to each who receives. They pass through the server, which only hands them on.
+
 The **chat** is docked at the bar's right and grows when you write in it; a line can answer another. What is said
 while it is closed peeks over the game a moment, and who came, left or was given a controller is said in it. The handle
 at the bottom hides the bar. **F8**, or **Select and Up** on a controller, gives the controller the bar, and the game
@@ -110,11 +129,21 @@ holds the game only while nobody else is in the room.
   Save States.
 - `web/stream-worker.js` and `web/stream-client.js`: the page's worker, with the sockets and WebCodecs, and the game as
   the page sees it.
+- `web/room-media-worker.js` has the room's socket and everything that a room's webcams and voices cost: encoding,
+  decoding, and the levels that say who speaks. The page's thread sees only the room's texts. `web/room-media.js` is the
+  page's side of it: the devices, a `<video>` for each camera, which lies under the bar's canvas where the bar leaves a
+  tile open (`RoomUi::set_live`), and a sound player with a jitter buffer for each voice (`web/audio-worklet.js`). The
+  frames reach the worker without passing the page where the browser can do so (Chromium, Safari); Firefox's page hands
+  each over. No picture is read back from the GPU, and none draws the bar again.
+- A webcam has a key frame every 2 seconds, and one as soon as someone comes in. Someone whose connection is behind
+  misses frames of it, never of a voice first; the server then leaves the camera's later frames out up to its next key
+  frame, as they need the lost one, so the picture stands still for a moment and is never garbage.
 - forge's `forge-stream`: the game's and the room's messages, the stream's receiving side (`selkies`), what a
   player decodes (`caps`), and the codec string a decoder is configured with (`codecs`), for the page and the app. The frontend's `room_ui` is the room's bar, `room_menu` the room as a
   front end has it, and `stream_play` the game in the app.
 - `tools/stream-check.py`, `tools/room-check.py`, `tools/coop-check.py` and `tools/app-coop-check.py` play a stream, a
-  room, a room in two browsers, and a room hosted by the app, on a server of their own. `tools/codec-check.py` plays
+  room, a room in two browsers, and a room hosted by the app, on a server of their own; `tools/media-check.py` uses its
+  webcams and voices. `tools/codec-check.py` plays
   every encoder the page offers. `room-check.py` and `codec-check.py` take `--url` and `--key` for a server that runs,
   such as an image's.
 - Selkies' side is `ws::app` in the `selkies` crate, and `AppPipeline` in pixelflux ([its documentation](https://github.com/selkies-project/selkies/blob/main/docs/embedding.md)).
