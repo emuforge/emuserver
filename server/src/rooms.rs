@@ -509,6 +509,12 @@ impl Room {
         if inner.open { Door::Open } else { Door::Knock }
     }
 
+    /// What a profile was when it was let in the last time.
+    #[must_use]
+    pub fn let_in_as(&self, profile: &str) -> Option<Role> {
+        self.lock().admitted.get(profile).copied()
+    }
+
     /// Why a profile may not come in now, even by a link: the host removed them. Who was only denied
     /// comes in by a link that the host gives them.
     #[must_use]

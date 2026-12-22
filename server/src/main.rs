@@ -1788,7 +1788,7 @@ struct RoomJoinQuery {
 
 /// `GET /api/rooms/{id}/ws`: someone's room socket. The host comes with their profile, anyone with
 /// one of its links, and a profile that sees the room asks its host (`wants`: `player`, or to
-/// watch), unless the room is open or let them in before.
+/// watch), unless the room is open or let them in before: without `wants` they are again what they were.
 async fn api_room_ws(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1809,7 +1809,11 @@ async fn api_room_ws(
         return ws.on_upgrade(move |socket| rooms::room_socket(rooms, room, socket, who, coming));
     };
     let profile = &ident.profile_id;
-    let wants = if q.wants == "player" { Role::Player } else { Role::Viewer };
+    let wants = match q.wants.as_str() {
+        "player" => Role::Player,
+        "" => room.let_in_as(profile).unwrap_or(Role::Viewer),
+        _ => Role::Viewer,
+    };
     let shut = |ws: WebSocketUpgrade, why: String| ws.on_upgrade(move |socket| rooms::shut_socket(socket, why));
     let by_link = invited.is_some();
     // How they come in at once; none when the host is asked.

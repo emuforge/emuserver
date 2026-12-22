@@ -439,8 +439,8 @@ fn a_room_from_its_start_to_its_end() {
     drop((player, players_game));
     wait("his seat", || server.rooms(&cat)[0]["players"] == 1);
     assert_eq!(server.rooms(&bob)[0]["yours"], "player");
-    let mut player = server.enter(&room, Some(&bob), "&wants=player").expect("he is back");
-    assert_eq!(player.room.seats[1], Some(player.you));
+    let mut player = server.enter(&room, Some(&bob), "").expect("he is back");
+    assert_eq!((player.role(), player.room.seats[1]), (Role::Player, Some(player.you)));
 
     // The host ends it.
     host.ask(&ToRoom::End);
