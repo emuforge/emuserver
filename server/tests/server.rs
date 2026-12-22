@@ -1,5 +1,7 @@
 //! The server's HTTP interface, against the real program with a library of made-up games.
 
+mod common;
+
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -52,10 +54,7 @@ impl Server {
         game(&at("library/nes/One (USA).nes"), 1, 600_000);
         game(&at("library/nes/Copy of one.nes"), 1, 600_000);
         game(&at("library/nes/Two.nes"), 2, 4096);
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .and_then(|l| l.local_addr())
-            .expect("a port")
-            .port();
+        let port = common::free_port();
         let child = Command::new(env!("CARGO_BIN_EXE_emuserver"))
             .env("EMUSERVER_BIND", format!("127.0.0.1:{port}"))
             .env("EMUSERVER_CORE_DOWNLOADS", "off")
@@ -750,7 +749,7 @@ fn a_new_game_is_told_of() {
 fn an_app_whose_server_is_not_there_can_go_to_another_library() {
     let data = tempfile::tempdir().expect("a folder");
     game(&data.path().join("games/nes/My own.nes"), 9, 4096);
-    let port = std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).expect("a port").port();
+    let port = common::free_port();
     let server = format!("server = srv-1|Home|http://127.0.0.1:{port}|Admin|efr_x");
     let settings = Settings::parse(&format!("online = off\n{server}\nactive_server = srv-1"));
     let file = data.path().join("library.sqlite");

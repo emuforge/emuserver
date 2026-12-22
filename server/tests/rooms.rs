@@ -3,6 +3,8 @@
 //! again as the server runs `emuserver-session` ([`the_game`]), which writes down all that it is told.
 #![cfg(unix)]
 
+mod common;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt;
@@ -25,6 +27,7 @@ fn the_game() {
 
     let Ok(socket) = std::env::var("FAKE_SOCKET") else { return };
     let log = std::env::var("FAKE_LOG").expect("where it writes");
+    common::end_with_parent();
     let note = move |what: String| {
         let mut file = std::fs::OpenOptions::new().append(true).create(true).open(&log).expect("the log");
         // In one piece, as it hears several sockets at once.
@@ -112,37 +115,28 @@ impl Server {
         );
         std::fs::write(at("session"), script).expect("the session");
         std::fs::set_permissions(at("session"), std::fs::Permissions::from_mode(0o755)).expect("it runs");
-        // Another program may take the port meanwhile: then the server stops, and takes another one.
-        let server = loop {
-            let port = std::net::TcpListener::bind("127.0.0.1:0")
-                .and_then(|l| l.local_addr())
-                .expect("a port")
-                .port();
-            let mut child = Command::new(env!("CARGO_BIN_EXE_emuserver"))
-                .env("EMUSERVER_BIND", format!("127.0.0.1:{port}"))
-                .env("EMUSERVER_CORE_DOWNLOADS", "off")
-                .env("EMUSERVER_DATA_DIR", at("data"))
-                .env("EMUSERVER_ROMS_DIR", at("library"))
-                .env("EMUSERVER_CORES_DIR", at("cores"))
-                .env("EMUSERVER_WEB_DIR", at("web"))
-                .env("EMUSERVER_SESSION_BIN", at("session"))
-                .env("EMUSERVER_NATIVE_CORES_DIR", at("native"))
-                .env("EMUSERVER_ROOM_TIMES", times)
-                .env("FAKE_LOG", at("game.log"))
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .expect("the server");
-            let (mut stopped, mut root) = (false, String::new());
-            wait("the server", || {
-                stopped = child.try_wait().expect("its state").is_some();
-                root = std::fs::read_to_string(at("data/root_key")).unwrap_or_default();
-                stopped || (!root.is_empty() && TcpStream::connect(("127.0.0.1", port)).is_ok())
-            });
-            if !stopped {
-                break Self { child, at: format!("127.0.0.1:{port}"), root: root.trim().into(), home };
-            }
-        };
+        let port = common::free_port();
+        let child = Command::new(env!("CARGO_BIN_EXE_emuserver"))
+            .env("EMUSERVER_BIND", format!("127.0.0.1:{port}"))
+            .env("EMUSERVER_CORE_DOWNLOADS", "off")
+            .env("EMUSERVER_DATA_DIR", at("data"))
+            .env("EMUSERVER_ROMS_DIR", at("library"))
+            .env("EMUSERVER_CORES_DIR", at("cores"))
+            .env("EMUSERVER_WEB_DIR", at("web"))
+            .env("EMUSERVER_SESSION_BIN", at("session"))
+            .env("EMUSERVER_NATIVE_CORES_DIR", at("native"))
+            .env("EMUSERVER_ROOM_TIMES", times)
+            .env("FAKE_LOG", at("game.log"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("the server");
+        let mut server = Self { home, child, at: format!("127.0.0.1:{port}"), root: String::new() };
+        wait("the server", || {
+            assert!(server.child.try_wait().expect("its state").is_none(), "the server stopped");
+            TcpStream::connect(&server.at).is_ok()
+        });
+        server.root = std::fs::read_to_string(server.home.path().join("data/root_key")).expect("a key").trim().into();
         wait("its games", || {
             let games = server.ask(&server.root, "GET", "/api/games", &Value::Null).1;
             games.as_array().is_some_and(|g| g.len() == 2 && g.iter().all(|g| !g["game"].is_null()))
