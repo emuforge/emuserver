@@ -16,6 +16,7 @@ tools/app-coop-check.py otherwise. The app has a clipboard of its own here, a fi
 """
 
 import argparse
+import contextlib
 import json
 import os
 import pathlib
@@ -95,6 +96,11 @@ class App(app_coop.App):
             self.cmd(cmd="render_png", path=str(pathlib.Path(folder, name).absolute()), annotate=False)
 
     def quit(self):
+        self.process.send_signal(signal.SIGCONT)
+        # It is closed as a window is: it has the time to say goodbye.
+        with contextlib.suppress(Exception):
+            self.cmd(cmd="quit")
+            self.process.wait(5)
         super().quit()
         self.process.wait()
         try:
@@ -102,6 +108,15 @@ class App(app_coop.App):
         except OSError:
             pass  # It is gone.
         self.folder.cleanup()
+
+
+def later(what, check, seconds=40):
+    """Waits for what is so without the app, which is stopped or gone."""
+    end = time.time() + seconds
+    while not check():
+        assert time.time() < end, f"it did not happen: {what}"
+        time.sleep(0.2)
+    print("ok  ", what)
 
 
 def paired(url, key):
@@ -277,7 +292,7 @@ def story(args, play, url, https, root):
         rooms = lambda: get(url, "/api/rooms", bob)
         before, stream = rooms()[0], get(url, "/api/streams", bob)[0]["id"]
         app.process.send_signal(signal.SIGSTOP)
-        app.until("its game is paused", lambda: rooms()[0]["paused"], 40)
+        later("its game is paused", lambda: rooms()[0]["paused"])
         assert get(url, "/api/rooms", cat) == [], "nobody else sees it"
         wait(other, "and its light is off for others", "!" + has("LIVE"))
         app.process.send_signal(signal.SIGCONT)
@@ -286,7 +301,7 @@ def story(args, play, url, https, root):
         wait(other, "and the light is on again", has("LIVE 1"))
         # The phone ends the app.
         app.process.kill()
-        app.until("its game is paused again", lambda: rooms()[0]["paused"], 40)
+        later("its game is paused again", lambda: rooms()[0]["paused"])
         app = App(args.app, paired(url, bob))
         app.until("the app, started again, has the light", lambda: "LIVE 1" in app.labels(), 60)
         app.press("LIVE 1")
@@ -298,7 +313,7 @@ def story(args, play, url, https, root):
         assert now["id"] == before["id"] and not now["paused"], now
         assert [s["id"] for s in get(url, "/api/streams", bob)] == [stream], "it is the same game"
         app.quit()
-        app.until("and ends when its host leaves", lambda: rooms() == [], 10)
+        later("and ends when its host leaves", lambda: rooms() == [], 10)
         failed = [e for e in host.errors + other.errors if "404" not in e]
         assert not failed, failed
         print("ok   nothing failed on the pages")
@@ -348,6 +363,22 @@ def themes(args, play, url, root):
     browser.close()
 
 
+def killed(server, url, root):
+    """A server that is killed leaves no game behind."""
+    game = get(url, "/api/games", root)[0]["id"]
+    ask = urllib.request.Request(f"{url}/api/rooms", json.dumps({"game_id": game}).encode(),
+                                 {"Authorization": f"Bearer {root}", "Content-Type": "application/json"})
+    urllib.request.urlopen(ask)
+    children = lambda: [int(pid) for task in pathlib.Path(f"/proc/{server.pid}/task").iterdir()
+                        for pid in (task / "children").read_text().split()]
+    games = children()
+    assert games, "its game runs"
+    server.kill()
+    server.wait()
+    runs = lambda pid: pathlib.Path(f"/proc/{pid}").exists()
+    later("a server that is killed leaves no game behind", lambda: not any(map(runs, games)), 10)
+
+
 def main():
     args = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     args.add_argument("--app", required=True)
@@ -372,6 +403,7 @@ def main():
                     themes(args, play, url, root)
                 else:
                     story(args, play, url, f"https://127.0.0.1:{port}", root)
+                    killed(server, url, root)
         finally:
             server.terminate()
             server.wait()
