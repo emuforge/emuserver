@@ -155,6 +155,12 @@ PLAY, WATCH, DENY = "Admit(0, Some(Player))", "Admit(0, Some(Viewer))", "Admit(0
 PICTURE = "window.__emuserver.streamed()?.picture"
 
 
+def seated(name, seat=1):
+    """Whether someone is in a page's room as a player, with this controller."""
+    return (f"(r => {{ const m = r?.members.find(m => m.name === {json.dumps(name)});"
+            f" return m?.role === 'player' && r.seats[{seat}] === m.id; }})(window.__emuserver.room())")
+
+
 def story(args, play, url, https, root):
     ann, bob, cat = (person(url, root, name) for name in ["Ann", "Bob", "Cat"])
     browser = play.chromium.launch(executable_path=args.chromium, args=stream_check.GPU,
@@ -218,6 +224,17 @@ def story(args, play, url, https, root):
         assert other.evaluate("window.__emuserver.room().seats.filter(Boolean).length") == 1, "a viewer has no seat"
 
         room = host.evaluate("window.__emuserver.room().id")
+        # Who was let in to watch does not become a player by asking for it: the host is asked again.
+        first = other.evaluate("""room => new Promise((said, failed) => {
+            window.more = new WebSocket(`${location.origin.replace("http", "ws")}/api/rooms/${room}/ws?wants=player`);
+            window.more.onmessage = (e) => said(JSON.parse(e.data).type);
+            window.more.onerror = () => failed(new Error("no socket"));
+        })""", room)
+        assert first == "waiting", first
+        wait(host, "a viewer who would play has to ask", bar_has(PLAY))
+        assert not host.evaluate(seated("Cat"))
+        other.evaluate("window.more.close()")
+        wait(host, "and is still a viewer", "!" + bar_has(PLAY))
         links = host.evaluate(f"fetch('/api/rooms/{room}').then(r => r.json()).then(r => r.links)")
         app.clipboard.write_text(f"{url}/#room={room}&invite={links['play']}")
         app.press("Join by link")
@@ -230,7 +247,7 @@ def story(args, play, url, https, root):
         app.shot(args.shots, "app-plays.png")
 
         # The app's connection goes: it comes back from the list, without asking.
-        app.quit()
+        app.process.kill()
         wait(host, "the app is gone", "window.__emuserver.room().seats.filter(Boolean).length === 1")
         app = App(args.app, paired(url, bob))
         app.until("the light is on", lambda: "LIVE 1" in app.labels(), 60)
@@ -239,6 +256,7 @@ def story(args, play, url, https, root):
         app.shot(args.shots, "app-returns.png")
         app.press(back)
         app.until("and is back", app.plays)
+        wait(host, "with the same controller", seated("Bob"))
         assert not host.evaluate(bar_has(PLAY))
         app.quit()
 
@@ -278,7 +296,12 @@ def story(args, play, url, https, root):
         app.shot(args.shots, "app-nag.png")
         app.bar_click(PLAY)
         wait(other, "the app's host lets the page in", PICTURE, 30)
-        assert other.evaluate("window.__emuserver.room().seats[1] === window.__emuserver.room().members.find(m => m.name === 'Cat').id")
+        assert other.evaluate(seated("Cat"))
+        other.reload()
+        ask(other, "LIVE 1")
+        ask(other, "Return")
+        wait(other, "a page that was loaded again returns", PICTURE, 30)
+        wait(other, "with its controller", seated("Cat"))
         app.quit()
         # The app is gone, and its room with it, when it did not come back in time.
         wait(other, "the room ends with its host", "!window.__emuserver.room()", 90)
