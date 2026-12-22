@@ -110,13 +110,20 @@ jobs:
           if-no-files-found: error
           retention-days: 7
       # The image that was started is the one that is published.
+      # Docker asks for each layer right after its upload, and ends the push with "unknown blob" where the
+      # registry does not show it yet. Another push goes on from the layers that are there.
       - name: Push the image
         if: github.event_name == 'push'
         env:
           TOKEN: ${{ github.token }}
         run: |
           docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<< "$TOKEN"
-          docker push "$IMAGE:$ARCH-$LABEL"
+          for pause in 10 20 40 60 0; do
+            docker push "$IMAGE:$ARCH-$LABEL" && exit
+            echo "::warning::The push ended early"
+            sleep "$pause"
+          done
+          exit 1
 
   # The pictures and the demo that emuforge.org has, from the package that is released.
   media:
