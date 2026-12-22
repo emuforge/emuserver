@@ -88,31 +88,32 @@ def main():
             print("     the browser decodes", ", ".join(watches))
 
             def pictures(seconds=3):
-                """The game's pictures that the app took in this time."""
+                """The pictures that the app and the browser decoded in this time, and the frames that the app got."""
                 seen = page.evaluate("window.__emuserver.streamed()?.counts?.decoded || 0")
-                before = (app.bar().get("stream") or {}).get("pictures", 0)
+                first = app.bar().get("stream") or {}
                 end = time.time() + seconds
                 while time.time() < end:
                     app.cmd(cmd="step_frames", frames=2)
                     time.sleep(0.03)
                 stream = app.bar().get("stream") or {}
                 seen = page.evaluate("window.__emuserver.streamed()?.counts?.decoded || 0") - seen
-                return stream.get("pictures", 0) - before, seen, stream
+                since = lambda what: stream.get(what, 0) - first.get(what, 0)
+                return since("pictures"), since("came"), seen, stream
 
             for encoder in ENCODERS:
                 run(game.send(json.dumps({"type": "stream", "id": "stream_encoder", "value": encoder})))
                 run(host.until(f"the room's stream is {encoder}", lambda p: p.room.get("encoder") == encoder))
                 time.sleep(1.5)
-                got, seen, stream = pictures()
+                got, came, seen, stream = pictures()
                 name = encoder.replace(".", "")
                 if args.shots:
                     app.shot(args.shots, f"app-{name}.png")
                     page.screenshot(path=str(pathlib.Path(args.shots, f"browser-{name}.png")))
                 if encoder in plays:
-                    # The server sends few pictures while the game's stands still: the browser had as many.
+                    # The server sends few frames while the game's picture stands still.
                     theirs = f"{seen} in the browser" if encoder in watches else "the browser has none"
-                    said(f"{encoder}: the app shows it ({got} pictures in 3 seconds, {theirs}; {stream.get('decoder')}, "
-                         f"{stream.get('decode_ms', 0):.2f} ms)", got > max(20, seen * 0.8), stream)
+                    said(f"{encoder}: the app shows it ({got} pictures of {came} frames in 3 seconds, {theirs}; {stream.get('decoder')}, "
+                         f"{stream.get('decode_ms', 0):.2f} ms)", got > 0 and got >= came - 2, stream)
                 else:
                     said(f"{encoder}: the app shows no picture of it", got == 0, stream)
                 if encoder in watches:
