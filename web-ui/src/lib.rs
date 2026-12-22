@@ -2138,7 +2138,10 @@ pub extern "C" fn ef_take_fullscreen() -> u32 {
 /// The browser has the page on the whole screen, or no longer.
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_fullscreen_changed(on: u32) {
-    with_state(|st| st.front.fullscreen_changed(on != 0));
+    with_state(|st| {
+        st.front.fullscreen_changed(on != 0);
+        st.bar.set_fullscreen(on != 0);
+    });
 }
 
 /// Delivers typed text while searching or editing fields in Settings.

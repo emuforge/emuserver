@@ -1894,6 +1894,12 @@ for (const [type, kind] of [["pointerdown", 0], ["pointermove", 1], ["pointerup"
     drawBar();
   }, true);
 }
+// Outside the window the pointer is over nothing of the bar.
+document.documentElement.addEventListener("pointerleave", (e) => {
+  if (!activeRoom || !ui || isPaused || e.pointerType === "touch") return;
+  ui.ef_bar_pointer(-1, -1, 1);
+  drawBar();
+});
 window.addEventListener("wheel", (e) => {
   if (!activeRoom || !ui || isPaused) return;
   const { dpr } = viewport();
@@ -2117,6 +2123,7 @@ function attachInputListeners() {
 
   document.addEventListener("fullscreenchange", () => {
     ui?.ef_fullscreen_changed(document.fullscreenElement ? 1 : 0);
+    drawBar();
   });
 
   window.addEventListener("keyup", (e) => {
@@ -2755,6 +2762,7 @@ function roomHeard(room, text) {
     room.people = msg.room.members.length;
     room.seats = msg.room.seats;
     room.members = msg.room.members;
+    room.speaker = msg.room.speaker ?? null;
   }
   if (msg.type === "chat") (room.chat ||= []).push(msg.text);
   if (msg.type === "waiting") {
@@ -3234,7 +3242,7 @@ window.__emuserver = {
       streamPlayer.port.postMessage({ type: "depth" });
       setTimeout(() => done(null), 500);
     }),
-  room: () => (activeRoom ? { id: activeRoom.id, generation: activeRoom.generation, host: activeRoom.isHost, chat: activeRoom.chat || [], seats: activeRoom.seats || [], members: activeRoom.members || [] } : null),
+  room: () => (activeRoom ? { id: activeRoom.id, generation: activeRoom.generation, host: activeRoom.isHost, chat: activeRoom.chat || [], seats: activeRoom.seats || [], members: activeRoom.members || [], speaker: activeRoom.speaker ?? null } : null),
   // The co-op bar's places, in CSS pixels.
   bar: () => {
     if (!ui) return [];

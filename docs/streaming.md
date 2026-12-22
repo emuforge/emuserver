@@ -85,13 +85,16 @@ the left:
   the one that plays, which is closed; everyone stays in the room and keeps their controllers.
 - **People**: who is in the room, who runs it, who plays and who watches, and the controllers each holds. Under it,
   **Menu** opens the game's own menu, for someone with a mouse.
-- The stream's **volume**, its sound off, the stream opened again, and the whole screen.
+- The stream's **volume**, its sound off, the stream opened again, and the whole screen for the game with its bar.
 - The **controllers** no one holds, for the host, who drags one onto someone's tile to give it to them, or back into the
   box to free it. Someone who comes to play is given the next free one. Your controllers drive the ones you hold, in
   order, so two pads on one device can hold two.
-- Your own tile and each other player's, with the controllers they hold. Someone whose browser or app cannot decode
-  the stream's encoder is tagged on their tile, and in the People list for a viewer, who has none: they have no
-  picture until the host chooses another encoder in the Streaming settings.
+- Your own tile and each other player's, with the controllers they hold. Point at your own tile, or tap it, for your
+  **microphone**, your **webcam** and the **settings** that choose the devices. On another's tile you turn their voice
+  or their webcam off, for yourself only. Who speaks has a green tile, and the handle under the bar is green too, also
+  while the bar is hidden. The host's **star** marks one tile as the speaker's, for everyone. Someone whose browser or
+  app cannot decode the stream's encoder is tagged on their tile, and in the People list for a viewer, who has none:
+  they have no picture until the host chooses another encoder in the Streaming settings.
 - The **invite card**, for the host: it turns over to the **Player Invite Link** and the **Viewer Invite Link**, which
   it copies. Hand each to whom it is for. Anyone with a link comes in from a browser, without a profile on the server,
   and chooses a name; someone signed in goes by their profile's name. The link says what one is in the room, even
@@ -101,7 +104,7 @@ the left:
 
 The **chat** is docked at the bar's right and grows when you write in it; a line can answer another. What is said
 while it is closed peeks over the game a moment, and who came, left or was given a controller is said in it. The handle
-at the bottom hides the bar. **F8**, or **Select and Up** on a controller, gives the controller the bar, and the game
+under it hides the bar. **F8**, or **Select and Up** on a controller, gives the controller the bar, and the game
 back. The host's saves are the game's, as when they play alone, and the
 menu's other pages are the host's: a guest's menu has their controls, the volume and **Leave Room**. The host's menu
 holds the game only while nobody else is in the room.
