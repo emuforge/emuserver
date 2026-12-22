@@ -2447,6 +2447,7 @@ async function initAudio(sampleRate) {
     gainNode.gain.value = Math.max(0, Math.min(1, Number(appSettings.volume) / 100));
     audioNode.connect(gainNode);
     gainNode.connect(audioCtx.destination);
+    roomMedia?.soundChanged();
     if (audioCtx.state === "suspended") await audioCtx.resume();
   } catch (e) {
     console.warn("there is no sound:", e);
@@ -2658,6 +2659,7 @@ function stopRoomMedia() {
 function createRoomMedia(socket) {
   stopRoomMedia();
   roomMedia = new RoomMedia(socket, {
+    game: () => audioCtx,
     cameras: document.getElementById("bar-cameras"),
     live(member, on) {
       ui?.ef_bar_live(member, on ? 1 : 0);
@@ -3133,6 +3135,7 @@ function exitGame(errText = "") {
     audioNode = null;
     gainNode = null;
     streamPlayer = null;
+    roomMedia?.soundChanged();
   }
   activeGame = null;
   activeStream = null;

@@ -125,7 +125,7 @@ A browser gives a page the devices only over HTTPS, or on the server's own compu
 | Safari 16.4 to 18 | not tried; a camera at most, as it has no sound codec for pages | not tried; cameras at most |
 
 A webcam is 240 by 180 at 30 frames a second in H.264, about 0.5 Mbps, and a voice Opus at 64 kbps, for each person who
-sends to each who receives. They pass through the server, which only hands them on.
+sends to each who receives. Of a microphone nothing is sent while its person is silent. They pass through the server, which only hands them on.
 
 The **chat** is docked at the bar's right and grows when you write in it; a line can answer another. What is said
 while it is closed peeks over the game a moment, and who came, left or was given a controller is said in it. The handle
@@ -159,9 +159,13 @@ holds the game only while nobody else is in the room.
 - `web/room-media-worker.js` has the room's socket and everything that a room's webcams and voices cost: encoding,
   decoding, and the levels that say who speaks. The page's thread sees only the room's texts. `web/room-media.js` is the
   page's side of it: the devices, a `<video>` for each camera, which lies under the bar's canvas where the bar leaves a
-  tile open (`RoomUi::set_live`), and a sound player with a jitter buffer for each voice (`web/audio-worklet.js`). The
+  tile open (`RoomUi::set_live`), and a sound player with a jitter buffer for each voice (`web/audio-worklet.js`), in the
+  AudioContext of the game's sound, as each context that runs costs as much as a voice. The
   frames reach the worker without passing the page where the browser can do so (Chromium, Safari); Firefox's page hands
   each over. No picture is read back from the GPU, and none draws the bar again.
+- A microphone's packets are of 20 ms. One is sent when it is clearly louder than the room is by itself, by the rule that
+  the app has too (`Gate` in the front end's `room_capture`), with the packet before it, so that a word has its
+  beginning, and those of 400 ms after it. The light is lit by a voice's first loud packet.
 - A webcam has a key frame every 2 seconds, and one as soon as someone comes in. Someone whose connection is behind
   misses frames of it, never of a voice first; the server then leaves the camera's later frames out up to its next key
   frame, as they need the lost one, so the picture stands still for a moment and is never garbage.

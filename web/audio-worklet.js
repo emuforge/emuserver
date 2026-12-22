@@ -89,6 +89,7 @@ class StreamAudio extends AudioWorkletProcessor {
     this.port.onmessage = (ev) => {
       const d = ev.data;
       if (d?.type === "pcmPort" && d.port) d.port.onmessage = (m) => receive(m.data);
+      else if (d?.type === "end") this.ended = true;
       else if (d?.type === "depth") {
         const ms = this.queue.reduce((t, b) => t + (b.length / this.channels / sampleRate) * 1000, 0);
         this.port.postMessage({ type: "depth", ms, target: this.target, underrunSamples: this.underrunSamples, dropped: this.droppedOldest });
@@ -145,6 +146,7 @@ class StreamAudio extends AudioWorkletProcessor {
   }
 
   process(_inputs, outputs) {
+    if (this.ended) return false;
     const output = outputs[0];
     if (!output || !output[0]) return true;
     const chans = output.length;
