@@ -134,7 +134,9 @@ impl Server {
         let mut server = Self { home, child, at: format!("127.0.0.1:{port}"), root: String::new() };
         wait("the server", || {
             assert!(server.child.try_wait().expect("its state").is_none(), "the server stopped");
-            TcpStream::connect(&server.at).is_ok()
+            // An answer, not a connection: a program that another test starts holds the port of
+            // `free_port` open for a moment.
+            ureq::get(format!("http://{}/api/auth/config", server.at)).call().is_ok()
         });
         server.root = std::fs::read_to_string(server.home.path().join("data/root_key")).expect("a key").trim().into();
         wait("its games", || {
