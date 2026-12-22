@@ -44,16 +44,19 @@ def find_colours(picture):
     is_green = lambda p: p[1] > p[0] + 30 and p[1] > p[2] + 30
     for y in range(picture.height - 60, picture.height // 2, -20):
         row = [picture.getpixel((x, y)) for x in range(picture.width)]
-        green = [x for x, p in enumerate(row) if is_green(p)]
-        if len(green) < 30 or not all(is_red(row[green[0] - at]) for at in (5, 15, 25)):
+        # The green beside the red: a browser's fake camera is green too.
+        start = next((x for x in range(30, len(row)) if is_green(row[x]) and is_red(row[x - 5]) and is_red(row[x - 25])), None)
+        if start is None:
             continue
-        quarter = green[-1] - green[0] + 1
-        column, top, bottom = green[0] + quarter // 2, y, y
+        quarter = next((at for at, p in enumerate(row[start:]) if not is_green(p)), 0)
+        if quarter < 30:
+            continue
+        column, top, bottom = start + quarter // 2, y, y
         while top > 0 and is_green(picture.getpixel((column, top - 1))):
             top -= 1
         while bottom < picture.height - 1 and is_green(picture.getpixel((column, bottom + 1))):
             bottom += 1
-        rect = (green[0] - quarter, top, quarter * 4, bottom - top + 1)
+        rect = (start - quarter, top, quarter * 4, bottom - top + 1)
         if colours(tile_of(picture, rect)):
             return rect
     return None
@@ -122,17 +125,24 @@ def main():
 
             wait(guest, "the page asks their name", "window.__emuserver.bar().some(h => h.name === 'NameJoin')")
             guest.keyboard.press("Enter")
-            wait(guest, "and shows the bar", "window.__emuserver.bar().some(h => h.name === 'CamToggle')")
+            wait(guest, "and shows the bar", "window.__emuserver.bar().some(h => h.name === 'SelfTile')")
 
             app_hits = lambda: {h["name"]: h["rect"] for h in app.cmd(cmd="bar")["ok"].get("hits", [])}
             page_hits = lambda: {h["name"]: h["rect"] for h in guest.evaluate("window.__emuserver.bar()")}
             middle = lambda r: (r[0] + r[2] / 2, r[1] + r[3] / 2)
 
-            def app_toggle(name):
+            def app_toggle(name, over="SelfTile"):
+                """Presses a button of the bar's, some of which show while their tile is pointed at."""
+                if over:
+                    x, y = middle(app_hits()[over])
+                    app.cmd(cmd="bar_pointer", what="move", x=x, y=y)
+                app.until(f"the app's bar has {name}", lambda: name in app_hits(), 5)
                 x, y = middle(app_hits()[name])
                 app.cmd(cmd="bar_click", x=x, y=y)
 
             def page_toggle(name):
+                guest.mouse.move(*middle(page_hits()["SelfTile"]))
+                app.until(f"the page's bar has {name}", lambda: name in page_hits(), 5)
                 guest.mouse.click(*middle(page_hits()[name]))
 
             def app_tile(member):
@@ -164,6 +174,27 @@ def main():
             assert lights(lambda: app_tile(guest_id), 10), "the app never lit up for the browser's sound"
             print("ok   the app lights up while the browser is heard")
 
+            app_toggle(f"MuteVoice({guest_id})", f"Tile({guest_id})")
+            assert not lights(lambda: app_tile(guest_id), 4), "the browser is muted in the app"
+            app_toggle(f"HideCam({guest_id})", f"Tile({guest_id})")
+            app.until("the app hides the browser's camera", lambda: greens(app_tile(guest_id)) < 0.05, 5)
+            app_toggle(f"HideCam({guest_id})", f"Tile({guest_id})")
+            app.until("and shows it again", lambda: greens(app_tile(guest_id)) > 0.3, 10)
+            app_toggle(f"MuteVoice({guest_id})", f"Tile({guest_id})")
+            assert lights(lambda: app_tile(guest_id), 10), "the browser is heard in the app again"
+
+            app_toggle("MediaSettings")
+            app_toggle("CamPick(2)", None)
+            other = lambda: colours(app_tile(host_id).transpose(Image.Transpose.FLIP_LEFT_RIGHT))
+            app_toggle("SettingsClose", None)
+            app.until("the app's other camera takes over while it runs", other, 10)
+            app.until("and is kept", lambda: "room_camera = second colours" in
+                      pathlib.Path(app_data.name, "settings.txt").read_text(), 5)
+            app_toggle("MediaSettings")
+            app_toggle("CamPick(1)", None)
+            app_toggle("SettingsClose", None)
+            app.until("and back", lambda: colours(app_tile(host_id)), 10)
+
             # A second browser, after the app's first key frame.
             late = browser.new_context(viewport={"width": 1280, "height": 800}).new_page()
             late.add_init_script("navigator.getGamepads = () => []")
@@ -174,7 +205,7 @@ def main():
             wait(late, "is asked their name", "window.__emuserver.bar().some(h => h.name === 'NameJoin')")
             late.keyboard.press("Enter")
 
-            late_sees = lambda: find_colours(Image.open(io.BytesIO(late.screenshot())))
+            late_sees = lambda: find_colours(Image.open(io.BytesIO(late.screenshot(path=str(shots / "late.png")))))
             app.until("and sees the app's camera", late_sees, 10)
             print(f"     {time.time() - start:.1f} s after the link was opened")
             late.context.close()

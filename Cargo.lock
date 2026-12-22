@@ -1023,6 +1023,7 @@ dependencies = [
  "forge-zip",
  "image-webp",
  "libc",
+ "libloading",
  "log",
  "md-5",
  "objc2 0.6.5",
