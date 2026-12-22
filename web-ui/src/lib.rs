@@ -1233,11 +1233,14 @@ fn bar_shows(st: &mut WebState) -> bool {
     st.front.home.in_game().room().is_some_and(|room| room.state.listed || room.state.members.len() > 1)
 }
 
-/// Whether any byte of two rows of the same length differs. (`==` compares them byte by byte in WebAssembly.)
+/// A row's pixels as numbers: WebAssembly goes through bytes one at a time.
+fn words(row: &[u8]) -> impl Iterator<Item = u32> {
+    row.chunks_exact(4).map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
+}
+
+/// Whether any pixel of two rows of the same length differs.
 fn differs(a: &[u8], b: &[u8]) -> bool {
-    let words = a.chunks_exact(4).zip(b.chunks_exact(4));
-    let word = |c: &[u8]| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]);
-    words.fold(0, |acc, (a, b)| acc | (word(a) ^ word(b))) != 0
+    words(a).zip(words(b)).fold(0, |acc, (a, b)| acc | (a ^ b)) != 0
 }
 
 /// Draws the room's UI at the window's size and the page's pixel ratio when it changed, and gives how many
@@ -1289,7 +1292,7 @@ pub extern "C" fn ef_bar_draw(width: u32, height: u32, scale: f32) -> usize {
             }
         }
         let first = (pixels.chunks_exact(stride))
-            .position(|row| row.iter().fold(0, |acc, b| acc | b) != 0)
+            .position(|row| words(row).fold(0, |acc, word| acc | word) != 0)
             .unwrap_or(rows);
         st.bar_now = (pixels, first);
         let (now, before) = (&st.bar_now.0, &st.bar_before.0);
