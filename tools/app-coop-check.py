@@ -11,6 +11,7 @@ tools/stream-check.py otherwise; the folder of games needs two games of a system
 
 import argparse
 import json
+import os
 import pathlib
 import queue
 import shutil
@@ -30,7 +31,9 @@ class App:
     """The native app, driven over its agent interface."""
 
     def __init__(self, exe, data, *options):
-        self.process = subprocess.Popen([exe, "--data-dir", data, "--agent", *options], stdin=subprocess.PIPE,
+        # The cores keep their saves in folders of their own, which --data-dir does not move.
+        env = dict(os.environ, **{f"XDG_{kind}_HOME": f"{data}/xdg-{kind.lower()}" for kind in ("DATA", "CONFIG", "CACHE")})
+        self.process = subprocess.Popen([exe, "--data-dir", data, "--agent", *options], env=env, stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=open(f"{data}/stderr.log", "w"),
                                         text=True, bufsize=1)
         self.lines = queue.Queue()
