@@ -13,7 +13,7 @@ use forge_app::control::{Control, Target, answer};
 use forge_app::library::settings_by_name;
 use forge_app::screen::{DmabufPicture, Screen, ScreenHost};
 use forge_app::session::{ResetHow, Session};
-use forge_app::standalone::{Input, PLAYERS, Pace, Pointer, Waker};
+use forge_app::standalone::{Button, Input, PLAYERS, Pace, Pointer, Waker};
 use forge_app::stream::{self, Scale, Sizing, View};
 use forge_c::host::Found;
 use parking_lot::Mutex;
@@ -33,6 +33,9 @@ pub enum SessionCommand {
     Input {
         player: usize,
         input: Input,
+        /// How far the gamepad's triggers are pressed, from a player that does not know the core's
+        /// analog buttons.
+        triggers: Option<[u8; 2]>,
     },
     Pointer(Pointer),
     Keys(u128),
@@ -233,6 +236,23 @@ impl StreamScreenHost {
             true,
             Damage::None,
         );
+    }
+}
+
+/// How far the core's analog buttons are pressed, where the player did not say: a trigger as far as
+/// the gamepad's, and any other button that is held, all the way.
+fn press(input: &mut Input, triggers: Option<[u8; 2]>, analog: &[usize], buttons: &[Button]) {
+    for (far, &at) in input.pressure.iter_mut().zip(analog) {
+        if let Some([left, right]) = triggers {
+            *far = match buttons.get(at).map(|button| button.pad) {
+                Some("l2") => left,
+                Some("r2") => right,
+                _ => 0,
+            };
+        }
+        if *far == 0 && input.buttons >> at & 1 != 0 {
+            *far = u8::MAX;
+        }
     }
 }
 
@@ -619,8 +639,10 @@ pub fn run_session(
         // Drain pending commands from game WebSocket.
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
-                SessionCommand::Input { player, input } => {
+                SessionCommand::Input { player, mut input, triggers } => {
                     if player < PLAYERS {
+                        let buttons = session.emulator().buttons;
+                        press(&mut input, triggers, session.console_ref().analog(), buttons);
                         inputs[player] = input;
                     }
                 }
@@ -927,4 +949,33 @@ pub fn run_session(
         encoder,
         elapsed: started.elapsed(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BUTTONS: [Button; 4] = [
+        Button { name: "a", pad: "south" },
+        Button { name: "b", pad: "east" },
+        Button { name: "brake", pad: "l2" },
+        Button { name: "gas", pad: "r2" },
+    ];
+
+    fn pressed(buttons: u32, pressure: &[u8], triggers: Option<[u8; 2]>, analog: &[usize]) -> [u8; 4] {
+        let mut input = Input { buttons, ..Input::default() };
+        input.pressure[..pressure.len()].copy_from_slice(pressure);
+        press(&mut input, triggers, analog, &BUTTONS);
+        input.pressure[..4].try_into().unwrap()
+    }
+
+    #[test]
+    fn a_player_that_does_not_know_the_core_still_presses_its_analog_buttons() {
+        let all = &[0, 1, 2, 3][..];
+        assert_eq!(pressed(0b0001, &[], None, all), [255, 0, 0, 0], "a button that is held");
+        assert_eq!(pressed(0b0001, &[], Some([0, 64]), all), [255, 0, 0, 64], "a trigger, a little");
+        assert_eq!(pressed(0b1000, &[], Some([0, 0]), all), [0, 0, 0, 255], "a key for a trigger");
+        assert_eq!(pressed(0b0011, &[], Some([9, 0]), &[2, 3]), [9, 0, 0, 0], "a game with pedals");
+        assert_eq!(pressed(0b0001, &[200, 0, 30, 0], None, all), [200, 0, 30, 0], "one that knows");
+    }
 }

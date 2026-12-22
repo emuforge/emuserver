@@ -354,6 +354,7 @@ async fn handle_game_socket(state: GameWsState, socket: WebSocket) {
                 buttons,
                 axes,
                 pressure,
+                triggers,
             } => {
                 let mut p = [0u8; ANALOG];
                 let copy = pressure.len().min(ANALOG);
@@ -362,6 +363,7 @@ async fn handle_game_socket(state: GameWsState, socket: WebSocket) {
                     .cmd_tx
                     .try_send(SessionCommand::Input {
                         player,
+                        triggers,
                         input: Input {
                             buttons,
                             axes,

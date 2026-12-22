@@ -1609,9 +1609,9 @@ impl Drop for Knocking {
 fn admit(state: &RoomState, member: &Member, message: ToGame) -> Option<ToGame> {
     let host = member.role == Role::Host;
     match message {
-        ToGame::Input { player, buttons, axes, pressure } => {
+        ToGame::Input { player, buttons, axes, pressure, triggers } => {
             let port = state.port_of(member.id, player)?;
-            Some(ToGame::Input { player: port, buttons, axes, pressure })
+            Some(ToGame::Input { player: port, buttons, axes, pressure, triggers })
         }
         ToGame::Pointer { .. } | ToGame::Keys { .. } => {
             (host || !state.seats_of(member.id).is_empty()).then_some(message)
