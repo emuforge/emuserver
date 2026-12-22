@@ -469,6 +469,9 @@ impl Room {
                 *seat = None;
             }
         }
+        if inner.state.speaker == Some(id) {
+            inner.state.speaker = None;
+        }
         Self::changed(&mut inner);
         Self::notice(&inner, format!("{} has left the room.", person.member.name));
         if !freed.is_empty() {
@@ -591,6 +594,13 @@ impl Room {
                     Self::notice(&inner, format!("{name} was unassigned from Gamepad {}.", seat + 1));
                 }
             }
+            ToRoom::Speaker { member } => {
+                if member.is_some_and(|m| inner.state.member(m).is_none()) || inner.state.speaker == member {
+                    return None;
+                }
+                inner.state.speaker = member;
+                Self::changed(&mut inner);
+            }
             ToRoom::Kick { member } => {
                 if member == id {
                     return None;
@@ -709,6 +719,7 @@ impl Rooms {
             },
             listed,
             encoder: Some(host.encoder().to_owned()),
+            speaker: None,
             ..RoomState::default()
         };
         let room = Arc::new(Room {

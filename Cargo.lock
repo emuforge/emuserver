@@ -1023,6 +1023,7 @@ dependencies = [
  "image-webp",
  "log",
  "md-5",
+ "opus",
  "png 0.18.1",
  "resvg",
  "rusqlite",
