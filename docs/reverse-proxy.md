@@ -58,6 +58,15 @@ docker compose exec emuserver cat /config/root_key
 
 Open `https://games.example.com`, paste the key, and you are in. Caddy gets the certificate by itself and renews it.
 
+**Caddy signs nobody in here.** It brings HTTPS and passes everything on, and emuserver asks who somebody is. The root key
+is yours, the admin's. For everybody else, choose one:
+
+- **Keys:** make a profile for each person in the settings, and a key for each of their devices ([People and
+  devices](people.md)). Nothing more to set up.
+- **Accounts with passwords:** an account provider beside Caddy, such as Authelia
+  ([the whole setup](signin.md#authelia-step-by-step)).
+- **Only an invite link,** for a friend who joins one game ([below](#invite-a-friend)).
+
 ## The two settings
 
 | Setting | What to write | What goes wrong without it |
