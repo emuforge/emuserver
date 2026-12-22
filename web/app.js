@@ -2724,7 +2724,7 @@ function roomHeard(room, text) {
     }
     if (msg.type !== "welcome") return;
     room.asks = false;
-    tellRooms({ left: true });
+    tellRooms({ left: {} });
     openGameOfRoom(room.req);
   }
   if (ui) {

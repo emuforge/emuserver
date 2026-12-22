@@ -641,7 +641,8 @@ enum RoomsTold {
     Line(frontend::live_rooms::Line),
     Waiting(String),
     Said(String),
-    Left(bool),
+    /// They are in it.
+    Left {},
 }
 
 /// Tells the screen of the live rooms what the page heard, as JSON.
@@ -662,7 +663,7 @@ pub extern "C" fn ef_rooms_tell(ptr: *const u8, len: usize) {
                 home.rooms.told(Some(Asking::Said(says)));
                 true
             }
-            RoomsTold::Left(_) => {
+            RoomsTold::Left {} => {
                 home.rooms.left();
                 true
             }
