@@ -977,6 +977,7 @@ name = "forge-stream"
 version = "0.1.0"
 dependencies = [
  "libloading",
+ "ndk",
  "openh264",
  "opus",
  "serde",
