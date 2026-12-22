@@ -6,14 +6,21 @@
 //! only when ([`Check::believed`]):
 //!
 //! - the connection comes from an address in `EMUSERVER_TRUSTED_PROXIES`, and
-//! - **the check passes**: the server asks its own public address for [`CHECK_PATH`] with each of
-//!   the sign-in headers set to [`FORGED`], once with no cookies and once with the cookies of a
-//!   request it is about to believe, which carry the proxy's own sign-in. A proxy that sets the
+//! - **the check passes**: the server asks for [`CHECK_PATHS`] at its public address
+//!   (`EMUSERVER_PUBLIC_URL`), and at each trusted proxy's own address under the public name, with
+//!   each of the sign-in headers set to [`FORGED`], once with no cookies and once with the cookies
+//!   of a request it is about to believe, which carry the proxy's own sign-in. A proxy that sets the
 //!   headers answers with its sign-in page or a refusal, or passes the request on with its own
 //!   values in place of the made-up ones (`guarded`). A made-up value that arrives means the proxy
 //!   leaves that header to the visitor (`open`), and then no header signs anybody in. A server that
-//!   cannot reach its own address finds `unreachable`, which signs nobody in either, unless
+//!   reaches its proxy at none of these finds `unreachable`, which signs nobody in either, unless
 //!   `EMUSERVER_PROXY_AUTH_UNCHECKED=true`.
+//!
+//! The public address is the setting's alone: a request says any `Host`, and one that names a
+//! server of the visitor's would have the check, and the cookies with it, go there. The proxy's own
+//! address is asked for a server that cannot reach its public one from inside (a router without
+//! loopback, a name that only the outside knows, a certificate of its own); its certificate is not
+//! checked, as the admin named the address.
 //!
 //! The page sends the same made-up headers from the browser of everybody the proxy signs in, and a
 //! made-up value that arrives that way holds the headers off for [`FORGED_HOLD`]. A `guarded` result
@@ -23,18 +30,24 @@
 //! This follows SealSkin's `proxy_auth` (MPL-2.0, the Selkies project), which works the same way.
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::http::HeaderMap;
 use serde::Serialize;
 use serde_json::{Value, json};
+use ureq::unversioned::resolver::{ResolvedSocketAddrs, Resolver};
+use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 
 use crate::net::{self, Proxies};
 use crate::signin::Settings;
 
-/// What the check asks for, which [`answer`] answers.
+/// What the page asks for the check.
 pub const CHECK_PATH: &str = "/api/auth/proxy";
+/// What the check asks for, which [`answer`] answers: the second is among the rooms' addresses,
+/// which a proxy may let past its sign-in for guests.
+pub const CHECK_PATHS: [&str; 2] = [CHECK_PATH, "/api/rooms/proxy-check"];
 /// What says that an answer is this server's.
 pub const MARK: &str = "emuserver-proxy-check";
 /// The made-up value of the sign-in headers. No person or group has this name.
@@ -77,7 +90,52 @@ struct Kept {
 /// The check and what it found last.
 #[derive(Default)]
 pub struct Check {
+    /// `EMUSERVER_PUBLIC_URL`, or nothing.
+    public: String,
     kept: Mutex<Kept>,
+}
+
+/// Somewhere to ask: the public address, or that name at an address of a proxy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Target {
+    url: String,
+    at: Option<SocketAddr>,
+}
+
+/// Where to ask for a public address: there, and at each trusted proxy that is named by its one
+/// address, and at the one that sent the request, on the public port and on the usual one.
+fn targets(public: &str, proxies: &Proxies, headers: &HeaderMap) -> Vec<Target> {
+    let public = public.trim_end_matches('/');
+    let mut all = vec![Target { url: public.to_owned(), at: None }];
+    let Ok(uri) = public.parse::<axum::http::Uri>() else { return all };
+    let usual = if uri.scheme_str() == Some("https") { 443 } else { 80 };
+    let ports = [uri.port_u16().unwrap_or(usual), usual];
+    for address in proxies.single().chain(net::peer(headers).filter(|p| proxies.trusts(*p))) {
+        for port in ports {
+            let one = Target { url: public.to_owned(), at: Some(SocketAddr::new(address, port)) };
+            if !all.contains(&one) {
+                all.push(one);
+            }
+        }
+    }
+    all
+}
+
+/// A name that is looked up nowhere: the address is known.
+#[derive(Debug)]
+struct At(SocketAddr);
+
+impl Resolver for At {
+    fn resolve(
+        &self,
+        _: &axum::http::Uri,
+        _: &ureq::config::Config,
+        _: NextTimeout,
+    ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        let mut all = self.empty();
+        all.push(self.0);
+        Ok(all)
+    }
 }
 
 /// The names of the headers that sign people in.
@@ -127,42 +185,49 @@ pub fn answer(check: &Check, settings: &Settings, proxies: &Proxies, headers: &H
     json!({ "emuserver": MARK, "headers": wanted, "forged": forged, "trusted": trusted })
 }
 
-/// What an answer to the check says: the proxy signed the request in or refused it (`None`), or the
-/// request came through with the headers that arrived made up.
-fn read(status: u16, body: &str) -> Option<Vec<String>> {
-    if !(200..300).contains(&status) {
-        return None;
-    }
-    let value: Value = serde_json::from_str(body).ok()?;
-    if value.get("emuserver").and_then(Value::as_str) != Some(MARK) {
-        // Another page, such as the provider's sign-in page served as 200.
-        return None;
-    }
-    Some(
-        value
-            .get("forged")
-            .and_then(Value::as_array)
-            .map(|all| {
-                all.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default(),
-    )
+/// What an answer to the check says.
+#[derive(Debug, PartialEq, Eq)]
+enum Said {
+    /// The proxy signed the request in or refused it, or passed it on without the made-up values.
+    Guarded,
+    /// These headers arrived made up.
+    Open(Vec<String>),
+    /// It arrived, but not from a trusted proxy.
+    Around,
 }
 
-/// Asks the server's own public address with made-up sign-in headers, and the cookies given.
-fn probe(url: &str, names: &[String], cookies: &str) -> Result<Option<Vec<String>>, String> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(8)))
+fn read(status: u16, body: &str) -> Said {
+    let value: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    if !(200..300).contains(&status) || value.get("emuserver").and_then(Value::as_str) != Some(MARK) {
+        // Another page, such as the provider's sign-in page served as 200.
+        return Said::Guarded;
+    }
+    if value.get("trusted").and_then(Value::as_bool) != Some(true) {
+        return Said::Around;
+    }
+    let forged: Vec<String> = value
+        .get("forged")
+        .and_then(Value::as_array)
+        .map(|all| all.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+        .unwrap_or_default();
+    if forged.is_empty() { Said::Guarded } else { Said::Open(forged) }
+}
+
+/// Asks somewhere with made-up sign-in headers, and the cookies given.
+fn probe(target: &Target, path: &str, names: &[String], cookies: &str) -> Result<Said, String> {
+    let limit = Duration::from_secs(if target.at.is_some() { 3 } else { 8 });
+    let config = ureq::Agent::config_builder()
+        .timeout_global(Some(limit))
         .max_redirects(0)
         .http_status_as_error(false)
-        .build()
-        .into();
-    let mut request = agent
-        .get(format!("{}{CHECK_PATH}", url.trim_end_matches('/')))
-        .header("cache-control", "no-store");
+        .tls_config(ureq::tls::TlsConfig::builder().disable_verification(target.at.is_some()).build())
+        .proxy(None)
+        .build();
+    let agent = match target.at {
+        Some(at) => ureq::Agent::with_parts(config, DefaultConnector::default(), At(at)),
+        None => config.into(),
+    };
+    let mut request = agent.get(format!("{}{path}", target.url)).header("cache-control", "no-store");
     for name in names {
         request = request.header(name.as_str(), FORGED);
     }
@@ -180,55 +245,67 @@ fn probe(url: &str, names: &[String], cookies: &str) -> Result<Option<Vec<String
     Ok(read(status, &body))
 }
 
-/// The whole check: without cookies, then with those given.
-pub fn run(url: &str, names: &[String], cookies: &str) -> Outcome {
-    let outcome = |state, detail: String| Outcome {
-        state,
-        detail,
-        at: now_secs(),
-    };
-    if url.is_empty() {
-        return outcome(
-            "unreachable",
-            "The server does not know its public address: set EMUSERVER_PUBLIC_URL".into(),
-        );
-    }
-    let mut asked = vec![""];
-    if !cookies.is_empty() {
-        asked.push(cookies);
-    }
-    for cookies in asked {
-        match probe(url, names, cookies) {
-            Err(e) => {
-                return outcome(
-                    "unreachable",
-                    format!("{url}{CHECK_PATH} could not be reached from the server: {e}"),
-                );
+/// The whole check: everywhere it can be asked, without cookies and then with those given. One
+/// answer that a made-up value came through is enough for `open`, and `guarded` needs one that it
+/// did not.
+fn run(targets: &[Target], names: &[String], cookies: &str) -> Outcome {
+    let outcome = |state, detail: String| Outcome { state, detail, at: now_secs() };
+    let mut why = String::new();
+    let mut guarded = false;
+    'asked: for target in targets {
+        for cookies in [Some(""), Some(cookies).filter(|c| !c.is_empty())].into_iter().flatten() {
+            for path in CHECK_PATHS {
+                match probe(target, path, names, cookies) {
+                    Err(e) => {
+                        if why.is_empty() {
+                            why = format!("{} could not be reached from the server: {e}", target.url);
+                        }
+                        continue 'asked;
+                    }
+                    Ok(Said::Around) => {
+                        why = format!(
+                            "{} does not lead through a proxy in EMUSERVER_TRUSTED_PROXIES",
+                            target.url
+                        );
+                        continue 'asked;
+                    }
+                    Ok(Said::Open(forged)) => {
+                        let with = if cookies.is_empty() { "with no sign-in" } else { "for a signed-in browser" };
+                        return outcome(
+                            "open",
+                            format!(
+                                "The proxy passes {} on as a visitor sent it ({with}, at {path}): it does not set it there",
+                                forged.join(", ")
+                            ),
+                        );
+                    }
+                    Ok(Said::Guarded) => {}
+                }
             }
-            Ok(Some(forged)) if !forged.is_empty() => {
-                let with = if cookies.is_empty() {
-                    "with no sign-in"
-                } else {
-                    "for a signed-in browser"
-                };
-                return outcome(
-                    "open",
-                    format!(
-                        "The proxy passes {} on as a visitor sent it ({with}): it does not set it for this site",
-                        forged.join(", ")
-                    ),
-                );
-            }
-            Ok(_) => {}
         }
+        guarded = true;
     }
-    outcome(
-        "guarded",
-        "The proxy sets the sign-in headers itself".into(),
-    )
+    if guarded {
+        outcome("guarded", "The proxy sets the sign-in headers itself".into())
+    } else {
+        outcome("unreachable", why)
+    }
+}
+
+fn unset() -> Outcome {
+    Outcome {
+        state: "unreachable",
+        detail: "Set EMUSERVER_PUBLIC_URL to the address that browsers open".into(),
+        at: now_secs(),
+    }
 }
 
 impl Check {
+    /// A check of the proxy in front of `public`, the server's public address.
+    pub fn new(public: Option<String>) -> Self {
+        Self { public: public.unwrap_or_default(), ..Self::default() }
+    }
+
     fn lock(&self) -> MutexGuard<'_, Kept> {
         self.kept.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -246,7 +323,7 @@ impl Check {
             "enabled": settings.proxy_enabled(),
             "trusted_proxies": proxies.text(),
             "unchecked": settings.proxy_auth_unchecked,
-            "result": kept.result,
+            "result": if self.public.is_empty() { Some(unset()) } else { kept.result.clone() },
             "forged_from_browser": forged,
         })
     }
@@ -265,8 +342,10 @@ impl Check {
         if settings.proxy_auth_unchecked {
             return true;
         }
-        let url = net::public_url(proxies, headers);
-        let key = key_of(settings, &url);
+        if self.public.is_empty() {
+            return false;
+        }
+        let key = key_of(settings, &self.public);
         let cookies = headers
             .get("cookie")
             .and_then(|v| v.to_str().ok())
@@ -296,7 +375,7 @@ impl Check {
             drop(kept);
             self.start(
                 settings,
-                url,
+                targets(&self.public, proxies, headers),
                 if cookies_due { cookies } else { String::new() },
             );
             return guarded;
@@ -304,12 +383,12 @@ impl Check {
         guarded
     }
 
-    fn start(self: &Arc<Self>, settings: &Settings, url: String, cookies: String) {
+    fn start(self: &Arc<Self>, settings: &Settings, targets: Vec<Target>, cookies: String) {
         let check = Arc::clone(self);
         let names = names(settings);
-        let key = key_of(settings, &url);
+        let key = key_of(settings, &self.public);
         let work = move || {
-            let outcome = run(&url, &names, &cookies);
+            let outcome = run(&targets, &names, &cookies);
             check.keep(&key, outcome, !cookies.is_empty());
         };
         match tokio::runtime::Handle::try_current() {
@@ -364,8 +443,10 @@ impl Check {
         if !settings.proxy_enabled() {
             return json!({ "state": "off", "detail": "No header signs people in" });
         }
-        let url = net::public_url(proxies, headers);
-        let key = key_of(settings, &url);
+        if self.public.is_empty() {
+            return json!(unset());
+        }
+        let key = key_of(settings, &self.public);
         {
             let kept = self.lock();
             if !fresh
@@ -389,8 +470,8 @@ impl Check {
             .unwrap_or_default()
             .to_owned();
         let names = names(settings);
-        let asked = url.clone();
-        let outcome = tokio::task::spawn_blocking(move || run(&asked, &names, &cookies))
+        let targets = targets(&self.public, proxies, headers);
+        let outcome = tokio::task::spawn_blocking(move || run(&targets, &names, &cookies))
             .await
             .unwrap_or_else(|e| Outcome {
                 state: "unreachable",
@@ -470,6 +551,11 @@ mod tests {
                     json!({ "emuserver": MARK, "forged": names, "trusted": true }).to_string()
                 };
                 let (status, body) = match mode {
+                    "around" => (
+                        "200 OK",
+                        json!({ "emuserver": MARK, "forged": ["Remote-User"], "trusted": false }).to_string(),
+                    ),
+                    "rooms_pass" if text.starts_with("get /api/rooms/") => ("200 OK", forged(&["Remote-User"])),
                     "passes_on" => ("200 OK", forged(&["Remote-User", "Remote-Groups"])),
                     "drops" => ("200 OK", forged(&[])),
                     "cookie" if text.contains("\r\ncookie: authelia_session=valid") => {
@@ -500,29 +586,59 @@ mod tests {
         vec!["Remote-User".into(), "Remote-Groups".into()]
     }
 
+    /// The check at one public address, with no proxy known by its own.
+    fn check_at(url: &str, cookies: &str) -> Outcome {
+        run(&[Target { url: url.into(), at: None }], &names(), cookies)
+    }
+
     #[test]
     fn the_check_finds_how_the_proxy_is_set_up() {
-        assert_eq!(run(&entrance("signs_in"), &names(), "").state, "guarded");
-        assert_eq!(run(&entrance("drops"), &names(), "").state, "guarded");
-        let open = run(&entrance("passes_on"), &names(), "");
+        assert_eq!(check_at(&entrance("signs_in"), "").state, "guarded");
+        assert_eq!(check_at(&entrance("drops"), "").state, "guarded");
+        let open = check_at(&entrance("passes_on"), "");
         assert_eq!(open.state, "open");
         assert!(open.detail.contains("Remote-User, Remote-Groups"));
+        let rooms = check_at(&entrance("rooms_pass"), "");
+        assert_eq!(rooms.state, "open", "a path that is let past the sign-in with the headers on it");
+        assert!(rooms.detail.contains("/api/rooms/"), "{}", rooms.detail);
         let cookie = entrance("cookie");
-        assert_eq!(run(&cookie, &names(), "").state, "guarded");
+        assert_eq!(check_at(&cookie, "").state, "guarded");
         assert_eq!(
-            run(&cookie, &names(), "authelia_session=valid").state,
+            check_at(&cookie, "authelia_session=valid").state,
             "open",
             "the groups header of a signed-in visitor"
         );
-        assert_eq!(run("http://127.0.0.1:1", &names(), "").state, "unreachable");
-        assert_eq!(run("", &names(), "").state, "unreachable");
+        assert_eq!(check_at("http://127.0.0.1:1", "").state, "unreachable");
+        let around = check_at(&entrance("around"), "");
+        assert_eq!(around.state, "unreachable");
+        assert!(around.detail.contains("EMUSERVER_TRUSTED_PROXIES"), "{}", around.detail);
     }
 
-    fn from(peer: &str, url: &str, more: &[(&'static str, &str)]) -> HeaderMap {
+    #[test]
+    fn a_proxy_is_asked_at_its_own_address_where_the_public_one_does_not_lead_to_it() {
+        let ask = |mode| {
+            let port = entrance(mode).rsplit(':').next().unwrap().parse::<u16>().unwrap();
+            // A name that nothing looks up.
+            let public = format!("http://games.invalid:{port}");
+            let (proxies, _) = Proxies::parse("127.0.0.1");
+            run(&targets(&public, &proxies, &HeaderMap::new()), &names(), "")
+        };
+        assert_eq!(ask("signs_in").state, "guarded");
+        assert_eq!(ask("passes_on").state, "open");
+        let (proxies, _) = Proxies::parse("10.0.0.5, 172.16.0.0/12");
+        let mut headers = HeaderMap::new();
+        headers.insert(net::PEER_HEADER, HeaderValue::from_static("172.17.0.4"));
+        let at = |text: &str| Some(text.parse().unwrap());
+        assert_eq!(
+            targets("https://g.example:4443/", &proxies, &headers).iter().map(|t| t.at).collect::<Vec<_>>(),
+            [None, at("10.0.0.5:4443"), at("10.0.0.5:443"), at("172.17.0.4:4443"), at("172.17.0.4:443")]
+        );
+    }
+
+    fn from(peer: &str, more: &[(&'static str, &str)]) -> HeaderMap {
         let mut headers = HeaderMap::new();
         headers.insert(net::PEER_HEADER, HeaderValue::from_str(peer).unwrap());
-        let host = url.trim_start_matches("http://");
-        headers.insert("x-forwarded-host", HeaderValue::from_str(host).unwrap());
+        headers.insert("host", HeaderValue::from_static("evil.example"));
         for (name, value) in more {
             headers.insert(*name, HeaderValue::from_str(value).unwrap());
         }
@@ -533,11 +649,9 @@ mod tests {
     async fn the_headers_count_only_from_a_trusted_proxy_that_the_check_found_guarded() {
         let (proxies, _) = Proxies::parse("127.0.0.1");
         let settings = settings();
-        let check = Arc::new(Check::default());
-        let guarded = entrance("signs_in");
+        let check = Arc::new(Check::new(Some(entrance("signs_in"))));
         let request = from(
             "127.0.0.1",
-            &guarded,
             &[
                 ("remote-user", "alice"),
                 ("remote-groups", "admins|players"),
@@ -556,7 +670,7 @@ mod tests {
             named(&settings, &request),
             Some(("alice".into(), vec!["admins".into(), "players".into()]))
         );
-        let stranger = from("203.0.113.9", &guarded, &[("remote-user", "alice")]);
+        let stranger = from("203.0.113.9", &[("remote-user", "alice")]);
         assert!(
             !check.believed(&settings, &proxies, &stranger),
             "an address that is no proxy"
@@ -566,7 +680,7 @@ mod tests {
             &check,
             &settings,
             &proxies,
-            &from("127.0.0.1", &guarded, &[("remote-groups", FORGED)]),
+            &from("127.0.0.1", &[("remote-groups", FORGED)]),
         );
         assert!(!check.believed(&settings, &proxies, &request));
         assert_eq!(
@@ -578,8 +692,8 @@ mod tests {
             "Test finds it guarded again"
         );
 
-        let open = entrance("passes_on");
-        let through_open = from("127.0.0.1", &open, &[("remote-user", "alice")]);
+        let check = Arc::new(Check::new(Some(entrance("passes_on"))));
+        let through_open = from("127.0.0.1", &[("remote-user", "alice")]);
         assert_eq!(
             check
                 .settle(&settings, &proxies, &through_open, false)
@@ -595,6 +709,11 @@ mod tests {
             check.believed(&unchecked, &proxies, &through_open),
             "unchecked takes the proxy's word"
         );
+
+        // Without the setting, the address that a request names is not asked.
+        let unset = Arc::new(Check::new(None));
+        assert_eq!(unset.settle(&settings, &proxies, &request, true).await["state"], "unreachable");
+        assert!(!unset.believed(&settings, &proxies, &request));
     }
 
     #[test]
@@ -608,14 +727,14 @@ mod tests {
         assert_eq!(said["forged"], json!(["Remote-User"]));
         assert_eq!(said["trusted"], true);
         assert_eq!(named(&settings(), &headers), None);
-        assert_eq!(read(302, ""), None);
-        assert_eq!(read(200, "<html>sign in</html>"), None);
+        assert_eq!(read(302, ""), Said::Guarded);
+        assert_eq!(read(200, "<html>sign in</html>"), Said::Guarded);
         assert_eq!(
             read(
                 200,
-                &json!({ "emuserver": MARK, "forged": ["X"] }).to_string()
+                &json!({ "emuserver": MARK, "forged": ["X"], "trusted": true }).to_string()
             ),
-            Some(vec!["X".into()])
+            Said::Open(vec!["X".into()])
         );
     }
 }

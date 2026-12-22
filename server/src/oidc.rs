@@ -52,6 +52,9 @@ pub struct Discovery {
     pub userinfo_endpoint: String,
     pub end_session_endpoint: String,
     pub scopes_supported: Vec<String>,
+    /// The client's secret goes into the form of the token request, for a provider that says it
+    /// takes it there and not in a header.
+    pub secret_in_form: bool,
 }
 
 struct Cached {
@@ -75,8 +78,8 @@ struct Flow {
 pub struct Person {
     /// The provider's name for them, from the setting's claim.
     pub name: String,
-    /// The provider's `sub`, which is the same for one account whatever its name.
-    pub subject: String,
+    /// The provider's account, the same whatever its name ([`crate::signin::account()`]).
+    pub account: String,
     pub groups: Vec<String>,
 }
 
@@ -91,14 +94,33 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
+/// What a provider is asked with. Its certificate is checked against the roots that browsers trust,
+/// or against `ca`, a file of certificates (PEM) of a provider with one of its own.
+fn agent(ca: &str) -> Result<ureq::Agent, String> {
+    use ureq::tls::{PemItem, RootCerts, TlsConfig, parse_pem};
+    let mut tls = TlsConfig::builder();
+    if !ca.is_empty() {
+        let failed = |e: String| format!("EMUSERVER_OIDC_CA_FILE, {ca}: {e}");
+        let text = std::fs::read(ca).map_err(|e| failed(e.to_string()))?;
+        let certificates: Vec<_> = parse_pem(&text)
+            .filter_map(|item| match item {
+                Ok(PemItem::Certificate(certificate)) => Some(certificate),
+                _ => None,
+            })
+            .collect();
+        if certificates.is_empty() {
+            return Err(failed("there is no certificate in it".into()));
+        }
+        tls = tls.root_certs(RootCerts::new_with_certs(&certificates));
+    }
+    Ok(ureq::Agent::config_builder()
+        .tls_config(tls.build())
         .timeout_global(Some(Duration::from_secs(10)))
         .max_redirects(0)
         .http_status_as_error(false)
         .user_agent(concat!("emuserver/", env!("CARGO_PKG_VERSION")))
         .build()
-        .into()
+        .into())
 }
 
 /// Reads a JSON answer of at most a megabyte.
@@ -117,8 +139,8 @@ fn read_json(mut answer: ureq::http::Response<ureq::Body>, what: &str) -> Result
     serde_json::from_str(&text).map_err(|e| format!("{what} is not JSON: {e}"))
 }
 
-fn get_json(url: &str, bearer: Option<&str>, what: &str) -> Result<Value, String> {
-    let mut request = agent().get(url).header("accept", "application/json");
+fn get_json(ca: &str, url: &str, bearer: Option<&str>, what: &str) -> Result<Value, String> {
+    let mut request = agent(ca)?.get(url).header("accept", "application/json");
     if let Some(token) = bearer {
         request = request.header("authorization", &format!("Bearer {token}"));
     }
@@ -171,13 +193,21 @@ fn text_of(doc: &Map<String, Value>, name: &str) -> String {
         .to_owned()
 }
 
-fn discover(issuer: &str) -> Result<Discovery, String> {
+fn discover(issuer: &str, ca: &str) -> Result<Discovery, String> {
+    if !crate::signin::allowed_url(issuer) {
+        return Err(format!(
+            "The issuer '{issuer}' is not an https:// address (http:// only on this machine)"
+        ));
+    }
     let url = format!("{issuer}/.well-known/openid-configuration");
-    let doc = get_json(&url, None, "The provider's configuration")?;
+    let doc = get_json(ca, &url, None, "The provider's configuration")?;
     let doc = doc
         .as_object()
         .ok_or("The provider's configuration is no object")?;
+    let ways = doc.get("token_endpoint_auth_methods_supported").and_then(Value::as_array);
+    let takes = |way: &str| ways.is_some_and(|all| all.iter().any(|w| w.as_str() == Some(way)));
     let discovery = Discovery {
+        secret_in_form: takes("client_secret_post") && !takes("client_secret_basic"),
         issuer: text_of(doc, "issuer"),
         authorization_endpoint: text_of(doc, "authorization_endpoint"),
         token_endpoint: text_of(doc, "token_endpoint"),
@@ -210,11 +240,23 @@ fn discover(issuer: &str) -> Result<Discovery, String> {
             return Err(format!("The provider's configuration has no {name}"));
         }
     }
+    // The keys and the person come from these: read in the clear, anybody on the way writes them.
+    for (name, value) in [
+        ("authorization_endpoint", &discovery.authorization_endpoint),
+        ("token_endpoint", &discovery.token_endpoint),
+        ("jwks_uri", &discovery.jwks_uri),
+        ("userinfo_endpoint", &discovery.userinfo_endpoint),
+        ("end_session_endpoint", &discovery.end_session_endpoint),
+    ] {
+        if !value.is_empty() && !crate::signin::allowed_url(value) {
+            return Err(format!("The provider's {name} is not an https:// address: '{value}'"));
+        }
+    }
     Ok(discovery)
 }
 
-fn fetch_keys(jwks_uri: &str) -> Result<Vec<Value>, String> {
-    let set = get_json(jwks_uri, None, "The provider's keys")?;
+fn fetch_keys(jwks_uri: &str, ca: &str) -> Result<Vec<Value>, String> {
+    let set = get_json(ca, jwks_uri, None, "The provider's keys")?;
     Ok(set
         .get("keys")
         .and_then(Value::as_array)
@@ -254,8 +296,8 @@ impl Oidc {
                 return Ok(c.discovery.clone());
             }
         }
-        let discovery = discover(&settings.oidc_issuer)?;
-        let keys = fetch_keys(&discovery.jwks_uri)?;
+        let discovery = discover(&settings.oidc_issuer, &settings.oidc_ca_file)?;
+        let keys = fetch_keys(&discovery.jwks_uri, &settings.oidc_ca_file)?;
         *lock(&self.cached) = Some(Cached {
             asked: settings.oidc_issuer.clone(),
             discovery: discovery.clone(),
@@ -267,7 +309,7 @@ impl Oidc {
     }
 
     /// The published key with this id, fetched again once where it is not known.
-    fn key(&self, kid: &str, kty: &str) -> Result<Value, String> {
+    fn key(&self, kid: &str, kty: &str, ca: &str) -> Result<Value, String> {
         let pick = |keys: &[Value]| {
             let fits = |k: &&Value| {
                 k.get("kty").and_then(Value::as_str) == Some(kty)
@@ -299,7 +341,7 @@ impl Oidc {
         if !may_fetch {
             return Err(format!("The provider has no key '{kid}'"));
         }
-        let keys = fetch_keys(&uri)?;
+        let keys = fetch_keys(&uri, ca)?;
         let found = pick(&keys);
         if let Some(c) = lock(&self.cached).as_mut() {
             c.keys = keys;
@@ -395,17 +437,20 @@ impl Oidc {
         let discovery = self
             .discovery(settings, false)
             .map_err(|e| Failure::new("provider", e))?;
-        let form = vec![
+        let mut form = vec![
             ("grant_type", "authorization_code"),
             ("code", code),
             ("redirect_uri", flow.redirect_uri.as_str()),
             ("client_id", settings.oidc_client_id.as_str()),
             ("code_verifier", flow.verifier.as_str()),
         ];
-        let mut request = agent()
+        let mut request = agent(&settings.oidc_ca_file)
+            .map_err(|e| Failure::new("provider", e))?
             .post(&discovery.token_endpoint)
             .header("accept", "application/json");
-        if !settings.oidc_client_secret.is_empty() {
+        if discovery.secret_in_form && !settings.oidc_client_secret.is_empty() {
+            form.push(("client_secret", settings.oidc_client_secret.as_str()));
+        } else if !settings.oidc_client_secret.is_empty() {
             let pair = format!(
                 "{}:{}",
                 encode(&settings.oidc_client_id),
@@ -436,15 +481,17 @@ impl Oidc {
             return Err(Failure::new("token", "The ID token names no account (sub)"));
         }
         let mut claims = claims;
+        let by_email = settings.username_claim == "email";
         let wants = |claims: &Map<String, Value>| {
             !claims.contains_key(&settings.username_claim)
                 || !claims.contains_key(&settings.groups_claim)
+                || (by_email && !claims.contains_key("email_verified"))
         };
         if wants(&claims)
             && !discovery.userinfo_endpoint.is_empty()
             && let Some(access) = tokens.get("access_token").and_then(Value::as_str)
         {
-            match get_json(&discovery.userinfo_endpoint, Some(access), "UserInfo") {
+            match get_json(&settings.oidc_ca_file, &discovery.userinfo_endpoint, Some(access), "UserInfo") {
                 Ok(Value::Object(info))
                     if info.get("sub").and_then(Value::as_str) == Some(subject.as_str()) =>
                 {
@@ -468,9 +515,21 @@ impl Oidc {
                 ));
             }
         };
+        // An address that the provider did not check is what its account wrote there.
+        let verified = match claims.get("email_verified") {
+            Some(Value::Bool(yes)) => *yes,
+            Some(Value::String(text)) => text == "true",
+            _ => false,
+        };
+        if by_email && !verified {
+            return Err(Failure::new(
+                "claim",
+                format!("The provider does not say that it checked the address '{name}' (email_verified)"),
+            ));
+        }
         Ok(Person {
             name,
-            subject,
+            account: crate::signin::account(&discovery.issuer, &subject),
             groups: groups(claims.get(&settings.groups_claim)),
         })
     }
@@ -506,13 +565,16 @@ impl Oidc {
             .get("kid")
             .and_then(Value::as_str)
             .unwrap_or_default();
+        if header.get("crit").is_some() {
+            return Err(bad("it asks for more than this server knows (crit)"));
+        }
         let kty = match alg {
             "RS256" | "RS384" | "RS512" | "PS256" | "PS384" | "PS512" => "RSA",
             "ES256" | "ES384" => "EC",
             "EdDSA" => "OKP",
             other => return Err(bad(&format!("its algorithm '{other}' is not taken"))),
         };
-        let key = self.key(kid, kty).map_err(|e| Failure::new("token", e))?;
+        let key = self.key(kid, kty, &settings.oidc_ca_file).map_err(|e| Failure::new("token", e))?;
         let signed = format!("{head}.{body}");
         let signature = decode(sig)?;
         verify_signature(alg, &key, signed.as_bytes(), &signature).map_err(|e| bad(&e))?;
@@ -533,9 +595,9 @@ impl Oidc {
         if !audience.contains(&settings.oidc_client_id.as_str()) {
             return Err(bad("it is for another client"));
         }
-        if let Some(azp) = claims.get("azp").and_then(Value::as_str)
-            && audience.len() > 1
-            && azp != settings.oidc_client_id
+        let azp = claims.get("azp").and_then(Value::as_str);
+        if azp.is_some_and(|azp| azp != settings.oidc_client_id)
+            || (audience.len() > 1 && azp.is_none())
         {
             return Err(bad("it was given to another client"));
         }
@@ -544,6 +606,9 @@ impl Oidc {
             Some(exp) if exp + SKEW > now => {}
             Some(_) => return Err(bad("it has expired; is this server's clock right?")),
             None => return Err(bad("it has no expiry")),
+        }
+        if time("iat").is_none() {
+            return Err(bad("it does not say when it was made"));
         }
         if time("nbf").is_some_and(|nbf| nbf - SKEW > now)
             || time("iat").is_some_and(|iat| iat - SKEW > now)
@@ -843,7 +908,7 @@ pub(crate) mod tests {
 
     /// The browser's part: it follows the address `begin` gave to the provider, which "signs in".
     fn authorize(url: &str) {
-        let _ = agent().get(url).call();
+        let _ = agent("").unwrap().get(url).call();
     }
 
     #[test]
@@ -867,7 +932,7 @@ pub(crate) mod tests {
             person,
             Person {
                 name: "alice".into(),
-                subject: "u-1".into(),
+                account: format!("{} u-1", provider.issuer),
                 groups: vec!["admins".into(), "players".into()]
             }
         );
@@ -922,6 +987,26 @@ pub(crate) mod tests {
                 json!({ "sub": "u", "aud": "emuserver", "preferred_username": "a", "nonce": "replayed" }),
                 "another sign-in",
             ),
+            (
+                json!({ "sub": "u", "aud": "emuserver", "azp": "other", "preferred_username": "a" }),
+                "given to another client",
+            ),
+            (
+                json!({ "sub": "u", "aud": ["emuserver", "other"], "preferred_username": "a" }),
+                "given to another client",
+            ),
+            (
+                json!({ "sub": "u", "aud": "emuserver", "preferred_username": "a", "iat": now_secs() + 3600 }),
+                "from the future",
+            ),
+            (
+                json!({ "sub": "u", "aud": "emuserver", "preferred_username": "a", "iat": null }),
+                "when it was made",
+            ),
+            (
+                json!({ "aud": "emuserver", "preferred_username": "a" }),
+                "names no account",
+            ),
         ] {
             provider.set(claims);
             let (url, state) = oidc.begin(&settings, "https://g.example", false).unwrap();
@@ -948,6 +1033,59 @@ pub(crate) mod tests {
             .end_session_url(&settings, "https://g.example")
             .unwrap();
         assert!(end.starts_with(&format!("{}/logout?client_id=emuserver", provider.issuer)));
+    }
+
+    #[test]
+    fn a_key_that_is_new_at_the_provider_is_fetched_once_a_minute_at_most() {
+        let provider = Provider::start();
+        let settings = provider.settings();
+        let oidc = Oidc::default();
+        provider.set(json!({ "sub": "u", "aud": "emuserver", "preferred_username": "a" }));
+        oidc.discovery(&settings, false).unwrap();
+        // The keys of before the provider changed them, as they are when that was a while ago.
+        let age = |by: Duration| {
+            let mut cached = lock(&oidc.cached);
+            let c = cached.as_mut().unwrap();
+            c.keys = vec![json!({ "kty": "EC", "kid": "old" })];
+            c.keys_fetched = Instant::now().checked_sub(by).unwrap_or(c.keys_fetched);
+        };
+        let finish = || {
+            let (url, state) = oidc.begin(&settings, "https://g.example", false).unwrap();
+            authorize(&url);
+            oidc.finish(&settings, &state, &state, "c")
+        };
+        age(Duration::ZERO);
+        assert!(finish().unwrap_err().detail.contains("no key 'k1'"));
+        age(KEYS_AGAIN);
+        assert_eq!(finish().unwrap().name, "a");
+    }
+
+    #[test]
+    fn an_address_is_a_name_only_where_the_provider_checked_it() {
+        let provider = Provider::start();
+        let mut settings = provider.settings();
+        settings.username_claim = "email".into();
+        let oidc = Oidc::default();
+        let finish = |claims: Value| {
+            provider.set(claims);
+            let (url, state) = oidc.begin(&settings, "https://g.example", false).unwrap();
+            authorize(&url);
+            oidc.finish(&settings, &state, &state, "c")
+        };
+        let mine = json!({ "sub": "u", "aud": "emuserver", "email": "a@example.com" });
+        assert!(finish(mine.clone()).unwrap_err().detail.contains("email_verified"));
+        let mut checked = mine;
+        checked["email_verified"] = json!(false);
+        assert_eq!(finish(checked.clone()).unwrap_err().code, "claim");
+        checked["email_verified"] = json!(true);
+        assert_eq!(finish(checked).unwrap().name, "a@example.com");
+    }
+
+    #[test]
+    fn a_provider_is_asked_over_https_alone_but_on_this_machine() {
+        let why = discover("http://auth.example.com", "").unwrap_err();
+        assert!(why.contains("not an https:// address"), "{why}");
+        assert!(agent("/nowhere/ca.pem").unwrap_err().contains("EMUSERVER_OIDC_CA_FILE"));
     }
 
     #[test]

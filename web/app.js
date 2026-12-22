@@ -3319,7 +3319,9 @@ loginForm.addEventListener("submit", async (e) => {
       body: JSON.stringify({ key: keyInput.value.trim() }),
     });
     if (!res.ok) {
-      loginError.textContent = "Invalid root key.";
+      const said = await res.json().catch(() => ({}));
+      loginError.textContent =
+        res.status === 429 ? "Too many wrong keys. Wait a minute." : said.message || "This key does not sign in here.";
       return;
     }
     keyInput.value = "";

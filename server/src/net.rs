@@ -71,6 +71,14 @@ impl Proxies {
         &self.text
     }
 
+    /// The proxies that are named by their one address.
+    pub fn single(&self) -> impl Iterator<Item = IpAddr> {
+        self.nets
+            .iter()
+            .filter(|(ip, bits)| *bits == if ip.is_ipv4() { 32 } else { 128 })
+            .map(|(ip, _)| *ip)
+    }
+
     /// Whether an address is one of the proxies.
     pub fn trusts(&self, address: IpAddr) -> bool {
         let address = canonical(address);
@@ -200,40 +208,108 @@ pub fn client_ip(proxies: &Proxies, headers: &HeaderMap) -> Option<IpAddr> {
     )
 }
 
-/// What a client said in a forwarded header, the first of a list.
+/// What the nearest proxy said in a forwarded header: the last of a list, as one that adds to the
+/// header writes after what a visitor sent.
 fn forwarded<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers
-        .get(name)?
+        .get_all(name)
+        .iter()
+        .next_back()?
         .to_str()
         .ok()?
-        .split(',')
+        .rsplit(',')
         .next()
         .map(str::trim)
         .filter(|s| !s.is_empty())
 }
 
 /// Whether the browser reached this server over HTTPS: the HTTPS listener says so for itself, and a
-/// trusted proxy in `X-Forwarded-Proto`.
+/// trusted proxy in `X-Forwarded-Proto`, which some write `wss` in for a WebSocket.
 pub fn is_https(proxies: &Proxies, headers: &HeaderMap) -> bool {
     if headers.get(HTTPS_HEADER).is_some() {
         return true;
     }
-    proxies.trusts_peer(headers) && forwarded(headers, "x-forwarded-proto") == Some("https")
+    proxies.trusts_peer(headers)
+        && matches!(forwarded(headers, "x-forwarded-proto"), Some("https" | "wss"))
 }
 
 /// The header the HTTPS listener stamps on what it serves, after taking away a client's.
 pub const HTTPS_HEADER: &str = "x-emuserver-https";
 
+/// `EMUSERVER_PUBLIC_URL`, where it is set.
+pub fn set_public_url() -> Option<String> {
+    let url = std::env::var("EMUSERVER_PUBLIC_URL").ok()?;
+    let url = url.trim().trim_end_matches('/');
+    (!url.is_empty()).then(|| url.to_owned())
+}
+
 /// The address the browser opened, `https://host[:port]`: `EMUSERVER_PUBLIC_URL` where it is set,
 /// else what a trusted proxy forwards, else the request's own `Host`.
 pub fn public_url(proxies: &Proxies, headers: &HeaderMap) -> String {
-    if let Ok(env_url) = std::env::var("EMUSERVER_PUBLIC_URL") {
-        let trimmed = env_url.trim().trim_end_matches('/');
-        if !trimmed.is_empty() {
-            return trimmed.to_owned();
-        }
+    set_public_url().unwrap_or_else(|| request_url(proxies, headers))
+}
+
+/// The host of an address, with its port where it names one, in lower case.
+fn host_of(url: &str) -> String {
+    let rest = url.split_once("://").map_or("", |(_, rest)| rest);
+    rest.split(['/', '?', '#']).next().unwrap_or("").to_ascii_lowercase()
+}
+
+/// Whether a page of another site made a request, for which the browser's cookies do not count. A
+/// browser says it in `Sec-Fetch-Site`, and else in `Origin`, which has to name the address that it
+/// asked. A cookie is sent by every page of the same machine or domain, whatever its port or name,
+/// so those are other sites here. What is no browser sends neither.
+pub fn of_another_site(headers: &HeaderMap) -> bool {
+    let text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).map(str::trim);
+    match text("sec-fetch-site") {
+        Some("same-origin" | "none") => return false,
+        Some(_) => return true,
+        None => {}
     }
-    request_url(proxies, headers)
+    let Some(origin) = headers.get(header::ORIGIN) else { return false };
+    let origin = host_of(origin.to_str().unwrap_or(""));
+    if origin.is_empty() {
+        return true;
+    }
+    // A page cannot write these, so they are the address that the browser asked, or a proxy's.
+    let mut own: Vec<String> = ["host", "x-forwarded-host"]
+        .iter()
+        .flat_map(|name| headers.get_all(*name))
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(|v| v.trim().to_ascii_lowercase())
+        .collect();
+    own.extend(set_public_url().as_deref().map(host_of));
+    if own.contains(&origin) {
+        return false;
+    }
+    // A proxy that is told to pass `$host` on leaves the port out, which a browser never does.
+    let proxied = ["x-forwarded-for", "x-forwarded-proto"].iter().any(|name| headers.contains_key(*name));
+    let bare = origin.rsplit_once(':').map_or(origin.as_str(), |(host, _)| host);
+    !(proxied && own.iter().any(|host| host == bare))
+}
+
+/// Text from outside as the log takes it: on one line, and not without end.
+pub fn printable(text: &str) -> String {
+    text.chars().take(300).flat_map(|c| if c.is_control() { c.escape_default().collect() } else { vec![c] }).collect()
+}
+
+/// The address that wrong keys are counted for. Somebody with IPv6 has a whole /64 of addresses.
+pub fn source(proxies: &Proxies, headers: &HeaderMap) -> String {
+    match client_ip(proxies, headers) {
+        Some(IpAddr::V6(v6)) => {
+            let part = v6.segments();
+            format!("{:x}:{:x}:{:x}:{:x}::/64", part[0], part[1], part[2], part[3])
+        }
+        Some(v4) => v4.to_string(),
+        None => "unknown".into(),
+    }
+}
+
+/// Whether a request came through a proxy that is not in `EMUSERVER_TRUSTED_PROXIES`: everybody
+/// behind it has its address then.
+pub fn behind_a_stranger(proxies: &Proxies, headers: &HeaderMap) -> bool {
+    headers.contains_key("x-forwarded-for") && !proxies.trusts_peer(headers)
 }
 
 /// The address of the request alone, `EMUSERVER_PUBLIC_URL` left aside.
@@ -359,7 +435,41 @@ mod tests {
         let mut secure = from("203.0.113.9", &[("host", "box:8443")]);
         secure.insert(HTTPS_HEADER, HeaderValue::from_static("1"));
         assert_eq!(request_url(&proxies, &secure), "https://box:8443");
+        let written = [("host", "box"), ("x-forwarded-proto", "https, http"), ("x-forwarded-host", "evil.example, games.example.com")];
+        assert_eq!(
+            request_url(&proxies, &from("10.0.0.5", &written)),
+            "http://games.example.com",
+            "what the proxy added, and not what the visitor sent before it"
+        );
+        assert!(is_https(&proxies, &from("10.0.0.5", &[("x-forwarded-proto", "wss")])));
         let evil = from("10.0.0.5", &[("x-forwarded-host", "a/b"), ("host", "box")]);
         assert_eq!(request_url(&proxies, &evil), "http://box");
+    }
+
+    #[test]
+    fn a_page_of_another_site_port_or_name_is_told_from_the_servers_own() {
+        let foreign = |more: &[(&str, &str)]| of_another_site(&from("10.0.0.5", more));
+        assert!(!foreign(&[("host", "box:8000")]), "no browser");
+        assert!(!foreign(&[("host", "box:8000"), ("origin", "http://box:8000")]));
+        assert!(foreign(&[("host", "box:8000"), ("origin", "http://box:9000")]));
+        assert!(foreign(&[("host", "games.example.com"), ("origin", "https://other.example.com")]));
+        assert!(foreign(&[("host", "games.example.com"), ("origin", "null")]));
+        assert!(foreign(&[("host", "a.example"), ("origin", "https://a.example"), ("sec-fetch-site", "same-site")]));
+        assert!(!foreign(&[("host", "inner:8000"), ("origin", "https://a.example"), ("sec-fetch-site", "same-origin")]));
+        assert!(!foreign(&[("host", "inner:8000"), ("x-forwarded-host", "a.example"), ("origin", "https://a.example")]));
+        let ported = [("host", "a.example"), ("origin", "https://a.example:4443")];
+        assert!(foreign(&ported), "another port of the machine");
+        let proxied = [ported[0], ported[1], ("x-forwarded-proto", "https")];
+        assert!(!foreign(&proxied), "a proxy left the port out");
+    }
+
+    #[test]
+    fn wrong_keys_count_for_a_whole_network_of_ipv6_and_the_log_keeps_to_its_lines() {
+        let (none, _) = Proxies::parse("");
+        let at = |ip: &str| source(&none, &from(ip, &[]));
+        assert_eq!(at("2001:db8:1:2::5"), at("2001:db8:1:2:ffff::9"));
+        assert_ne!(at("2001:db8:1:2::5"), at("2001:db8:1:3::5"));
+        assert_eq!(at("::ffff:10.0.0.7"), "10.0.0.7");
+        assert_eq!(printable("a\nb"), "a\\nb");
     }
 }

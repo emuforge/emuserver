@@ -70,9 +70,16 @@ pub fn init_tables(conn: &Connection, now_secs: i64) -> Result<(), String> {
         "ALTER TABLE sessions ADD COLUMN key_id TEXT",
         "ALTER TABLE saves ADD COLUMN profile_id TEXT NOT NULL DEFAULT 'admin'",
         "ALTER TABLE sessions ADD COLUMN via TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE sessions ADD COLUMN owner TEXT NOT NULL DEFAULT ''",
     ] {
         let _ = conn.execute(sql, []);
     }
+    // The root key's sessions are the admin's, whichever profile they look at.
+    let _ = conn.execute(
+        "UPDATE sessions SET owner = CASE WHEN key_id IS NULL AND via = '' THEN 'admin' ELSE profile_id END
+         WHERE owner = ''",
+        [],
+    );
     let _ = conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS play_history (
              profile_id TEXT NOT NULL,
@@ -166,14 +173,22 @@ pub fn create_profile(conn: &Connection, raw_name: &str, now_secs: i64) -> Resul
     Ok(ProfileInfo { id, name: name.to_owned(), is_admin: false, created_at: now_secs })
 }
 
-/// Deletes a non-admin profile (never deletes `admin`).
+/// Deletes a profile (never `admin`), with its ways in and what it kept here. Its saves stay in the
+/// data folder, where nobody reaches them any more but whoever runs the server.
 pub fn delete_profile(conn: &Connection, id: &str) -> bool {
     if id == "admin" {
         return false;
     }
     let _ = conn.execute("UPDATE api_keys SET revoked = 1 WHERE profile_id = ?1", params![id]);
-    let _ = conn.execute("DELETE FROM sessions WHERE profile_id = ?1", params![id]);
+    crate::auth::delete_sessions_of(conn, id);
+    // An admin who looks at it is back at their own.
+    let _ = conn.execute("UPDATE sessions SET profile_id = owner WHERE profile_id = ?1", params![id]);
     let _ = conn.execute("DELETE FROM files WHERE profile = ?1", params![id]);
+    let _ = conn.execute("DELETE FROM play_history WHERE profile_id = ?1", params![id]);
+    let _ = conn.execute(
+        "DELETE FROM kv WHERE key IN ('settings:' || ?1, 'hotkeys:' || ?1)",
+        params![id],
+    );
     crate::signin::forget(conn, id);
     conn.execute("DELETE FROM profiles WHERE id = ?1", params![id])
         .map_or(false, |n| n > 0)
@@ -320,6 +335,16 @@ pub fn revoke_key(conn: &Connection, id: &str) -> bool {
         .map_or(false, |n| n > 0)
 }
 
+/// Whether a key is there, not revoked, and has not ended.
+pub fn key_works(conn: &Connection, id: &str, now_secs: i64) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM api_keys WHERE id = ?1 AND revoked = 0 AND (expires_at IS NULL OR expires_at > ?2)",
+        params![id, now_secs],
+        |_| Ok(()),
+    )
+    .is_ok()
+}
+
 /// The name that a key was given, such as of the device that has it.
 pub fn key_name(conn: &Connection, id: &str) -> Option<String> {
     conn.query_row("SELECT name FROM api_keys WHERE id = ?1", params![id], |r| r.get(0)).ok()
@@ -359,6 +384,7 @@ pub fn verify_api_key(
         .or_else(|| (!crate::signin::keys_awake(conn, &profile_id, now_secs)).then_some("dormant"));
     Some(crate::auth::AuthIdentity {
         is_admin: shut_out.is_none() && is_admin(conn, &profile_id),
+        owner: profile_id.clone(),
         profile_id,
         profile_name: prof_name,
         key_id: Some(id.to_owned()),
