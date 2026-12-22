@@ -202,7 +202,7 @@ def main():
             assert not member(True)["camera"] and not member(True)["mic"], "the app starts with both off"
             app_toggle("CamToggle")
             app.until("the app shows its own camera", lambda: colours(app_tile(host_id)), 10)
-            assert member(True)["camera"], "the room knows of the app's camera"
+            app.until("the room knows of the app's camera", lambda: member(True)["camera"], 10)
             rect = app.until("the browser shows the app's camera", lambda: find_colours(page_shot()), 10)
             page_tile = lambda: tile_of(page_shot(), rect)
             assert not lights(page_tile, 2), "nobody speaks yet"

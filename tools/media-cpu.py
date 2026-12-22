@@ -3,24 +3,28 @@
 own with its fake camera and microphone, first with nothing on, then with the microphones, the cameras, and
 both, and the processor time of each browser, of the game's session and of the server, as percent of a core.
 
-    tools/media-cpu.py --roms FOLDER --cores FOLDER [--build CHECKOUT] [--people 2,4] [--seconds 8] [--threads]
+    tools/media-cpu.py --roms FOLDER --cores FOLDER [--build CHECKOUT] [--people 2,4] [--seconds 8] [--sound beep] [--threads]
 
 CHECKOUT is an emuserver checkout with its server, session and page built (this one, or an older one to
-compare with). Chromium's fake devices draw a picture and mix a beep, which costs by itself: that is measured
+compare with). The microphones hear people who take turns to talk, unless told to beep. Chromium's fake devices cost something by
+themselves, as does its cancelling of echo and noise, which every microphone goes through: that is measured
 first, on an empty page, in the same shapes, and is to be taken off. The percents follow what else the
 computer does and how fast it is clocked; the millions of instructions a second, where perf may count them, do
 not, and are what to compare builds by. A game that moves all the time makes the runs alike.
 """
 
 import argparse
+import math
 import os
 import pathlib
 import shutil
 import socket
+import struct
 import subprocess
 import tempfile
 import time
 import urllib.request
+import wave
 
 from playwright.sync_api import sync_playwright
 
@@ -133,6 +137,31 @@ def say(what, percent, work):
     parts = ", ".join(f"{k} {v:.0f}" if work else f"{k} {v:.1f}" for k, v in sorted(by.items(), key=lambda i: -i[1]) if v >= least)
     total = f"{sum(work.values()):6.0f} M/s" if work else " " * 10
     print(f"  {what:10s} {sum(percent.values()):6.1f}% {total}   {parts}", flush=True)
+
+
+def speech(path, person, people):
+    """A sound file for a fake microphone, as somebody talks who takes turns: words of a third of a second in
+    phrases of about two, a pause, and a room's hush all the time. Each person's phrases begin at another time."""
+    rate, long, noise = 48000, 12, 1
+    phrases = [(0.0, 5), (3.4, 4), (6.6, 6)]  # when, and how many words
+    words = [((at + n * 0.42), 0.34) for at, count in phrases for n in range(count)]
+    shift, frames = long * person / people, bytearray()
+    for i in range(rate * long):
+        t = (i / rate + shift) % long
+        noise = (noise * 1103515245 + 12345) & 0x7FFFFFFF
+        value = (noise / 0x3FFFFFFF - 1) * 0.0004
+        for at, lasts in words:
+            if at <= t < at + lasts:
+                into = (t - at) / lasts
+                pitch = 120 + 40 * person + 25 * math.sin(math.pi * into)
+                wave_ = sum(math.sin(2 * math.pi * pitch * n * t) / n for n in range(1, 12))
+                value += 0.08 * math.sin(math.pi * into) ** 0.5 * wave_
+        frames += struct.pack("<h", int(max(-1, min(1, value)) * 32767))
+    with wave.open(str(path), "wb") as out:
+        out.setnchannels(1)
+        out.setsampwidth(2)
+        out.setframerate(rate)
+        out.writeframes(bytes(frames))
 
 
 def bar_place(page, name):
@@ -282,17 +311,28 @@ def main():
     args.add_argument("--people", default="2,4", help="the sizes of the rooms, with commas")
     args.add_argument("--media", default="none,mic,camera,both")
     args.add_argument("--seconds", type=float, default=8)
+    args.add_argument("--sound", choices=["speech", "beep"], default="speech", help="what the microphones hear: people who take turns, or Chromium's beep each second")
     args.add_argument("--threads", action="store_true", help="by thread too, for the first person")
     args.add_argument("--no-alone", action="store_true", help="leaves the fake devices by themselves out")
     args.add_argument("--shots", help="a folder for screenshots of the first two people")
     args.add_argument("--chromium", default=shutil.which("chromium") or shutil.which("google-chrome"))
     args = args.parse_args()
+    scratch = tempfile.TemporaryDirectory(prefix="emuserver-speech-")
+
+    def hears(n, of):
+        """What makes a person's fake microphone hear them speak."""
+        if args.sound == "beep":
+            return []
+        said = pathlib.Path(scratch.name, f"{n}-{of}.wav")
+        speech(said, n, of)
+        return [f"--use-file-for-fake-audio-capture={said}"]
+
     server = Server(pathlib.Path(args.build).resolve(), args.roms, args.cores)
     try:
         with sync_playwright() as play:
             if not args.no_alone:
                 print("The fake devices on an empty page:")
-                one = Person(play, args.chromium)
+                one = Person(play, args.chromium, hears(0, 1))
                 one.page.goto(server.url + "/manifest.webmanifest")
                 for what, on in [("nothing", [0, 0, 0]), ("camera", [1, 0, 0]), ("mic", [0, 1, 0]), ("mic, plain", [0, 1, 1]), ("both", [1, 1, 0])]:
                     one.page.evaluate(ALONE, on)
@@ -301,7 +341,7 @@ def main():
                     say(what, percent["page"], work.get("page"))
                 one.browser.close()
             for size in [int(n) for n in args.people.split(",")]:
-                people = [Person(play, args.chromium) for _ in range(size)]
+                people = [Person(play, args.chromium, hears(n, size)) for n in range(size)]
                 open_room(server, people)
                 link = invite(people[0].page)
                 for n, person in enumerate(people[1:]):
@@ -340,6 +380,7 @@ def main():
                     person.browser.close()
     finally:
         server.stop()
+        scratch.cleanup()
 
 
 if __name__ == "__main__":

@@ -90,20 +90,21 @@ function refusal(what, e) {
 
 export class RoomMedia {
   // `cameras` is the element the cameras are shown in. `live(member, on)`: their tile is to be left open.
+  // `game()`: the AudioContext of the game's sound, if there is one, which the voices are played in too.
   // `speaking(member, on)`; `say(words)`, for the bar; `state({ camera, mic })`: what is on now.
-  constructor(socket, { cameras, live, speaking, say, state }) {
-    Object.assign(this, { socket, cameras, live, speaking, say, state });
+  constructor(socket, { cameras, live, speaking, say, state, game }) {
+    Object.assign(this, { socket, cameras, live, speaking, say, state, game });
     socket.onmedia = (msg) => this.#fromWorker(msg);
     this.you = 0;
     this.camera = null; // { stream, close }
     this.mic = null;
     this.asked = { camera: 0, mic: 0 };
     this.views = new Map(); // by member: { box, el, seen, close }
-    this.players = new Map(); // by member: the voice's worklet node
+    this.players = new Map(); // by member: { node }, the voice's player
     this.members = new Set();
     this.hidden = new Set();
     this.speaks = new Set();
-    this.voices = null;
+    this.voices = null; // the context that plays them
     this.stopped = false;
     // A browser lets a page sound only after a press or a key.
     this.wake = () => this.voices?.state === "suspended" && this.voices.resume().catch(() => {});
@@ -365,23 +366,47 @@ export class RoomMedia {
     this.socket.tell({ type: "sink", id, canvas: offscreen }, [offscreen]);
   }
 
+  // The context for the voices. Each one that runs costs as much as a voice does, so it is the game's
+  // while that has one at the voices' rate, and their own otherwise.
+  #context() {
+    const game = this.game();
+    const shared = game?.audioWorklet && game.state !== "closed" && game.sampleRate === 48000 ? game : null;
+    if (shared ? this.voices !== shared : !this.voices || this.voices !== this.own) {
+      this.#leaveContext();
+      this.voices = shared || (this.own = new AudioContext({ sampleRate: 48000 }));
+      this.ready = this.voices.audioWorklet.addModule("audio-worklet.js");
+    }
+    return this.voices;
+  }
+
+  #leaveContext() {
+    if (this.own) this.own.close().catch(() => {});
+    this.own = this.voices = null;
+  }
+
+  // The game's sound began or ended: the voices move to where they are played now.
+  soundChanged() {
+    if (this.stopped) return;
+    const heard = [...this.players.keys()];
+    for (const id of heard) this.#hush(id);
+    for (const id of heard) this.#listen(id);
+  }
+
   async #listen(id) {
-    this.players.set(id, null);
+    const mine = {};
+    this.players.set(id, mine);
     try {
-      if (!this.voices) {
-        const ctx = new AudioContext({ sampleRate: 48000 });
-        this.voices = ctx;
-        ctx.ready = ctx.audioWorklet.addModule("audio-worklet.js");
-      }
-      const ctx = this.voices;
-      await ctx.ready;
+      const ctx = this.#context();
+      await this.ready;
       this.wake();
-      if (this.players.get(id) !== null || this.voices !== ctx) return;
+      if (this.players.get(id) !== mine || this.voices !== ctx) return;
       const node = new AudioWorkletNode(ctx, "emuforge-stream-audio", { outputChannelCount: [1], processorOptions: { channels: 1 } });
+      // Past the game's volume (`gainNode` in app.js), on purpose: people turn the game down, or off, to
+      // hear each other.
       node.connect(ctx.destination);
       const line = new MessageChannel();
       node.port.postMessage({ type: "pcmPort", port: line.port1 }, [line.port1]);
-      this.players.set(id, node);
+      mine.node = node;
       this.socket.tell({ type: "voice", id, port: line.port2 }, [line.port2]);
     } catch (e) {
       console.warn("emuserver: a voice is not played:", e);
@@ -389,15 +414,14 @@ export class RoomMedia {
   }
 
   #hush(id) {
-    if (!this.players.has(id)) return;
-    this.socket.tell({ type: "voice-stop", id });
-    this.players.get(id)?.disconnect();
+    const player = this.players.get(id);
+    if (!player) return;
     this.players.delete(id);
-    // A context that plays nothing still wakes the computer up for each piece of silence.
-    if (!this.players.size) {
-      this.voices?.close().catch(() => {});
-      this.voices = null;
-    }
+    this.socket.tell({ type: "voice-stop", id });
+    player.node?.disconnect();
+    // It is not run any more, and let go of.
+    player.node?.port.postMessage({ type: "end" });
+    if (!this.players.size) this.#leaveContext();
   }
 
   // --- Where the cameras are shown. ---
@@ -482,7 +506,8 @@ export class RoomMedia {
       places: Object.fromEntries([...this.views].filter(([, v]) => v.place).map(([id, v]) => [id, v.place])),
       pictures: Object.fromEntries([...this.views].map(([id, v]) => [id, v.el.getVideoPlaybackQuality?.().totalVideoFrames])),
       speaking: [...this.speaks],
-      voices: [...this.players].filter(([, node]) => node).map(([id]) => id),
+      voices: [...this.players].filter(([, { node }]) => node).map(([id]) => id),
+      shared: Boolean(this.voices && this.voices !== this.own),
       tracks: [this.camera, this.mic].flatMap((d) => d?.stream.getTracks().map((t) => [t.kind, t.getSettings().deviceId]) || []),
     };
   }
