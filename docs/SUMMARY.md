@@ -9,6 +9,7 @@
 - [The app with your server](app.md)
 - [People and devices](people.md)
 - [Behind a reverse proxy](reverse-proxy.md)
+- [Sign in with an account](signin.md)
 - [The emulators](cores.md)
 - [When something is wrong](help.md)
 

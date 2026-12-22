@@ -3,9 +3,8 @@
 //! Each streamed game runs in its own isolated `emuserver-session` child process listening on a
 //! private Unix domain socket (`<data_dir>/run/stream-<id>.sock`). `emuserver` authenticates every
 //! HTTP and WebSocket request, stages and syncs versioned battery saves back into SQLite, tracks
-//! live session visibility (`multiplayer` sessions appear on the landing for other profiles while
-//! solo sessions remain private unless an invite token is minted), and proxies `/api/websockets`
-//! (Selkies video/audio/sidebar) and `/api/game` (canonical `forge_app::Input` + `Control` RPC).
+//! live session visibility (`multiplayer` sessions appear on the landing for other profiles, who come
+//! in through their rooms), and proxies `/api/websockets` (Selkies' video and sound) and `/api/game` (canonical `forge_app::Input` + `Control` RPC).
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -24,31 +23,11 @@ use tokio_tungstenite::tungstenite::Message as TungMsg;
 
 use crate::auth::random_hex;
 
-/// Who may be let onto a session's sockets directly: an admin, its host, any profile of the server
-/// when it is listed and not owned by a room, and anyone with its invite when not owned by a room.
-/// A stream owned by a room must be entered through `/api/rooms/{id}/ws` with a member ticket so
-/// the room's seat and role filters apply. A listed session is for the server's own profiles:
-/// someone who is not signed in comes only with the invite, which is checked, whatever else they
-/// send.
-fn may_attach(
-    summary: &StreamSummary,
-    invite_token: Option<&str>,
-    profile_id: Option<&str>,
-    is_admin: bool,
-    invite: Option<&str>,
-    in_room: bool,
-) -> bool {
-    if is_admin || profile_id.is_some_and(|p| p == summary.host_profile_id) {
-        return true;
-    }
-    if in_room {
-        return false;
-    }
-    let signed_in = profile_id.is_some();
-    (signed_in && summary.multiplayer)
-        || invite.is_some_and(|tok| {
-            invite_token.is_some_and(|expected| crate::auth::constant_time_eq(tok.as_bytes(), expected.as_bytes()))
-        })
+/// Who may be let onto a session's sockets directly: its host and an admin. Whoever is on them runs
+/// the game for everybody, so anyone else comes through its room (`/api/rooms/{id}/ws`), with the
+/// ticket and the rights that the room gives them.
+fn may_attach(summary: &StreamSummary, profile_id: &str, is_admin: bool) -> bool {
+    is_admin || profile_id == summary.host_profile_id
 }
 
 /// Systems that default to server-side streaming in the browser (no WASM build or heavy 3D).
@@ -87,7 +66,6 @@ struct StreamEntry {
     socket_path: PathBuf,
     session_dir: PathBuf,
     save_out: PathBuf,
-    invite_token: Option<String>,
     stop_tx: Option<oneshot::Sender<()>>,
 }
 
@@ -165,29 +143,11 @@ impl Streams {
         list
     }
 
-    /// Resolves the Unix socket path for `id` if the caller is allowed to connect.
-    /// Access is granted if the caller is the host or an admin, or (when `in_room` is false) if
-    /// the session has `multiplayer` enabled for a signed-in profile or the caller presents the
-    /// session's matching `invite_token`.
-    pub fn socket_for(
-        &self,
-        id: &str,
-        profile_id: Option<&str>,
-        is_admin: bool,
-        invite: Option<&str>,
-        in_room: bool,
-    ) -> Option<PathBuf> {
+    /// The Unix socket of a session, where the caller may connect to it directly ([`may_attach`]).
+    pub fn socket_for(&self, id: &str, profile_id: &str, is_admin: bool) -> Option<PathBuf> {
         let map = self.lock();
         let entry = map.get(id)?;
-        let allowed = may_attach(
-            &entry.summary,
-            entry.invite_token.as_deref(),
-            profile_id,
-            is_admin,
-            invite,
-            in_room,
-        );
-        allowed.then(|| entry.socket_path.clone())
+        may_attach(&entry.summary, profile_id, is_admin).then(|| entry.socket_path.clone())
     }
 
     /// The socket of a session that runs, for a room that plays it.
@@ -216,28 +176,6 @@ impl Streams {
         };
         (self.on_change)();
         Ok(summary)
-    }
-
-    /// Mints (or returns the existing) invite token for a session without altering landing listing.
-    pub fn ensure_invite(
-        &self,
-        id: &str,
-        profile_id: &str,
-        is_admin: bool,
-    ) -> Result<String, (u16, String)> {
-        let mut map = self.lock();
-        let Some(entry) = map.get_mut(id) else {
-            return Err((404, "stream session not found".into()));
-        };
-        if entry.summary.host_profile_id != profile_id && !is_admin {
-            return Err((403, "only the session host can create invite links".into()));
-        }
-        if let Some(tok) = &entry.invite_token {
-            return Ok(tok.clone());
-        }
-        let tok = random_hex(16).map_err(|e| (500, e))?;
-        entry.invite_token = Some(tok.clone());
-        Ok(tok)
     }
 
     /// Spawns a new `emuserver-session` child process and waits until its `/api/health` is ready.
@@ -421,7 +359,6 @@ impl Streams {
                     socket_path: socket_path.clone(),
                     session_dir: session_dir.clone(),
                     save_out: save_out.clone(),
-                    invite_token: None,
                     stop_tx: Some(stop_tx),
                 },
             );
@@ -598,6 +535,15 @@ impl Streams {
             let _ = tx.send(());
         }
         Ok(())
+    }
+
+    /// Stops every session that a profile started.
+    pub fn stop_of(&self, profile_id: &str) {
+        let theirs: Vec<String> =
+            self.lock().values().filter(|e| e.summary.host_profile_id == profile_id).map(|e| e.summary.id.clone()).collect();
+        for id in theirs {
+            let _ = self.stop(&id, profile_id, false);
+        }
     }
 
     /// Stops every active session cleanly during server shutdown.
@@ -807,6 +753,18 @@ async fn unix_http_send(
     Ok((status, raw[split + 4..].to_vec()))
 }
 
+/// Whether the stream takes a message from a player. To Selkies everybody on the socket runs the
+/// session and may change it for all, so what gets there is only what a player's own client says:
+/// that it is there, what it got, and what it is missing. The stream's settings go through the game's
+/// socket, which knows who may change them.
+fn of_a_player(message: &str) -> bool {
+    let word = message.split([',', ' ']).next().unwrap_or("");
+    matches!(
+        word,
+        "_pad" | "_frag" | "START_VIDEO" | "START_AUDIO" | "LOST_FRAME" | "REQUEST_KEYFRAME" | "CLIENT_FRAME_ACK"
+    ) && message.len() <= 200
+}
+
 /// Proxies an authenticated browser WebSocket bidirectionally to an `emuserver-session` Unix
 /// socket endpoint (`/api/websockets` or `/api/game`).
 pub async fn proxy_unix_ws(
@@ -834,10 +792,13 @@ pub async fn proxy_unix_ws(
 
     let (mut c_sink, mut c_stream) = client_ws.split();
     let (mut u_sink, mut u_stream) = upstream_ws.split();
+    let stream = upstream_path.starts_with("/api/websockets");
 
     let c_to_u = async {
         while let Some(Ok(msg)) = c_stream.next().await {
             let mapped = match msg {
+                AxumMsg::Text(t) if stream && !of_a_player(&t) => continue,
+                AxumMsg::Binary(_) if stream => continue,
                 AxumMsg::Text(t) => TungMsg::Text(t.to_string().into()),
                 AxumMsg::Binary(b) => TungMsg::Binary(b),
                 AxumMsg::Ping(p) => TungMsg::Ping(p),
@@ -854,7 +815,12 @@ pub async fn proxy_unix_ws(
     };
 
     let u_to_c = async {
-        while let Some(Ok(msg)) = u_stream.next().await {
+        loop {
+            let msg = match tokio::time::timeout(crate::rooms::KEEP_OPEN, u_stream.next()).await {
+                Ok(Some(Ok(msg))) => msg,
+                Ok(_) => break,
+                Err(_) => TungMsg::Ping(Vec::new().into()),
+            };
             let mapped = match msg {
                 TungMsg::Text(t) => AxumMsg::Text(t.to_string().into()),
                 TungMsg::Binary(b) => AxumMsg::Binary(b),
@@ -891,6 +857,9 @@ impl RateLimiter {
             .buckets
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map.len() >= 4096 && !map.contains_key(key) {
+            map.retain(|_, hits| hits.back().is_some_and(|t| now.duration_since(*t) <= window));
+        }
         let queue = map.entry(key.to_owned()).or_default();
         while queue
             .front()
@@ -909,6 +878,16 @@ impl RateLimiter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_player_says_what_it_got_and_changes_nothing_of_the_stream() {
+        for fine in ["_pad,1", "_frag,1", "START_VIDEO", "LOST_FRAME 7", "REQUEST_KEYFRAME", "CLIENT_FRAME_ACK 4 0 1.0 99"] {
+            assert!(of_a_player(fine), "{fine}");
+        }
+        for not in ["SETTINGS,{\"video_bitrate\":1}", "STOP_VIDEO", "STOP_AUDIO", "cmd,id", "r,8x8", "vb,1", ""] {
+            assert!(!of_a_player(not), "{not}");
+        }
+    }
 
     fn summary(multiplayer: bool) -> StreamSummary {
         StreamSummary {
@@ -931,33 +910,13 @@ mod tests {
     }
 
     #[test]
-    fn a_listed_session_is_for_the_servers_profiles_and_not_for_strangers() {
-        let listed = summary(true);
-        assert!(may_attach(&listed, None, Some("other"), false, None, false), "a profile of the server");
-        assert!(!may_attach(&listed, None, None, false, None, false), "nobody, with nothing");
-        assert!(!may_attach(&listed, None, None, false, Some("anything"), false), "an invite that is no invite");
-        assert!(!may_attach(&listed, Some("right"), None, false, Some("wrong"), false), "a wrong invite");
-        assert!(may_attach(&listed, Some("right"), None, false, Some("right"), false), "its invite");
-    }
-
-    #[test]
-    fn a_solo_session_is_its_hosts_and_its_invites() {
-        let solo = summary(false);
-        assert!(may_attach(&solo, None, Some("host"), false, None, false));
-        assert!(may_attach(&solo, None, Some("other"), true, None, false), "an admin");
-        assert!(!may_attach(&solo, None, Some("other"), false, None, false));
-        assert!(!may_attach(&solo, None, Some("other"), false, Some("x"), false), "no invite was made");
-        assert!(may_attach(&solo, Some("tok"), None, false, Some("tok"), false));
-    }
-
-    #[test]
-    fn a_room_owned_stream_refuses_direct_non_host_access() {
-        let listed = summary(true);
-        assert!(may_attach(&listed, None, Some("host"), false, None, true), "host");
-        assert!(may_attach(&listed, None, Some("other"), true, None, true), "admin");
-        assert!(!may_attach(&listed, None, Some("other"), false, None, true), "signed-in non-host cannot bypass room");
-        assert!(!may_attach(&listed, Some("tok"), Some("other"), false, Some("tok"), true), "invite cannot bypass room");
-        assert!(!may_attach(&listed, Some("tok"), None, false, Some("tok"), true), "guest cannot bypass room");
-        assert!(!may_attach(&listed, None, None, false, None, true), "unauthenticated");
+    fn only_its_host_and_an_admin_reach_a_session_without_its_room() {
+        for listed in [true, false] {
+            let session = summary(listed);
+            assert!(may_attach(&session, "host", false));
+            assert!(may_attach(&session, "other", true), "an admin");
+            assert!(!may_attach(&session, "other", false), "a profile of the server");
+            assert!(!may_attach(&session, "", false), "nobody");
+        }
     }
 }

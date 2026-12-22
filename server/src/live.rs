@@ -29,6 +29,8 @@ pub struct Live {
     clients: Mutex<HashMap<u64, Client>>,
     last: AtomicU64,
     lists: AtomicU64,
+    /// Counts up whenever a way in may be gone, for the sockets that are open ([`Live::gone`]).
+    cuts: tokio::sync::watch::Sender<u64>,
 }
 
 impl Live {
@@ -85,9 +87,15 @@ impl Live {
         );
     }
 
-    /// Cuts off those whose way in is gone.
+    /// Cuts off those whose way in is gone, and has the sockets that are open look at theirs.
     pub fn cut(&self, gone: impl Fn(&AuthIdentity) -> bool) {
         self.clients().retain(|_, client| !gone(&client.who));
+        self.cuts.send_modify(|count| *count += 1);
+    }
+
+    /// What changes whenever a way in may be gone.
+    pub fn gone(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.cuts.subscribe()
     }
 
     fn send(&self, event: Event, to: impl Fn(u64, &Client) -> bool) {

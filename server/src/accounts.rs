@@ -13,44 +13,23 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::auth::{self, AuthIdentity};
-use crate::{AppState, check_key_admin, net, now_secs, oidc, proxy_auth, public_url_for, signin};
+use crate::{AppState, check_key_admin, gate, net, now_secs, oidc, proxy_auth, public_url_for, signin};
 
 /// The sign-in settings in use.
 pub fn settings(state: &AppState) -> signin::Settings {
     signin::load(&state.db(), &state.signin_env)
 }
 
-/// Whether a request was made by a page of another site, which a proxy's sign-in does not count
-/// for: the browser's cookies of the proxy would go with it.
-fn cross_site(state: &AppState, headers: &HeaderMap) -> bool {
-    let text = |name: &str| {
-        headers
-            .get(name)
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-    };
-    if text("sec-fetch-site") == Some("cross-site") {
-        return true;
-    }
-    let Some(origin) = text("origin") else {
-        return false;
-    };
-    let own = net::request_url(&state.proxies, headers);
-    let host_of = |url: &str| {
-        url.split("://")
-            .nth(1)
-            .unwrap_or("")
-            .split('/')
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase()
-    };
-    origin == "null" || host_of(origin) != host_of(&own)
-}
-
 /// Who a request is, also somebody who may only wait ([`AuthIdentity::shut_out`]).
 pub fn identify_any(state: &AppState, headers: &HeaderMap) -> Option<AuthIdentity> {
     let now = now_secs();
+    // The root key can be tried on every route: wrong ones count as at the sign-in.
+    let guess = auth::extract_token(headers).filter(|token| token.starts_with("efr_"));
+    let source = guess.as_ref().map(|_| net::source(&state.proxies, headers));
+    let locked = source.as_deref().is_some_and(|s| state.lockout.left(s).is_some());
+    if locked && !net::behind_a_stranger(&state.proxies, headers) {
+        return None;
+    }
     let db = state.db();
     let settings = signin::load(&db, &state.signin_env);
     if let Some(ident) = auth::auth_identity(
@@ -62,6 +41,18 @@ pub fn identify_any(state: &AppState, headers: &HeaderMap) -> Option<AuthIdentit
     ) {
         return Some(ident);
     }
+    if let Some(source) = source {
+        if !locked {
+            log::warn!("A wrong root key was refused from {source}");
+        }
+        state.lockout.count(&source);
+        return None;
+    }
+    // A key that is none signs nobody in by a header beside it: a proxy may let what has a key past
+    // its sign-in, for the app.
+    if auth::bearer(headers).is_some() {
+        return None;
+    }
     if !settings.proxy_enabled()
         || !state
             .proxy_check
@@ -69,12 +60,14 @@ pub fn identify_any(state: &AppState, headers: &HeaderMap) -> Option<AuthIdentit
     {
         return None;
     }
-    if cross_site(state, headers) {
+    // The browser's cookies of the proxy go with what another site's page asks, too.
+    if net::of_another_site(headers) {
         return None;
     }
     let (name, groups) = proxy_auth::named(&settings, headers)?;
     match signin::ensure_login(&db, &settings, &name, "proxy", "", &groups, now) {
         Ok(admitted) => Some(AuthIdentity {
+            owner: admitted.profile_id.clone(),
             profile_id: admitted.profile_id,
             profile_name: admitted.profile_name,
             is_admin: admitted.is_admin && !admitted.held,
@@ -86,8 +79,9 @@ pub fn identify_any(state: &AppState, headers: &HeaderMap) -> Option<AuthIdentit
         }),
         Err(refused) => {
             log::debug!(
-                "The proxy's sign-in of '{name}' is refused: {}",
-                refused.message()
+                "The proxy's sign-in of '{}' is refused: {}",
+                net::printable(&name),
+                net::printable(refused.message())
             );
             None
         }
@@ -140,7 +134,7 @@ pub fn sign_out(state: &AppState, headers: &HeaderMap) -> Option<String> {
     let settings = settings(state);
     match ident.via {
         "oidc" => {
-            signin::end_sign_in(&state.db(), &ident.profile_id, now_secs());
+            signin::end_sign_in(&state.db(), &ident.owner);
             // A page that goes to the provider by itself would sign straight in again.
             (settings.auto_sign_in == "oidc")
                 .then(|| {
@@ -151,7 +145,7 @@ pub fn sign_out(state: &AppState, headers: &HeaderMap) -> Option<String> {
                 .flatten()
         }
         "proxy" => {
-            signin::end_sign_in(&state.db(), &ident.profile_id, now_secs());
+            signin::end_sign_in(&state.db(), &ident.owner);
             Some(settings.proxy_auth_logout_url).filter(|url| !url.is_empty())
         }
         _ => None,
@@ -232,7 +226,10 @@ fn flow_cookie(value: &str, seconds: u64, secure: bool) -> String {
 }
 
 fn failed(code: &str, detail: &str, secure: bool) -> Response {
-    log::warn!("An OpenID Connect sign-in was refused ({code}): {detail}");
+    log::warn!(
+        "An OpenID Connect sign-in was refused ({code}): {}",
+        net::printable(detail)
+    );
     onward(
         &format!("{HOME}#signin-error={}", oidc::encode(code)),
         &[flow_cookie("", 0, secure)],
@@ -252,8 +249,7 @@ pub async fn api_oidc_login(
             "no OpenID Connect provider is set up",
         );
     }
-    let bucket = net::client_ip(&state.proxies, &headers)
-        .map_or_else(|| "unknown".to_owned(), |ip| ip.to_string());
+    let bucket = net::source(&state.proxies, &headers);
     if !state.rate_limiter.allow(
         &format!("oidc:{bucket}"),
         30,
@@ -350,7 +346,7 @@ pub async fn api_oidc_callback(
             &settings,
             &person.name,
             "oidc",
-            &person.subject,
+            &person.account,
             &person.groups,
             now,
         )
@@ -374,8 +370,9 @@ pub async fn api_oidc_callback(
         Err((code, detail)) => failed(code, &detail, secure),
         Ok((admitted, token)) => {
             log::info!(
-                "'{}' signed in with OpenID Connect{}{}",
-                person.name,
+                "'{}' signed in from {} with OpenID Connect{}{}",
+                net::printable(&person.name),
+                net::source(&state.proxies, &headers),
                 if admitted.created {
                     ", a new login"
                 } else {
@@ -415,7 +412,7 @@ fn admin_view(state: &AppState, headers: &HeaderMap) -> Value {
             "https": net::is_https(&state.proxies, headers),
             "request_url": net::request_url(&state.proxies, headers),
             "public_url": public_url,
-            "public_url_set": std::env::var("EMUSERVER_PUBLIC_URL").is_ok_and(|v| !v.trim().is_empty()),
+            "public_url_set": net::set_public_url().is_some(),
         },
         "proxy": state.proxy_check.view(&settings, &state.proxies),
         "urls": {
@@ -451,7 +448,7 @@ pub async fn api_signin_put(
     let names: Vec<&String> = changes.keys().collect();
     log::info!(
         "{} changed the sign-in settings: {names:?}",
-        ident.profile_name
+        net::printable(&ident.profile_name)
     );
     no_store(Json(admin_view(&state, &headers)).into_response())
 }
@@ -534,7 +531,7 @@ pub async fn api_profile_patch(
         Ok(i) => i,
         Err(resp) => return resp,
     };
-    if id == ident.profile_id && (req.is_admin == Some(false) || req.disabled == Some(true)) {
+    if (id == ident.owner || id == ident.profile_id) && (req.is_admin == Some(false) || req.disabled == Some(true)) {
         return error(
             StatusCode::BAD_REQUEST,
             "an admin does not shut themself out",
@@ -579,8 +576,15 @@ pub async fn api_profile_patch(
     match result {
         Err(e) => error(StatusCode::BAD_REQUEST, e),
         Ok(login) => {
-            if req.disabled == Some(true) || req.is_admin.is_some() {
-                state.live.cut(|who| who.profile_id == id);
+            log::info!(
+                "{} changed the login of {}",
+                net::printable(&ident.profile_name),
+                net::printable(&id)
+            );
+            if req.disabled == Some(true) {
+                gate::end_all_of(&state, &id, "The host's login was switched off");
+            } else {
+                gate::cut(&state);
             }
             let db = state.db();
             let profile = crate::admin::list_profiles(&db)

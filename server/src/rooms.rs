@@ -93,6 +93,10 @@ pub enum Out {
     Binary(Vec<u8>),
 }
 
+/// How long a socket is silent before it is pinged: a proxy ends one that nothing goes over, many of
+/// them after a minute.
+pub const KEEP_OPEN: Duration = Duration::from_secs(25);
+
 /// Maximum number of binary media frames buffered per recipient before dropping new frames.
 const MEDIA_QUEUE: usize = 64;
 
@@ -747,6 +751,7 @@ impl Rooms {
     }
 
     /// Whether an active room is playing this stream right now.
+    #[cfg(test)]
     #[must_use]
     pub fn owns_stream(&self, stream_id: &str) -> bool {
         self.lock().values().any(|r| r.lock().stream.id == stream_id)
@@ -867,6 +872,15 @@ impl Rooms {
         self.lock().remove(&room.id);
     }
 
+    /// Ends the rooms that a profile hosts.
+    pub fn end_of(&self, profile_id: &str, reason: &str) {
+        let theirs: Vec<Arc<Room>> =
+            self.lock().values().filter(|r| r.host.profile_id == profile_id).cloned().collect();
+        for room in theirs {
+            self.end_because(&room, reason);
+        }
+    }
+
     /// Ends the rooms whose game ended by itself (it was quit, or it stopped), unless another
     /// game is being started in their place.
     pub fn sweep(&self) {
@@ -915,24 +929,27 @@ pub async fn knock_socket(
             return;
         }
     };
+    let knocking = Knocking { room: Arc::clone(&room), id: knock_id };
     let waiting = FromRoom::Waiting { text: "Waiting for the host to approve your request...".into() };
     if socket.send(AxumMsg::Text(waiting.to_text().into())).await.is_err() {
-        room.cancel_knock(&knock_id);
         return;
     }
     let (mut sink, mut stream) = socket.split();
     let decision = loop {
         tokio::select! {
-            res = &mut rx => break Some(res),
-            msg = stream.next() => match msg {
-                Some(Ok(AxumMsg::Close(_))) | Some(Err(_)) | None => {
-                    room.cancel_knock(&knock_id);
+            () = tokio::time::sleep(KEEP_OPEN) => {
+                if sink.send(AxumMsg::Ping(Vec::new().into())).await.is_err() {
                     break None;
                 }
+            }
+            res = &mut rx => break Some(res),
+            msg = stream.next() => match msg {
+                Some(Ok(AxumMsg::Close(_))) | Some(Err(_)) | None => break None,
                 Some(Ok(_)) => {}
             }
         }
     };
+    drop(knocking);
     match decision {
         Some(Ok(Ok(role))) => {
             let coming = match role {
@@ -962,23 +979,25 @@ pub async fn room_socket(rooms: Arc<Rooms>, room: Arc<Room>, socket: WebSocket, 
     let Ok((id, rx)) = room.join(&name, coming, &client) else { return };
     rooms.plug(&room);
     let (mut sink, mut stream) = socket.split();
-    let writer = tokio::spawn(async move {
+    let mut here = Here { rooms, room, id, writer: None };
+    here.writer = Some(tokio::spawn(async move {
         loop {
-            let out = rx.next().await;
-            let sent = match out {
-                Out::Text(text) => sink.send(AxumMsg::Text(text.into())).await,
-                Out::Binary(bytes) => sink.send(AxumMsg::Binary(bytes.into())).await,
+            let sent = match tokio::time::timeout(KEEP_OPEN, rx.next()).await {
+                Ok(Out::Text(text)) => sink.send(AxumMsg::Text(text.into())).await,
+                Ok(Out::Binary(bytes)) => sink.send(AxumMsg::Binary(bytes.into())).await,
+                Err(_) => sink.send(AxumMsg::Ping(Vec::new().into())).await,
             };
             if sent.is_err() {
                 break;
             }
         }
-    });
+    }));
+    let (rooms, room) = (&here.rooms, &here.room);
     while let Some(Ok(message)) = stream.next().await {
         match message {
             AxumMsg::Text(text) => {
                 if let Some(ask) = ToRoom::parse(text.as_str()) {
-                    rooms.hear(&room, id, ask);
+                    rooms.hear(room, id, ask);
                 }
             }
             AxumMsg::Binary(bytes) => {
@@ -991,8 +1010,37 @@ pub async fn room_socket(rooms: Arc<Rooms>, room: Arc<Room>, socket: WebSocket, 
             break;
         }
     }
-    writer.abort();
-    rooms.leave(&room, id);
+}
+
+/// Someone whose room socket is open. They leave the room with it, however it ends.
+struct Here {
+    rooms: Arc<Rooms>,
+    room: Arc<Room>,
+    id: u32,
+    writer: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for Here {
+    fn drop(&mut self) {
+        if let Some(writer) = &self.writer {
+            writer.abort();
+        }
+        if tokio::runtime::Handle::try_current().is_ok() {
+            self.rooms.leave(&self.room, self.id);
+        }
+    }
+}
+
+/// A knock that waits for its answer. It is taken back with its socket.
+struct Knocking {
+    room: Arc<Room>,
+    id: String,
+}
+
+impl Drop for Knocking {
+    fn drop(&mut self) {
+        self.room.cancel_knock(&self.id);
+    }
 }
 
 /// What a message to the game becomes from someone: it is held to what they may do, and a
@@ -1064,7 +1112,17 @@ pub async fn game_socket(room: Arc<Room>, member: Member, client: WebSocket, soc
         }
     };
     let down = async {
-        while let Some(Ok(message)) = u_stream.next().await {
+        loop {
+            let message = match tokio::time::timeout(KEEP_OPEN, u_stream.next()).await {
+                Ok(Some(Ok(message))) => message,
+                Ok(_) => break,
+                Err(_) => {
+                    if c_sink.send(AxumMsg::Ping(Vec::new().into())).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+            };
             let TungMsg::Text(text) = message else {
                 if matches!(message, TungMsg::Close(_)) {
                     break;

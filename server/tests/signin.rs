@@ -1,282 +1,12 @@
 //! Signing in from elsewhere, against the real program: a reverse proxy that signs people in, and an
 //! OpenID Connect provider, each a made-up one on loopback.
 
-use std::collections::HashMap;
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+mod common;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use ring::rand::SystemRandom;
-use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair as _};
+use std::net::TcpListener;
+
+use common::{Provider, Server, forward_auth_proxy, free_port, get, now, proxy_env, send};
 use serde_json::{Value, json};
-
-struct Server {
-    _home: tempfile::TempDir,
-    child: Child,
-    url: String,
-    root: String,
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
-        .expect("a port")
-        .port()
-}
-
-/// An answer: its status, its headers (names in lower case), and its body.
-struct Answer {
-    status: u16,
-    headers: HashMap<String, String>,
-    body: String,
-}
-
-impl Answer {
-    fn json(&self) -> Value {
-        serde_json::from_str(&self.body).unwrap_or(Value::Null)
-    }
-
-    /// The value of a cookie that the answer sets.
-    fn cookie(&self, name: &str) -> Option<String> {
-        let all = self.headers.get("set-cookie")?;
-        all.split('\n').find_map(|c| {
-            c.strip_prefix(&format!("{name}="))
-                .map(|v| v.split(';').next().unwrap_or("").to_owned())
-        })
-    }
-}
-
-fn send(method: &str, url: &str, headers: &[(&str, &str)], body: &str) -> Answer {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .max_redirects(0)
-        .build()
-        .into();
-    let mut request = ureq::http::Request::builder().method(method).uri(url);
-    for (name, value) in headers {
-        request = request.header(*name, *value);
-    }
-    if !body.is_empty() {
-        request = request.header("content-type", "application/json");
-    }
-    let mut answer = agent
-        .run(request.body(body.as_bytes().to_vec()).expect("a request"))
-        .expect("an answer");
-    let mut kept: HashMap<String, String> = HashMap::new();
-    for (name, value) in answer.headers() {
-        let entry = kept.entry(name.as_str().to_owned()).or_default();
-        if !entry.is_empty() {
-            entry.push('\n');
-        }
-        entry.push_str(value.to_str().unwrap_or(""));
-    }
-    let status = answer.status().as_u16();
-    let body = answer.body_mut().read_to_string().unwrap_or_default();
-    Answer {
-        status,
-        headers: kept,
-        body,
-    }
-}
-
-fn get(url: &str, headers: &[(&str, &str)]) -> Answer {
-    send("GET", url, headers, "")
-}
-
-impl Server {
-    fn start(env: &[(&str, String)]) -> Self {
-        Self::start_on(free_port(), env)
-    }
-
-    fn start_on(port: u16, env: &[(&str, String)]) -> Self {
-        let home = tempfile::tempdir().expect("a folder");
-        for folder in ["library", "web", "cores", "data"] {
-            std::fs::create_dir_all(home.path().join(folder)).expect("a folder");
-        }
-        let mut command = Command::new(env!("CARGO_BIN_EXE_emuserver"));
-        command
-            .env("EMUSERVER_BIND", format!("127.0.0.1:{port}"))
-            .env("EMUSERVER_CORE_DOWNLOADS", "off")
-            .env("EMUSERVER_DATA_DIR", home.path().join("data"))
-            .env("EMUSERVER_ROMS_DIR", home.path().join("library"))
-            .env("EMUSERVER_CORES_DIR", home.path().join("cores"))
-            .env("EMUSERVER_WEB_DIR", home.path().join("web"))
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        for (name, value) in env {
-            command.env(name, value);
-        }
-        let child = command.spawn().expect("the server");
-        let url = format!("http://127.0.0.1:{port}");
-        let end = Instant::now() + Duration::from_secs(15);
-        while ureq::get(format!("{url}/api/auth/config")).call().is_err() {
-            assert!(Instant::now() < end, "the server did not start");
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let root = std::fs::read_to_string(home.path().join("data/root_key"))
-            .expect("the root key")
-            .trim()
-            .to_owned();
-        Self {
-            _home: home,
-            child,
-            url,
-            root,
-        }
-    }
-
-    fn bearer(&self) -> String {
-        format!("Bearer {}", self.root)
-    }
-}
-
-/// A request as the made-up servers read it: its method, path, headers and body.
-type Request = (String, String, Vec<(String, String)>, Vec<u8>);
-
-/// Reads an HTTP request: its method, path, headers (in lower case) and body.
-fn read_request(stream: &mut TcpStream) -> Option<Request> {
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 4096];
-    let head_end = loop {
-        let n = stream.read(&mut chunk).ok()?;
-        if n == 0 {
-            return None;
-        }
-        buf.extend_from_slice(&chunk[..n]);
-        if let Some(at) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break at;
-        }
-    };
-    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
-    let mut lines = head.split("\r\n");
-    let mut first = lines.next()?.split_whitespace();
-    let (method, path) = (first.next()?.to_owned(), first.next()?.to_owned());
-    let headers: Vec<(String, String)> = lines
-        .filter_map(|l| {
-            l.split_once(':')
-                .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_owned()))
-        })
-        .collect();
-    let len = headers
-        .iter()
-        .find(|(k, _)| k == "content-length")
-        .and_then(|(_, v)| v.parse().ok())
-        .unwrap_or(0);
-    let mut body = buf[head_end + 4..].to_vec();
-    while body.len() < len {
-        let n = stream.read(&mut chunk).ok()?;
-        if n == 0 {
-            break;
-        }
-        body.extend_from_slice(&chunk[..n]);
-    }
-    Some((method, path, headers, body))
-}
-
-fn respond(stream: &mut TcpStream, status: u16, headers: &[(String, String)], body: &str) {
-    let mut head = format!(
-        "HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n",
-        body.len()
-    );
-    for (k, v) in headers {
-        head.push_str(&format!("{k}: {v}\r\n"));
-    }
-    let _ = stream.write_all(format!("{head}\r\n{body}").as_bytes());
-}
-
-/// A reverse proxy in forward-auth mode in front of `backend`: a browser with the cookie
-/// `sso=<name>` is signed in as that person, whose groups it names (`admins` for alice), and the
-/// sign-in headers a visitor sends are always replaced. Any other browser is sent to its sign-in
-/// page.
-fn forward_auth_proxy(listener: TcpListener, backend: String) {
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { continue };
-            let backend = backend.clone();
-            std::thread::spawn(move || {
-                let Some((method, path, headers, body)) = read_request(&mut stream) else {
-                    return;
-                };
-                let cookie = headers
-                    .iter()
-                    .find(|(k, _)| k == "cookie")
-                    .map(|(_, v)| v.clone())
-                    .unwrap_or_default();
-                let Some(name) = cookie
-                    .split(';')
-                    .find_map(|c| c.trim().strip_prefix("sso=").map(str::to_owned))
-                else {
-                    respond(
-                        &mut stream,
-                        302,
-                        &[("location".into(), "https://auth.example/".into())],
-                        "",
-                    );
-                    return;
-                };
-                let agent: ureq::Agent = ureq::Agent::config_builder()
-                    .http_status_as_error(false)
-                    .max_redirects(0)
-                    .build()
-                    .into();
-                let mut request = ureq::http::Request::builder()
-                    .method(method.as_str())
-                    .uri(format!("{backend}{path}"));
-                for (k, v) in &headers {
-                    if !matches!(
-                        k.as_str(),
-                        "remote-user" | "remote-groups" | "host" | "content-length" | "connection"
-                    ) {
-                        request = request.header(k.as_str(), v.as_str());
-                    }
-                }
-                let groups = if name == "alice" {
-                    "admins,players"
-                } else {
-                    "players"
-                };
-                request = request
-                    .header("Remote-User", name.as_str())
-                    .header("Remote-Groups", groups);
-                let Ok(mut answer) = agent.run(request.body(body).expect("a request")) else {
-                    respond(&mut stream, 502, &[], "");
-                    return;
-                };
-                let status = answer.status().as_u16();
-                let kept: Vec<(String, String)> = answer
-                    .headers()
-                    .iter()
-                    .filter(|(k, _)| matches!(k.as_str(), "content-type" | "set-cookie"))
-                    .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_owned()))
-                    .collect();
-                let text = answer.body_mut().read_to_string().unwrap_or_default();
-                respond(&mut stream, status, &kept, &text);
-            });
-        }
-    });
-}
-
-fn proxy_env(public: &str) -> Vec<(&'static str, String)> {
-    vec![
-        ("EMUSERVER_TRUSTED_PROXIES", "127.0.0.1".into()),
-        ("EMUSERVER_PROXY_AUTH_USER_HEADER", "Remote-User".into()),
-        ("EMUSERVER_PROXY_AUTH_GROUPS_HEADER", "Remote-Groups".into()),
-        ("EMUSERVER_ADMIN_GROUP", "admins".into()),
-        ("EMUSERVER_HOLD_NEW_USERS", "false".into()),
-        ("EMUSERVER_PUBLIC_URL", public.into()),
-    ]
-}
 
 #[test]
 fn a_proxy_that_signs_people_in_is_believed_once_the_check_finds_it_sets_the_headers() {
@@ -403,127 +133,6 @@ fn a_proxy_that_passes_a_visitors_headers_on_signs_nobody_in() {
         config["proxy"].is_null() && config["oidc"].is_null() && config["root"] == true,
         "{config}"
     );
-}
-
-/// A made-up OpenID Connect provider. The next ID token says what `claims` holds, with the nonce
-/// of the last authorize request.
-struct Provider {
-    issuer: String,
-    claims: Arc<Mutex<Value>>,
-}
-
-fn now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64)
-}
-
-impl Provider {
-    fn start() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
-        let issuer = format!("http://{}", listener.local_addr().expect("an address"));
-        let rng = SystemRandom::new();
-        let pkcs8 =
-            EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).expect("a key");
-        let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng)
-            .expect("a key");
-        let point = key.public_key().as_ref().to_vec();
-        let jwk = json!({ "kty": "EC", "crv": "P-256", "kid": "k1", "alg": "ES256",
-            "x": URL_SAFE_NO_PAD.encode(&point[1..33]), "y": URL_SAFE_NO_PAD.encode(&point[33..]) });
-        let claims = Arc::new(Mutex::new(json!({})));
-        let (kept, iss) = (claims.clone(), issuer.clone());
-        let nonce = Arc::new(Mutex::new(String::new()));
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { continue };
-                let Some((_, path, _, _)) = read_request(&mut stream) else {
-                    continue;
-                };
-                let body = if path.starts_with("/.well-known/openid-configuration") {
-                    json!({ "issuer": iss, "authorization_endpoint": format!("{iss}/authorize"),
-                        "token_endpoint": format!("{iss}/token"), "jwks_uri": format!("{iss}/jwks"),
-                        "end_session_endpoint": format!("{iss}/logout") })
-                } else if path == "/jwks" {
-                    json!({ "keys": [jwk] })
-                } else if let Some(query) = path.strip_prefix("/authorize?") {
-                    let found = query
-                        .split('&')
-                        .find_map(|p| p.strip_prefix("nonce="))
-                        .unwrap_or("");
-                    *nonce.lock().expect("nonce") = found.to_owned();
-                    json!({})
-                } else if path == "/token" {
-                    let mut claims = kept.lock().expect("claims").clone();
-                    claims["iss"] = json!(iss);
-                    claims["aud"] = json!("emuserver");
-                    claims["exp"] = json!(now() + 300);
-                    claims["nonce"] = json!(nonce.lock().expect("nonce").clone());
-                    let head =
-                        URL_SAFE_NO_PAD.encode(json!({ "alg": "ES256", "kid": "k1" }).to_string());
-                    let payload = URL_SAFE_NO_PAD.encode(claims.to_string());
-                    let signed = format!("{head}.{payload}");
-                    let sig = key
-                        .sign(&SystemRandom::new(), signed.as_bytes())
-                        .expect("a signature");
-                    json!({ "access_token": "at", "token_type": "Bearer",
-                        "id_token": format!("{signed}.{}", URL_SAFE_NO_PAD.encode(sig.as_ref())) })
-                } else {
-                    json!({})
-                };
-                respond(
-                    &mut stream,
-                    200,
-                    &[("content-type".into(), "application/json".into())],
-                    &body.to_string(),
-                );
-            }
-        });
-        Self { issuer, claims }
-    }
-
-    /// The browser's whole way through the provider, as `who`: the session cookie it ends with,
-    /// or where the page was sent with the reason.
-    fn sign_in(&self, server: &Server, who: Value) -> Result<String, String> {
-        *self.claims.lock().expect("claims") = who;
-        let login = get(&format!("{}/api/auth/oidc/login", server.url), &[]);
-        assert_eq!(login.status, 302, "{}", login.body);
-        let to = login
-            .headers
-            .get("location")
-            .expect("the provider's address")
-            .clone();
-        assert!(
-            to.starts_with(&format!("{}/authorize?", self.issuer)),
-            "{to}"
-        );
-        let flow = login.cookie("ef_oidc").expect("the flow's cookie");
-        let state = to
-            .split('&')
-            .find_map(|p| p.strip_prefix("state="))
-            .expect("a state")
-            .to_owned();
-        get(&to, &[]);
-        let back = get(
-            &format!(
-                "{}/api/auth/oidc/callback?state={state}&code=abc",
-                server.url
-            ),
-            &[("cookie", &format!("ef_oidc={flow}"))],
-        );
-        assert_eq!(back.status, 200);
-        match back.cookie("ef_session").filter(|c| !c.is_empty()) {
-            Some(session) => Ok(format!("ef_session={session}")),
-            None => Err(back
-                .body
-                .split("url=")
-                .nth(1)
-                .unwrap_or("")
-                .split('"')
-                .next()
-                .unwrap_or("")
-                .to_owned()),
-        }
-    }
 }
 
 #[test]
@@ -722,4 +331,181 @@ fn an_admin_writes_the_sign_in_settings_and_the_root_key_can_be_switched_off() {
         get(&format!("{}/api/auth/config", off.url), &[]).json()["root"],
         false
     );
+}
+
+#[test]
+fn a_header_that_a_visitor_wrote_makes_nobody_of_them() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
+    let proxy = format!("http://{}", listener.local_addr().expect("an address"));
+    // The proxy of another address is trusted: what comes from here is a visitor's.
+    let mut env = proxy_env(&proxy);
+    env[0].1 = "10.255.255.1".into();
+    let server = Server::start(&env);
+    forward_auth_proxy(listener, server.url.clone());
+    let written = [
+        ("Remote-User", "alice"),
+        ("Remote-Groups", "admins"),
+        ("x-forwarded-for", "10.255.255.1"),
+        ("x-emuserver-peer", "10.255.255.1"),
+        ("x-emuserver-https", "1"),
+        ("x-forwarded-proto", "https"),
+        ("x-forwarded-host", "evil.example"),
+    ];
+    let me = get(&format!("{}/api/me", server.url), &written).json();
+    assert_eq!(me["authenticated"], false, "{me}");
+    let mut with_key = written.to_vec();
+    let bearer = server.bearer();
+    with_key.push(("authorization", &bearer));
+    let arrival = get(&format!("{}/api/server/signin", server.url), &with_key).json()["arrival"].clone();
+    assert_eq!(
+        (arrival["peer"].clone(), arrival["client"].clone(), arrival["trusted"].clone(), arrival["https"].clone()),
+        (json!("127.0.0.1"), json!("127.0.0.1"), json!(false), json!(false)),
+        "{arrival}"
+    );
+    assert!(!arrival["request_url"].as_str().unwrap_or("").contains("evil"), "{arrival}");
+
+    // From the trusted proxy: a key that is none, which a proxy may let past its sign-in, is not
+    // made good by a name beside it; and a server whose public address is not set asks nobody that
+    // a visitor names.
+    let port = free_port();
+    let mut env = proxy_env("");
+    env.push(("EMUSERVER_PROXY_AUTH_UNCHECKED", "true".into()));
+    let server = Server::start_on(port, &env);
+    let games = format!("{}/api/games", server.url);
+    assert_eq!(get(&games, &[("Remote-User", "alice")]).status, 200, "unchecked takes the proxy's word");
+    assert_eq!(get(&games, &[("Remote-User", "alice"), ("authorization", "Bearer efk_00_00")]).status, 401);
+    let trap = TcpListener::bind("127.0.0.1:0").expect("a port");
+    trap.set_nonblocking(true).expect("a listener");
+    let named = trap.local_addr().expect("an address").to_string();
+    let server = Server::start(&proxy_env(""));
+    let visitor = [("Remote-User", "alice"), ("host", named.as_str()), ("x-forwarded-host", named.as_str()), ("cookie", "sso=alice")];
+    assert_eq!(get(&format!("{}/api/me", server.url), &visitor).json()["authenticated"], false);
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert!(trap.accept().is_err(), "nobody was asked");
+    let view = server.get(&server.root, "/api/server/signin").json();
+    assert!(view["proxy"]["result"]["detail"].as_str().unwrap_or("").contains("EMUSERVER_PUBLIC_URL"), "{view}");
+}
+
+fn oidc_env(provider: &Provider) -> Vec<(&'static str, String)> {
+    vec![
+        ("EMUSERVER_OIDC_ISSUER", provider.issuer.clone()),
+        ("EMUSERVER_OIDC_CLIENT_ID", "emuserver".into()),
+        ("EMUSERVER_OIDC_CLIENT_SECRET", "s3cret".into()),
+        ("EMUSERVER_ADMIN_GROUP", "admins".into()),
+        ("EMUSERVER_HOLD_NEW_USERS", "false".into()),
+    ]
+}
+
+#[test]
+fn an_id_token_that_is_not_right_in_every_part_signs_nobody_in() {
+    let provider = Provider::start();
+    let server = Server::start(&oidc_env(&provider));
+    let who = |more: Value| {
+        let mut claims = json!({ "sub": "u-1", "preferred_username": "eve" });
+        for (name, value) in more.as_object().expect("claims") {
+            claims[name] = value.clone();
+        }
+        claims
+    };
+    for (what, wrong) in [
+        ("a signature of something else", json!({ "forged": true })),
+        ("no signature", json!({ "alg": "none" })),
+        ("a signature with a shared secret", json!({ "alg": "HS256" })),
+        ("a key that the provider has not", json!({ "kid": "k9" })),
+        ("another issuer", json!({ "iss": "https://evil.example" })),
+        ("another client", json!({ "aud": "other" })),
+        ("a token given to another client", json!({ "aud": ["emuserver", "other"], "azp": "other" })),
+        ("a token that ended", json!({ "exp": now() - 600 })),
+        ("a token of tomorrow", json!({ "iat": now() + 86_400 })),
+        ("the nonce of another sign-in", json!({ "nonce": "replayed" })),
+        ("no account", json!({ "sub": "" })),
+    ] {
+        let end = provider.sign_in(&server, who(wrong));
+        assert_eq!(end.unwrap_err(), "../../../#signin-error=token", "{what}");
+    }
+    let none = provider.sign_in(&server, json!({ "sub": "u-1" }));
+    assert_eq!(none.unwrap_err(), "../../../#signin-error=claim");
+    let logins = server.get(&server.root, "/api/server/signin").json()["logins"].clone();
+    assert_eq!(logins, json!([]), "none of them left a login");
+    // What the provider wrote stays on one line of the log.
+    let refused = get(
+        &format!("{}/api/auth/oidc/callback?error=x&error_description=a%0A%5BINFO%5D%20Admin%20signed%20in", server.url),
+        &[],
+    );
+    assert_eq!(refused.status, 200);
+    assert!(!server.log().lines().any(|l| l.starts_with("[INFO] Admin")), "{}", server.log());
+    // Two minutes of the clocks being apart are fine.
+    assert!(provider.sign_in(&server, who(json!({ "iat": now() + 60, "exp": now() - 60 }))).is_ok());
+}
+
+#[test]
+fn an_account_keeps_its_login_and_a_login_its_account() {
+    let provider = Provider::start();
+    let mut env = oidc_env(&provider);
+    env.push(("EMUSERVER_PUBLIC_URL", "https://games.example.com".into()));
+    let server = Server::start(&env);
+    // The address to come back to is the setting's, whatever the request says.
+    let login = get(&format!("{}/api/auth/oidc/login", server.url), &[("host", "evil.example"), ("x-forwarded-host", "evil.example")]);
+    let to = login.headers.get("location").cloned().unwrap_or_default();
+    assert!(to.contains("redirect_uri=https%3A%2F%2Fgames.example.com%2Fapi%2Fauth%2Foidc%2Fcallback"), "{to}");
+
+    let me = |browser: &str| server.get(browser, "/api/me").json();
+    let bob = provider.sign_in(&server, json!({ "sub": "b-1", "preferred_username": "bob" })).unwrap();
+    let id = me(&bob)["profile_id"].clone();
+    // Renamed at the provider, bob is still bob here; and who takes the old name is somebody else.
+    let renamed = provider.sign_in(&server, json!({ "sub": "b-1", "preferred_username": "robert" })).unwrap();
+    assert_eq!(me(&renamed)["profile_id"], id);
+    let taker = provider.sign_in(&server, json!({ "sub": "x-9", "preferred_username": "bob" }));
+    assert_eq!(taker.unwrap_err(), "../../../#signin-error=bound");
+
+    // A group that is taken away at the provider is gone with the next sign-in, in every browser.
+    let admin = provider.sign_in(&server, json!({ "sub": "a-1", "preferred_username": "alice", "groups": ["admins"] })).unwrap();
+    assert_eq!(me(&admin)["is_admin"], true);
+    let later = provider.sign_in(&server, json!({ "sub": "a-1", "preferred_username": "alice", "groups": [] })).unwrap();
+    assert_eq!((me(&admin)["is_admin"].clone(), me(&later)["is_admin"].clone()), (json!(false), json!(false)));
+
+    // A device's key sleeps while its login is signed out, and wakes with it.
+    let path = format!("/api/server/profiles/{}", id.as_str().expect("an id"));
+    let made = server.ask(&server.root, "POST", "/api/server/keys", &json!({ "name": "phone", "profile_id": id })).json();
+    let key = made["key"].as_str().expect("a key").to_owned();
+    assert_eq!(server.get(&key, "/api/games").status, 200);
+    server.ask(&bob, "POST", "/api/auth/logout", &Value::Null);
+    assert_eq!((server.get(&bob, "/api/games").status, server.get(&key, "/api/games").status), (401, 401));
+    let again = provider.sign_in(&server, json!({ "sub": "b-1", "preferred_username": "bob" })).unwrap();
+    assert_eq!(server.get(&key, "/api/games").status, 200);
+
+    // The login is switched off, on again, and taken away: its browsers are out each time.
+    assert_eq!(server.ask(&server.root, "PATCH", &path, &json!({ "disabled": true })).status, 200);
+    assert_eq!((server.get(&again, "/api/games").status, server.get(&key, "/api/games").status), (401, 403));
+    let off = provider.sign_in(&server, json!({ "sub": "b-1", "preferred_username": "bob" }));
+    assert_eq!(off.unwrap_err(), "../../../#signin-error=disabled");
+    server.ask(&server.root, "PATCH", &path, &json!({ "disabled": false }));
+    let again = provider.sign_in(&server, json!({ "sub": "b-1", "preferred_username": "bob" })).unwrap();
+    assert_eq!(server.ask(&server.root, "PATCH", &path, &json!({ "login": null })).status, 200);
+    assert_eq!(server.get(&again, "/api/games").status, 401, "no login, no sign-in");
+}
+
+#[test]
+fn a_root_key_that_was_replaced_or_switched_off_takes_its_browsers_with_it() {
+    let port = free_port();
+    let server = Server::start_on(port, &[]);
+    let browser = server.sign_in(&server.root);
+    let (_, device, _) = server.person("Player");
+    let phone = server.sign_in(&device);
+    let games = |s: &Server, who: &str| s.get(who, "/api/games").status;
+    let server = server.again(port, &[]);
+    assert_eq!((games(&server, &browser), games(&server, &phone)), (200, 200), "a start changes nothing");
+    let server = server.again(port, &[("EMUSERVER_ROOT_SIGN_IN", "false".into())]);
+    assert_eq!((games(&server, &browser), games(&server, &phone)), (401, 200));
+    std::fs::remove_file(server.home.path().join("data/root_key")).expect("the key's file");
+    let old = server.root.clone();
+    let server = server.again(port, &[]);
+    assert_ne!(server.root, old);
+    assert_eq!((games(&server, &old), games(&server, &browser), games(&server, &phone)), (401, 401, 200));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(server.home.path().join("data/root_key")).expect("a file").permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
 }
