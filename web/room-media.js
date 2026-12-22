@@ -444,6 +444,7 @@ export class RoomMedia {
       if (at === view.at) continue;
       view.at = at;
       view.box.style.display = tile ? "block" : "none";
+      view.place = tile?.rect.map((v) => v / dpr);
       if (!tile) continue;
       const [[x, y, w, h], [sx, sy, sw, sh]] = [tile.rect, tile.shown].map((r) => r.map((v) => v / dpr));
       Object.assign(view.box.style, { left: `${sx}px`, top: `${sy}px`, width: `${sw}px`, height: `${sh}px` });
@@ -478,6 +479,7 @@ export class RoomMedia {
       camera: Boolean(this.camera),
       mic: Boolean(this.mic),
       seen: [...this.views].filter(([, v]) => v.seen).map(([id]) => id),
+      places: Object.fromEntries([...this.views].filter(([, v]) => v.place).map(([id, v]) => [id, v.place])),
       speaking: [...this.speaks],
       voices: [...this.players].filter(([, node]) => node).map(([id]) => id),
       tracks: [this.camera, this.mic].flatMap((d) => d?.stream.getTracks().map((t) => [t.kind, t.getSettings().deviceId]) || []),

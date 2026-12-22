@@ -70,12 +70,13 @@ def flips(page, member, seconds):
     }""", [member, seconds * 1000])
 
 
-def tile_picture(page, member):
+def colour(page, member):
+    """The colour in the upper half of a member's tile, as it is on the screen."""
     from PIL import Image
 
-    x, y, w, h = media_cpu.bar_place(page, f"Tile({member})")
-    shot = page.screenshot(clip={"x": x, "y": y, "width": w, "height": h})
-    return Image.open(io.BytesIO(shot)).convert("RGB")
+    x, y, w, h = media(page)["places"][str(member)]
+    shot = page.screenshot(clip={"x": x + w / 2, "y": y + h / 4, "width": 2, "height": 2})
+    return Image.open(io.BytesIO(shot)).convert("RGB").getpixel((0, 0))
 
 
 def main():
@@ -127,7 +128,7 @@ def main():
             until(guest.page, "Sam sees their own", f"window.__emuserver.media().seen.includes({sam})", 10)
             host.page.wait_for_timeout(500)
             for page in (host.page, guest.page):
-                red, green, blue = tile_picture(page, sam).getpixel((120, 60))
+                red, green, blue = colour(page, sam)
                 assert green > 100 > max(red, blue), f"the fake camera is green, the tile is {red, green, blue}"
             ok("the camera's picture is in the tile for both")
             shot(host.page, "camera.png")

@@ -20,7 +20,8 @@ session takes it from Selkies' own repository at the commit `session/Cargo.toml`
 ```sh
 cargo build --release -p emuserver
 cargo build --release -p emuserver-web --target wasm32-unknown-unknown
-cp target/wasm32-unknown-unknown/release/emuserver_web.wasm ../forge/crates/forge-wasm/js/emuforge-wasm.mjs web/
+cargo build --release --lib --manifest-path ../forge/crates/forge-stream/Cargo.toml --target wasm32-unknown-unknown --target-dir target
+cp target/wasm32-unknown-unknown/release/{emuserver_web,forge_stream}.wasm ../forge/crates/forge-wasm/js/emuforge-wasm.mjs web/
 
 EMUSERVER_ROMS_DIR="$HOME/Roms" ./target/release/emuserver
 ```
