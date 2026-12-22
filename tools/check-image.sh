@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Starts a container image with a folder of one made-up game, and checks what somebody who installs it
-# does first: the key, the page, the library, https, and that the game folder is only read.
+# does first: the key, the page, the library, https, that the game folder is only read, and that no key
+# gets in the log.
 #
 #   tools/check-image.sh IMAGE
 set -euo pipefail
@@ -14,7 +15,9 @@ end() {
   rmdir "$home" 2> /dev/null || true
 }
 trap end EXIT
-fail() { echo "FAIL $1" >&2; docker logs "$name" 2>&1 | tail -40 >&2; exit 1; }
+# A root key is efr_ and its secret, a device's key efk_, its id and its secret.
+secret='ef[a-z]_([0-9a-f]+_)?[0-9a-f]{32,}'
+fail() { echo "FAIL $1" >&2; docker logs "$name" 2>&1 | tail -40 | sed -E "s/$secret/(a key)/g" >&2; exit 1; }
 
 mkdir -p "$home/config" "$home/roms/nes"
 { printf 'NES\x1a\x01\x00'; head -c 16394 /dev/zero; } > "$home/roms/nes/Check (World).nes"
@@ -28,8 +31,8 @@ echo "ok   it answers"
 curl -fsk "$https/api/me" > /dev/null || fail "no https"
 echo "ok   over https too"
 key=$(docker exec "$name" cat /config/root_key)
-[[ $(docker logs "$name" 2>&1) == *"$key"* ]] || fail "the key is not in the log of the first start"
-echo "ok   the key is in the log"
+[[ "$key" =~ ^$secret$ ]] || fail "the root key does not look like one"
+echo "ok   the root key is in its file"
 [[ $(curl -fs --compressed "$http/") == *app.js* ]] || fail "no page"
 head=$(curl -fs -H 'Accept-Encoding: gzip' -D - -o /dev/null "$http/emuserver_web.wasm")
 [[ "${head,,}" == *"content-encoding: gzip"* ]] || fail "the page is not packed"
@@ -52,3 +55,14 @@ http="http://$(docker port "$name" 8000 | head -1)"
 for _ in $(seq 60); do curl -fs "$http/api/me" > /dev/null 2>&1 && break; sleep 0.5; done
 curl -fs -H "Authorization: Bearer $key" "$http/api/server/info" > /dev/null || fail "the key is another one after a restart"
 echo "ok   it starts again with the same key"
+curl -fs -o /dev/null -H 'Content-Type: application/json' -d "{\"key\":\"$key\"}" "$http/api/auth/login" || fail "the key does not sign in"
+device=$(curl -fs -H "Authorization: Bearer $key" -H 'Content-Type: application/json' -d '{"name":"Check"}' "$http/api/server/keys")
+[[ "$device" =~ $secret ]] || fail "no key for a device"
+for _ in $(seq 20); do
+  log=$(docker logs "$name" 2>&1)
+  [[ "$log" == *"made the key"* ]] && break
+  sleep 0.2
+done
+[[ "$log" =~ $secret ]] && fail "a key is in the log"
+[[ "$log" == *"made the key"* ]] || fail "the log does not say that a key was made"
+echo "ok   no key is in the log"

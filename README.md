@@ -42,8 +42,7 @@ The application can be accessed at:
 
 It makes its own certificate when it first starts, so your browser asks if you trust it.
 
-**The first sign-in** takes the root key, which is in the log of the first start and in
-`/config/root_key`:
+**The first sign-in** takes the root key, which is in `/config/root_key`. The log never has it:
 
 ```bash
 docker exec emuserver cat /config/root_key
