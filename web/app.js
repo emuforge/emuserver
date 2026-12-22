@@ -577,6 +577,29 @@ async function refreshServerInfo() {
   }
 }
 
+// The sign-in settings and logins, for an admin who did not come in with a device's key.
+async function refreshSignin(note = null) {
+  const view = await apiJson("api/server/signin");
+  const sb = writeUtf8(JSON.stringify({ view, note }));
+  ui.ef_set_server_signin(sb.ptr, sb.len);
+  sb.free();
+  requestDraw();
+  return view;
+}
+
+// Changes one of them, and shows what the server made of it.
+async function changeSignin(url, method, body, done) {
+  const res = await fetch(url, {
+    method,
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const said = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(said.message || said.error || `The server did not take that (${res.status})`);
+  await refreshSignin(typeof done === "function" ? done(said) : done);
+}
+
 async function refreshLibrary() {
   // What is coming is asked first: what came meanwhile is in the list.
   const [coming, ready, games, caps, streams] = await Promise.all([
@@ -997,6 +1020,37 @@ async function dispatchFrontAction(raw) {
     }
   } else if (msg.action === "server_revoke_key") {
     await apiJson(`api/server/keys/${encodeURIComponent(msg.id)}`, { method: "DELETE" });
+    await refreshServerInfo();
+  } else if (msg.action === "server_refresh_signin") {
+    await refreshSignin().catch(() => toast("Sign in with the root key or your account to see this"));
+  } else if (msg.action === "server_edit_signin") {
+    const setting = (await refreshSignin()).settings[msg.key];
+    if (!setting) return;
+    const now = setting.secret || setting.value === null ? "" : String(setting.value);
+    const value = await askText(
+      setting.variable,
+      setting.secret
+        ? "Write the secret. It is not shown again. Empty takes the environment's."
+        : "Empty takes the environment's.",
+      now,
+    );
+    if (value === null) return;
+    const text = value.trim();
+    const sent = text !== "" && typeof setting.value === "number" ? Number(text) : text;
+    await changeSignin("api/server/signin", "PUT", { [msg.key]: sent }, "Saved");
+  } else if (msg.action === "server_save_signin") {
+    await changeSignin("api/server/signin", "PUT", { [msg.key]: msg.value }, "Saved");
+  } else if (msg.action === "server_test_signin") {
+    toast("The server asks...");
+    await changeSignin("api/server/signin/test", "POST", { mode: msg.mode }, (said) =>
+      msg.mode === "oidc"
+        ? said.ok
+          ? "The provider answers as it should"
+          : `The provider: ${said.error || "no answer"}`
+        : `The proxy: ${said.result?.state || "?"}. ${said.result?.detail || ""}`,
+    );
+  } else if (msg.action === "server_patch_profile") {
+    await changeSignin(`api/server/profiles/${encodeURIComponent(msg.id)}`, "PATCH", msg.patch, "Done");
     await refreshServerInfo();
   } else if (msg.action === "server_signout") {
     const out = await fetch("api/auth/logout", { method: "POST", credentials: "same-origin" })
