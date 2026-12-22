@@ -110,7 +110,7 @@ fn targets(public: &str, proxies: &Proxies, headers: &HeaderMap) -> Vec<Target> 
     let Ok(uri) = public.parse::<axum::http::Uri>() else { return all };
     let usual = if uri.scheme_str() == Some("https") { 443 } else { 80 };
     let ports = [uri.port_u16().unwrap_or(usual), usual];
-    for address in proxies.single().chain(net::peer(headers).filter(|p| proxies.trusts(*p))) {
+    for address in proxies.single().into_iter().chain(net::peer(headers).filter(|p| proxies.trusts(*p))) {
         for port in ports {
             let one = Target { url: public.to_owned(), at: Some(SocketAddr::new(address, port)) };
             if !all.contains(&one) {

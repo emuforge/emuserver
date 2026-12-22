@@ -2169,6 +2169,7 @@ async fn main() {
     let (root_key, created) =
         auth::load_or_create_root_key(&data_dir).expect("root key initialization failed");
     let proxies = net::Proxies::from_env();
+    tokio::spawn(proxies.clone().follow());
     let signin_env = signin::Settings::from_env();
     let root_key_hash = auth::sha256_hex(root_key.as_bytes());
     let saves_dir = data_dir.join("saves");

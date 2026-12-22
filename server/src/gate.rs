@@ -28,6 +28,7 @@ fn refused(status: StatusCode, why: &str) -> Response {
 /// The middleware of the whole server.
 pub async fn gate(State(state): State<Arc<AppState>>, request: Request, next: Next) -> Response {
     let headers = request.headers();
+    net::tell_of_a_stranger(&state.proxies, headers);
     let path = request.uri().path();
     let api = path.starts_with("/api/");
     let changes = !matches!(*request.method(), Method::GET | Method::HEAD | Method::OPTIONS);

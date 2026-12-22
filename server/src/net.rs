@@ -10,27 +10,36 @@
 //! rest of the server reads it from the headers it already has.
 
 use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::Duration;
 
 use axum::extract::ConnectInfo;
 use axum::http::{HeaderMap, HeaderValue, header};
+
+/// How long the address of a proxy's name is waited for.
+const LOOK_UP: Duration = Duration::from_secs(2);
 
 /// The header [`stamp_peer`] writes the peer's address into. What a client sends under this name is
 /// thrown away first.
 pub const PEER_HEADER: &str = "x-emuserver-peer";
 
 /// The reverse proxies in front of this server, as addresses or networks (`10.0.0.5`,
-/// `172.16.0.0/12`, `fd00::/8`).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// `172.16.0.0/12`, `fd00::/8`), or by name: that of a container (`caddy`) is the simplest there, as
+/// its address can be another one after a restart.
+#[derive(Clone, Debug, Default)]
 pub struct Proxies {
     nets: Vec<(IpAddr, u32)>,
+    /// Each name with the addresses that it has now, which [`Proxies::follow`] keeps.
+    names: Arc<RwLock<Vec<(String, Vec<IpAddr>)>>>,
     text: String,
 }
 
 impl Proxies {
-    /// Reads a list separated by commas or spaces. What does not read as an address or a network is
-    /// left out, and said in `bad`.
+    /// Reads a list separated by commas or spaces. What does not read as an address, a network or a
+    /// name is left out, and said in `bad`.
     pub fn parse(text: &str) -> (Self, Vec<String>) {
         let mut nets = Vec::new();
+        let mut names = Vec::new();
         let mut bad = Vec::new();
         for entry in text
             .split([',', ' ', '\n', '\t'])
@@ -39,15 +48,18 @@ impl Proxies {
         {
             match network(entry) {
                 Some(net) => nets.push(net),
+                None if is_name(entry) => names.push((entry.to_owned(), Vec::new())),
                 None => bad.push(entry.to_owned()),
             }
         }
         let text = nets
             .iter()
             .map(|(ip, bits)| format!("{ip}/{bits}"))
+            .chain(names.iter().map(|(name, _)| name.clone()))
             .collect::<Vec<_>>()
             .join(",");
-        (Self { nets, text }, bad)
+        let names = Arc::new(RwLock::new(names));
+        (Self { nets, names, text }, bad)
     }
 
     /// `EMUSERVER_TRUSTED_PROXIES`.
@@ -56,27 +68,64 @@ impl Proxies {
         let (proxies, bad) = Self::parse(&raw);
         for entry in bad {
             eprintln!(
-                "EMUSERVER_TRUSTED_PROXIES: '{entry}' is not an address or a network, and is left out"
+                "EMUSERVER_TRUSTED_PROXIES: '{entry}' is not an address, a network or a name, and is left out"
             );
         }
         proxies
     }
 
     pub fn is_empty(&self) -> bool {
-        self.nets.is_empty()
+        self.text.is_empty()
     }
 
-    /// The list as it is used, each entry as `address/prefix`.
+    /// Asks for the addresses of the names. A name that has none now is nobody's: its old address may
+    /// be another container's by then. Whether each has one.
+    pub async fn look_up(&self) -> bool {
+        let names: Vec<String> = self.known().iter().map(|(name, _)| name.clone()).collect();
+        let mut now = Vec::new();
+        for name in names {
+            let asked = tokio::net::lookup_host((name.as_str(), 0));
+            let mut found: Vec<IpAddr> = match tokio::time::timeout(LOOK_UP, asked).await {
+                Ok(Ok(all)) => all.map(|a| canonical(a.ip())).collect(),
+                _ => Vec::new(),
+            };
+            found.sort();
+            found.dedup();
+            now.push((name, found));
+        }
+        let all = now.iter().all(|(_, found)| !found.is_empty());
+        for (name, found) in now.iter().filter(|one| !self.known().contains(one)) {
+            println!("[INFO emuserver::net] The trusted proxy '{name}' has the addresses {found:?}");
+        }
+        *self.names.write().unwrap_or_else(PoisonError::into_inner) = now;
+        all
+    }
+
+    /// Keeps the names' addresses.
+    pub async fn follow(self) {
+        while !self.known().is_empty() {
+            let all = self.look_up().await;
+            tokio::time::sleep(Duration::from_secs(if all { 15 } else { 3 })).await;
+        }
+    }
+
+    fn known(&self) -> std::sync::RwLockReadGuard<'_, Vec<(String, Vec<IpAddr>)>> {
+        self.names.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The list as it is used, each entry as `address/prefix` or a name.
     pub fn text(&self) -> &str {
         &self.text
     }
 
-    /// The proxies that are named by their one address.
-    pub fn single(&self) -> impl Iterator<Item = IpAddr> {
+    /// The proxies that are named by their one address or their name.
+    pub fn single(&self) -> Vec<IpAddr> {
         self.nets
             .iter()
             .filter(|(ip, bits)| *bits == if ip.is_ipv4() { 32 } else { 128 })
             .map(|(ip, _)| *ip)
+            .chain(self.known().iter().flat_map(|(_, found)| found.clone()))
+            .collect()
     }
 
     /// Whether an address is one of the proxies.
@@ -85,6 +134,7 @@ impl Proxies {
         self.nets
             .iter()
             .any(|&(net, bits)| contains(net, bits, address))
+            || self.known().iter().any(|(_, found)| found.contains(&address))
     }
 
     /// Whether a request came straight from one of the proxies.
@@ -99,6 +149,12 @@ fn canonical(address: IpAddr) -> IpAddr {
         IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(address, IpAddr::V4),
         v4 @ IpAddr::V4(_) => v4,
     }
+}
+
+/// Whether an entry reads as the name of a host.
+fn is_name(entry: &str) -> bool {
+    entry.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
+        && entry.chars().any(|c| c.is_ascii_alphabetic())
 }
 
 /// `address` or `address/prefix`, host bits allowed.
@@ -312,6 +368,23 @@ pub fn behind_a_stranger(proxies: &Proxies, headers: &HeaderMap) -> bool {
     headers.contains_key("x-forwarded-for") && !proxies.trusts_peer(headers)
 }
 
+/// Says once for each address in the log that a proxy there is not believed, which is the usual reason
+/// that a setup behind one does not work.
+pub fn tell_of_a_stranger(proxies: &Proxies, headers: &HeaderMap) {
+    static TOLD: Mutex<Vec<IpAddr>> = Mutex::new(Vec::new());
+    if !behind_a_stranger(proxies, headers) {
+        return;
+    }
+    let mut told = TOLD.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(peer) = peer(headers).filter(|p| told.len() < 8 && !told.contains(p)) {
+        println!(
+            "[WARN emuserver::net] {peer} passes on what others ask, and is not in EMUSERVER_TRUSTED_PROXIES: \
+             what it says of them (their address, HTTPS, who they are) is not believed"
+        );
+        told.push(peer);
+    }
+}
+
 /// The address of the request alone, `EMUSERVER_PUBLIC_URL` left aside.
 pub fn request_url(proxies: &Proxies, headers: &HeaderMap) -> String {
     let trusted = proxies.trusts_peer(headers);
@@ -364,11 +437,24 @@ mod tests {
         headers
     }
 
+    #[tokio::test]
+    async fn a_name_is_the_addresses_it_has_now() {
+        let (proxies, bad) = Proxies::parse("localhost, 10.0.0.5");
+        assert!(bad.is_empty());
+        let here = "127.0.0.1".parse().unwrap();
+        assert!(!proxies.trusts(here), "nobody before it was looked up");
+        assert!(proxies.look_up().await);
+        assert!(proxies.trusts(here) && proxies.single().contains(&here));
+        assert_eq!(proxies.text(), "10.0.0.5/32,localhost");
+        let (gone, _) = Proxies::parse("no-such-proxy.invalid");
+        assert!(!gone.look_up().await && !gone.is_empty() && gone.single().is_empty());
+    }
+
     #[test]
     fn a_network_holds_the_addresses_its_prefix_names() {
         let (proxies, bad) =
-            Proxies::parse("10.0.0.5, 172.16.0.0/12 fd00::/8, nonsense, 1.2.3.4/33");
-        assert_eq!(bad, ["nonsense", "1.2.3.4/33"]);
+            Proxies::parse("10.0.0.5, 172.16.0.0/12 fd00::/8, http://caddy, 1.2.3.4/33");
+        assert_eq!(bad, ["http://caddy", "1.2.3.4/33"]);
         assert!(proxies.trusts("10.0.0.5".parse().unwrap()));
         assert!(!proxies.trusts("10.0.0.6".parse().unwrap()));
         assert!(proxies.trusts("172.31.255.1".parse().unwrap()));
