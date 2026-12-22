@@ -5,14 +5,15 @@
 //! The settings are read from the environment (`EMUSERVER_OIDC_ISSUER` and so on). An admin may also
 //! write most of them in **Settings, Server, Sign-in**, kept in the `kv` table under `signin`, and
 //! those take the place of the environment's; one written empty hands it back. The client secret is
-//! never shown back. `EMUSERVER_ROOT_SIGN_IN`, `EMUSERVER_PROXY_AUTH_UNCHECKED` and
-//! `EMUSERVER_TRUSTED_PROXIES` are the environment's alone: they say who can get in at all, so that
+//! never shown back. `EMUSERVER_ROOT_SIGN_IN`, `EMUSERVER_PROXY_AUTH_UNCHECKED`,
+//! `EMUSERVER_OIDC_CA_FILE` and `EMUSERVER_TRUSTED_PROXIES` are the environment's alone: they say who can get in at all, so that
 //! a sign-in that went wrong is put right by restarting the server, never by a page.
 //!
 //! A login is a profile that somebody signs in to from elsewhere. Its name is the one the provider
 //! or the proxy gives (`preferred_username`, `Remote-User`), and it is unique. The first OpenID
-//! Connect sign-in binds it to the provider's account (`sub`), and another account with the same
-//! name is refused from then on. A name with no login gets one, with a profile of its own, unless
+//! Connect sign-in binds it to the provider's account (its issuer and `sub`): from then on that
+//! account has this login, also when the provider renames it, and another account with the same name
+//! is refused. A name with no login gets one, with a profile of its own, unless
 //! `EMUSERVER_CREATE_USERS=false`; such a login is held until an admin lets it in, unless
 //! `EMUSERVER_HOLD_NEW_USERS=false` or the provider puts it in `EMUSERVER_ADMIN_GROUP`. The root's
 //! profile, `admin`, is never a login: the root key alone signs in to it.
@@ -69,6 +70,12 @@ const DEFS: &[Def] = &[
         name: "oidc_client_secret",
         kind: Kind::Text,
         written: true,
+        default: "",
+    },
+    Def {
+        name: "oidc_ca_file",
+        kind: Kind::Text,
+        written: false,
         default: "",
     },
     Def {
@@ -171,6 +178,9 @@ pub struct Settings {
     pub oidc_client_id: String,
     #[serde(skip)]
     pub oidc_client_secret: String,
+    /// A file with the certificate (PEM) that the provider's is checked against, where browsers do
+    /// not trust it.
+    pub oidc_ca_file: String,
     pub oidc_scopes: String,
     /// What the button on the sign-in page says after "Sign in with".
     pub oidc_label: String,
@@ -242,6 +252,7 @@ impl Settings {
             oidc_issuer: text("oidc_issuer").trim_end_matches('/').to_owned(),
             oidc_client_id: text("oidc_client_id"),
             oidc_client_secret: text("oidc_client_secret"),
+            oidc_ca_file: text("oidc_ca_file"),
             oidc_scopes: text("oidc_scopes"),
             oidc_label: text("oidc_label"),
             username_claim: text("username_claim"),
@@ -264,6 +275,7 @@ impl Settings {
             "oidc_issuer" => json!(self.oidc_issuer),
             "oidc_client_id" => json!(self.oidc_client_id),
             "oidc_client_secret" => json!(self.oidc_client_secret),
+            "oidc_ca_file" => json!(self.oidc_ca_file),
             "oidc_scopes" => json!(self.oidc_scopes),
             "oidc_label" => json!(self.oidc_label),
             "username_claim" => json!(self.username_claim),
@@ -591,6 +603,23 @@ fn login_named(conn: &Connection, login: &str) -> Option<(Login, String)> {
     .flatten()
 }
 
+/// The login that an account of a provider is bound to.
+fn login_of_account(conn: &Connection, account: &str) -> Option<(Login, String)> {
+    conn.query_row(
+        &format!("SELECT {LOGIN_COLUMNS} FROM logins WHERE oidc_subject = ?1"),
+        [account],
+        |r| Ok((login_row(r)?, r.get::<_, String>(3)?)),
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
+/// An account of a provider, as a login is bound to it: a `sub` is one provider's alone.
+pub fn account(issuer: &str, sub: &str) -> String {
+    format!("{} {sub}", issuer.trim_end_matches('/'))
+}
+
 /// Whether a name can be a login.
 pub fn valid_login(name: &str) -> Result<&str, String> {
     let name = name.trim();
@@ -652,9 +681,11 @@ pub struct Admitted {
     pub created: bool,
 }
 
-/// The login that a sign-in from elsewhere names, made where there is none and the settings allow
-/// it, bound to the provider's account at its first OpenID Connect sign-in, with the groups the
-/// provider gives now. `subject` is the provider's `sub` for `oidc`, and empty for `proxy`.
+/// The login of a sign-in from elsewhere, with the groups the provider gives now. An OpenID Connect
+/// sign-in is told by its `account` ([`account()`]), whatever its name is now, and by its name only
+/// where no login is bound to the account yet: the login of that name is bound to it then, unless it
+/// is another account's. A proxy gives a name alone, and `account` is empty. Where there is no such
+/// login, one is made if the settings allow it.
 ///
 /// # Errors
 ///
@@ -664,7 +695,7 @@ pub fn ensure_login(
     settings: &Settings,
     name: &str,
     via: &str,
-    subject: &str,
+    account: &str,
     groups: &[String],
     now: i64,
 ) -> Result<Admitted, Refused> {
@@ -680,7 +711,8 @@ pub fn ensure_login(
     let groups_text = serde_json::to_string(&groups).unwrap_or_else(|_| "[]".into());
     let until = now + settings.sign_in_seconds();
     let failed = |e: rusqlite::Error| Refused::Failed(e.to_string());
-    let (profile_id, held, created) = match login_named(conn, name) {
+    let known = (via == "oidc").then(|| login_of_account(conn, account)).flatten();
+    let (profile_id, held, created) = match known.or_else(|| login_named(conn, name)) {
         None => {
             if !settings.create_users {
                 return Err(Refused::NoAccount(format!(
@@ -697,7 +729,7 @@ pub fn ensure_login(
                     profile.id,
                     name,
                     via,
-                    if via == "oidc" { subject } else { "" },
+                    if via == "oidc" { account } else { "" },
                     groups_text,
                     i64::from(provider_admin),
                     i64::from(held),
@@ -715,7 +747,7 @@ pub fn ensure_login(
                     login.login
                 )));
             }
-            if via == "oidc" && !bound_subject.is_empty() && bound_subject != subject {
+            if via == "oidc" && !bound_subject.is_empty() && bound_subject != account {
                 return Err(Refused::Bound(format!(
                     "The login '{}' belongs to another account of the provider.",
                     login.login
@@ -737,7 +769,7 @@ pub fn ensure_login(
                          last_sign_in = ?6, sign_in_until = ?7,
                          oidc_subject = CASE WHEN ?2 = 'oidc' AND oidc_subject = '' THEN ?8 ELSE oidc_subject END
                      WHERE profile_id = ?1",
-                    params![login.profile_id, via, groups_text, i64::from(provider_admin), i64::from(held), now, until, subject],
+                    params![login.profile_id, via, groups_text, i64::from(provider_admin), i64::from(held), now, until, account],
                 )
                 .map_err(failed)?;
             }
@@ -755,12 +787,14 @@ pub fn ensure_login(
     })
 }
 
-/// The sign-in of a login ended, as when the person signed out or the provider said so.
-pub fn end_sign_in(conn: &Connection, profile_id: &str, now: i64) {
-    let _ = conn.execute(
-        "UPDATE logins SET sign_in_until = ?2 WHERE profile_id = ?1 AND (sign_in_until IS NULL OR sign_in_until > ?2)",
-        params![profile_id, now],
-    );
+/// The person of a login signed out: it has no sign-in until the next one.
+pub fn end_sign_in(conn: &Connection, profile_id: &str) {
+    let _ = conn.execute("UPDATE logins SET sign_in_until = NULL WHERE profile_id = ?1", params![profile_id]);
+}
+
+/// Whether a profile is a login whose person signed out, or never signed in.
+pub fn signed_out(conn: &Connection, profile_id: &str) -> bool {
+    login_of(conn, profile_id).is_some_and(|login| login.sign_in_until.is_none())
 }
 
 /// Whether the keys of a profile work now. Those of a profile that is no login always do; those of a
@@ -822,6 +856,11 @@ pub fn change_login(
         return Err("there is no such profile".into());
     }
     let db = |e: rusqlite::Error| format!("change the login: {e}");
+    if change.remove || change.unbind {
+        // Whoever the provider signed in to it is out, and signs in again as what it is now.
+        conn.execute("DELETE FROM sessions WHERE owner = ?1 AND via = 'oidc'", [profile_id])
+            .map_err(db)?;
+    }
     if change.remove {
         conn.execute("DELETE FROM logins WHERE profile_id = ?1", [profile_id])
             .map_err(db)?;
@@ -890,6 +929,7 @@ mod tests {
             "CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
              CREATE TABLE profiles (id TEXT PRIMARY KEY, name TEXT NOT NULL,
                  is_admin INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
+             CREATE TABLE sessions (token_hash TEXT PRIMARY KEY, owner TEXT NOT NULL, via TEXT NOT NULL);
              INSERT INTO profiles VALUES ('admin', 'Admin', 1, 0), ('p_kid', 'Kid', 0, 0);",
         )
         .unwrap();
@@ -1138,7 +1178,8 @@ mod tests {
             ensure_login(&conn, &s, "kid", "oidc", "sub-new", &[], 9).is_ok(),
             "unbound, another account binds it"
         );
-        end_sign_in(&conn, "p_kid", 10);
+        end_sign_in(&conn, "p_kid");
+        assert!(signed_out(&conn, "p_kid"));
         assert!(!keys_awake(&conn, "p_kid", 11));
         assert!(keys_awake(&conn, "admin", 11), "a profile that is no login");
         change_login(

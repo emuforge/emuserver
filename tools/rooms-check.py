@@ -5,6 +5,8 @@ their own on one server:
 - a browser hosts, and the app sees the red light, asks to play, is denied, may not ask again at once,
   and comes in by the host's link; another browser asks, stops waiting, asks to watch, and is let in;
 - the app hosts, hears someone at the door while its menu is open, lets them in, and ends the room;
+- the app hosts alone and is stopped, as a phone stops one behind a call: its game waits, and it comes back by itself;
+  it is killed, and started again it goes back with Return;
 - an app that is paired with nobody comes in by a link, on a certificate that it asks about.
 
     tools/rooms-check.py --app PATH/emuforge --roms FOLDER --cores FOLDER [--shots FOLDER]
@@ -18,6 +20,7 @@ import json
 import os
 import pathlib
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -40,6 +43,11 @@ def person(url, root, name):
         return json.load(urllib.request.urlopen(ask))
     made = post("/api/server/profiles", {"name": name})
     return post("/api/server/keys", {"name": "check", "profile_id": made["id"]})["key"]
+
+
+def get(url, path, key):
+    ask = urllib.request.Request(url + path, headers={"Authorization": f"Bearer {key}"})
+    return json.load(urllib.request.urlopen(ask))
 
 
 class App(app_coop.App):
@@ -260,6 +268,37 @@ def story(args, play, url, https, root):
         # The app is gone, and its room with it, when it did not come back in time.
         wait(other, "the room ends with its host", "!window.__emuserver.room()", 90)
         shot(other, "page-host-gone.png")
+
+        # The app hosts alone, and a phone stops it while another app is in front.
+        app = App(args.app, paired(url, bob))
+        app.until("the app has its games once more", lambda: "Co-op" in app.texts(), 60)
+        app.press("Co-op")
+        app.until("the app hosts alone", app.plays, 40)
+        rooms = lambda: get(url, "/api/rooms", bob)
+        before, stream = rooms()[0], get(url, "/api/streams", bob)[0]["id"]
+        app.process.send_signal(signal.SIGSTOP)
+        app.until("its game is paused", lambda: rooms()[0]["paused"], 40)
+        assert get(url, "/api/rooms", cat) == [], "nobody else sees it"
+        wait(other, "and its light is off for others", "!" + has("LIVE"))
+        app.process.send_signal(signal.SIGCONT)
+        app.until("the app is back by itself", lambda: not rooms()[0]["paused"], 40)
+        app.until("and plays", app.plays, 40)
+        wait(other, "and the light is on again", has("LIVE 1"))
+        # The phone ends the app.
+        app.process.kill()
+        app.until("its game is paused again", lambda: rooms()[0]["paused"], 40)
+        app = App(args.app, paired(url, bob))
+        app.until("the app, started again, has the light", lambda: "LIVE 1" in app.labels(), 60)
+        app.press("LIVE 1")
+        app.until("and its room to return to", lambda: any((l or "").startswith("Return") for l in app.labels()))
+        app.shot(args.shots, "app-own-room-paused.png")
+        app.press(next(l for l in app.labels() if (l or "").startswith("Return")))
+        app.until("it is back in it", app.plays, 40)
+        now = rooms()[0]
+        assert now["id"] == before["id"] and not now["paused"], now
+        assert [s["id"] for s in get(url, "/api/streams", bob)] == [stream], "it is the same game"
+        app.quit()
+        app.until("and ends when its host leaves", lambda: rooms() == [], 10)
         failed = [e for e in host.errors + other.errors if "404" not in e]
         assert not failed, failed
         print("ok   nothing failed on the pages")
@@ -325,7 +364,7 @@ def main():
         port = stream_check.free_port()
         server, data, url = stream_check.start_server(
             args.roms, args.cores, EMUSERVER_HTTPS_BIND=f"127.0.0.1:{port}", EMUSERVER_CERT=f"{cert}/cert",
-            EMUSERVER_KEY=f"{cert}/key", EMUSERVER_ROOM_TIMES="120,60,600,15")
+            EMUSERVER_KEY=f"{cert}/key", EMUSERVER_ROOM_TIMES="120,60,600,15,2,10,60")
         try:
             root = pathlib.Path(data.name, "root_key").read_text().strip()
             with sync_playwright() as play:

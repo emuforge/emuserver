@@ -68,14 +68,19 @@ stop for it, and its controls stay the game's: click the card, or press **F8**, 
 and the card is chosen. While the host has the game's menu open, the menu says who asks. The host
 has two minutes to answer. After a no, the same person can ask again in a minute, or come in at once by a link that the
 host gives them; someone whom the host removed stays out for ten minutes.
-Someone who was in the room and lost their connection presses **Return**, and is not asked about again.
+
+The app comes back by itself when its connection was lost. Someone who was let in before may also press
+**Return**, and the host is not asked again.
 
 **Join by link**, on the same screen, takes the link of an invite card, also in an app that is not paired with that
 server: it comes in as a guest, and asks about a certificate that nobody vouches for. In the app, copy the link first
 (on Android, its screen for a server's code takes a room's link too). The start menu and **Settings → Server** open the
 screen as well, when nobody plays.
 
-**When it ends.** Only the host ends a room. When the host's connection is lost, the room waits a minute for them.
+**When it ends.** Only the host ends a room: with **End Room**, or by leaving it. When the host was alone and their
+connection is lost (a phone call, a page that was closed), the game is paused and waits five minutes for them. The app
+comes back by itself, and **Return** in the live rooms goes back from any device of theirs; nobody else sees the room
+meanwhile. With others in the room the game goes on, and the room ends when the host is not back in a minute.
 
 A co-op room has its **bar** under the game, laid out as SealSkin's
 collaboration room, in the theme you chose, the same in the browser and in the app. The game is fitted above it. From

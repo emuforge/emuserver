@@ -37,7 +37,7 @@ EMUSERVER_ROMS_DIR="$HOME/Roms" ./target/release/emuserver
 | `EMUSERVER_WEB_DIR` | `./web` | The page. |
 | `EMUSERVER_PUBLIC_URL` | the request's | The address that keys are for. |
 | `EMUSERVER_CORE_DOWNLOADS` | on | `off`: nothing comes from the hub. |
-| `EMUSERVER_ROOM_TIMES` | `120,60,600,60,10,40` | For tests, in seconds: how long someone at a room's door waits for the host, may not ask again after a no, and after being removed; how long a room waits for its host; how often a quiet socket is pinged, and how long one may be silent. |
+| `EMUSERVER_ROOM_TIMES` | `120,60,600,60,10,25,300` | For tests, in seconds: how long someone at a room's door waits for the host, may not ask again after a no, and after being removed; how long a room with others in it waits for its host; how often a quiet socket is pinged, and how long one may be silent; how long a paused game waits for its host. |
 
 Browsers want HTTPS, or this computer, for gamepads, for clipboards and for sound with little delay.
 
@@ -46,6 +46,7 @@ Browsers want HTTPS, or this computer, for gamepads, for clipboards and for soun
 ```sh
 cargo test -p emuserver                       # the server over HTTP and HTTPS, and the app's screens against it
 python3 tools/browser-check.py --roms FOLDER  # the page in Chromium (needs Playwright for Python)
+python3 tools/signin-check.py                 # signing in on the page, with a made-up provider
 ```
 
 `browser-check.py` starts a server of its own with a temporary data folder. It only reads the folder
@@ -57,6 +58,8 @@ of games, and looks nothing up online.
 tools/image.sh emuserver:local          # the image, from ../forge, ../frontend and this repository
 tools/image.sh emuserver:local --dist   # and dist/emuserver-<arch>-linux.tar.gz
 tools/check-image.sh emuserver:local
+# the proxies and providers of the guide, in Docker, with the files that its pages show
+python3 tools/proxy-check.py --image emuserver:local --cores FOLDER --roms FOLDER
 ```
 
 The image is built in its own Ubuntu, so that what the programs link is what the image has: the
