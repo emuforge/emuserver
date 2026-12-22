@@ -1741,14 +1741,15 @@ mod tests {
     }
 
     fn input(player: usize) -> ToGame {
-        ToGame::Input { player, buttons: 1, axes: [0; 4], pressure: Vec::new() }
+        let (pressure, triggers) = (vec![7], Some([8, 9]));
+        ToGame::Input { player, buttons: 1, axes: [0; 4], pressure, triggers }
     }
 
     #[test]
     fn a_players_controller_drives_their_seat_and_no_other() {
         let state = state();
         let guest = member(2, Role::Player);
-        assert!(matches!(admit(&state, &guest, input(0)), Some(ToGame::Input { player: 1, .. })));
+        assert_eq!(admit(&state, &guest, input(0)), Some(input(1)), "with all that it holds");
         assert_eq!(admit(&state, &guest, input(1)), None, "a second pad has no seat");
         let host = member(1, Role::Host);
         assert!(matches!(admit(&state, &host, input(1)), Some(ToGame::Input { player: 2, .. })));

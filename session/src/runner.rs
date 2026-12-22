@@ -962,9 +962,11 @@ mod tests {
         Button { name: "gas", pad: "r2" },
     ];
 
-    fn pressed(buttons: u32, pressure: &[u8], triggers: Option<[u8; 2]>, analog: &[usize]) -> [u8; 4] {
+    type Triggers = Option<[u8; 2]>;
+
+    fn pressed(buttons: u32, far: &[u8], triggers: Triggers, analog: &[usize]) -> [u8; 4] {
         let mut input = Input { buttons, ..Input::default() };
-        input.pressure[..pressure.len()].copy_from_slice(pressure);
+        input.pressure[..far.len()].copy_from_slice(far);
         press(&mut input, triggers, analog, &BUTTONS);
         input.pressure[..4].try_into().unwrap()
     }

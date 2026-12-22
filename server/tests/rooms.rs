@@ -331,7 +331,7 @@ impl In {
 }
 
 fn input(buttons: u32) -> String {
-    ToGame::Input { player: 0, buttons, axes: [0; 4], pressure: Vec::new() }.to_text()
+    ToGame::Input { player: 0, buttons, axes: [0; 4], pressure: Vec::new(), triggers: None }.to_text()
 }
 
 /// The controllers that pressed `buttons`, as the game heard them.
