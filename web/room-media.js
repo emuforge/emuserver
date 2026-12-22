@@ -108,9 +108,10 @@ function hasAudioDecoder() {
 }
 
 export class RoomMedia {
-  constructor({ sendBinary, onFace, onSpeaking, onStatus } = {}) {
+  constructor({ sendBinary, onFace, onLocalFace, onSpeaking, onStatus } = {}) {
     this.sendBinary = sendBinary || (() => {});
     this.onFace = onFace || (() => {});
+    this.onLocalFace = onLocalFace || (() => {});
     this.onSpeaking = onSpeaking || (() => {});
     this.onStatus = onStatus || (() => {});
 
@@ -226,7 +227,7 @@ export class RoomMedia {
     canvas.width = VIDEO_WIDTH;
     canvas.height = VIDEO_HEIGHT;
     this.camCanvas = canvas;
-    this.camCtx = canvas.getContext("2d", { willReadFrequently: false });
+    this.camCtx = canvas.getContext("2d", { willReadFrequently: true });
 
     const intervalMs = Math.round(1000 / VIDEO_FPS);
     this.camTimer = setInterval(() => {
@@ -239,6 +240,8 @@ export class RoomMedia {
       const dw = vw * scale;
       const dh = vh * scale;
       this.camCtx.drawImage(this.camVideo, (VIDEO_WIDTH - dw) / 2, (VIDEO_HEIGHT - dh) / 2, dw, dh);
+      const preview = this.camCtx.getImageData(0, 0, VIDEO_WIDTH, VIDEO_HEIGHT);
+      this.onLocalFace(new Uint8Array(preview.data.buffer), VIDEO_WIDTH, VIDEO_HEIGHT);
       const frame = new VideoFrame(this.camCanvas, { timestamp: Math.round(performance.now() * 1000) });
       const keyFrame = this.videoFrameIndex % VIDEO_KEY_EVERY === 0;
       this.videoFrameIndex += 1;
@@ -278,6 +281,7 @@ export class RoomMedia {
       for (const track of this.camStream.getTracks()) track.stop();
       this.camStream = null;
     }
+    this.onLocalFace(null, 0, 0);
   }
 
   async setMic(on, deviceId = undefined) {

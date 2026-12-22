@@ -2720,6 +2720,17 @@ function createRoomMedia() {
       buf.free();
       drawBar();
     },
+    onLocalFace(rgba, width, height) {
+      if (!activeRoom || activeRoom.you == null || !ui || typeof ui.ef_bar_face !== "function") return;
+      if (!rgba || !width || !height) {
+        ui.ef_bar_face(activeRoom.you, 0, 0, 0);
+      } else {
+        const buf = writeBytes(rgba);
+        ui.ef_bar_face(activeRoom.you, buf.ptr, width, height);
+        buf.free();
+      }
+      drawBar();
+    },
     onSpeaking(memberId, speaking) {
       if (typeof ui?.ef_bar_speaking === "function") {
         ui.ef_bar_speaking(memberId, speaking ? 1 : 0);
@@ -2866,6 +2877,7 @@ function roomHeard(room, text) {
     });
   } else if (msg.type === "welcome") {
     stopLoading = null;
+    room.you = msg.you;
     room.ticket = msg.ticket;
     room.isHost = Boolean(msg.links);
     room.generation = msg.room.game.generation;
