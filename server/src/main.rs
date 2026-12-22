@@ -2238,7 +2238,7 @@ async fn main() {
         active_roms_dirs.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "),
     );
     if created {
-        eprintln!("  root key (generated, saved to {}/root_key): {root_key}", data_dir.display());
+        eprintln!("  root key:  made, and in {}/root_key", data_dir.display());
     } else {
         eprintln!("  root key:  loaded from {}/root_key", data_dir.display());
     }

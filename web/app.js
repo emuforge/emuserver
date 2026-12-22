@@ -572,6 +572,8 @@ async function refreshServerInfo() {
     ui.ef_set_server_info(sb.ptr, sb.len);
     sb.free();
     requestDraw();
+    // Who waits to be let in is there when an admin opens the settings. A device's key may not ask.
+    if (info.is_admin) await refreshSignin();
   } catch {
     // ignore transient errors
   }

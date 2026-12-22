@@ -97,7 +97,7 @@ def start_server(env):
     url = f"http://127.0.0.1:{port}"
     full = dict(os.environ, EMUSERVER_BIND=f"127.0.0.1:{port}", EMUSERVER_DATA_DIR=os.path.join(data.name, "data"),
                 EMUSERVER_ROMS_DIR=os.path.join(data.name, "library"), EMUSERVER_CORES_DIR=str(REPO / "cores"),
-                EMUSERVER_WEB_DIR=str(REPO / "web"), EMUSERVER_CORE_DOWNLOADS="off", EMUSERVER_PUBLIC_URL=url, **env)
+                EMUSERVER_CORE_DOWNLOADS="off", EMUSERVER_PUBLIC_URL=url, **env)
     child = subprocess.Popen([str(REPO / "target/debug/emuserver")], env=full,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for _ in range(300):
@@ -114,7 +114,10 @@ def main():
     global CHROMIUM
     args = argparse.ArgumentParser(description=__doc__)
     args.add_argument("--chromium", help="the browser to run (default: Playwright's own)")
-    CHROMIUM = args.parse_args().chromium
+    args.add_argument("--web", default=str(REPO / "web"), help="the folder of the page")
+    args = args.parse_args()
+    CHROMIUM = args.chromium
+    os.environ["EMUSERVER_WEB_DIR"] = args.web
     provider = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
     threading.Thread(target=provider.serve_forever, daemon=True).start()
     issuer = f"http://127.0.0.1:{provider.server_port}"
@@ -171,6 +174,34 @@ def main():
             page.wait_for_timeout(1500)
             me = page.evaluate("fetch('api/me').then(r => r.json())")
             check("the root key signs in", me.get("profile_id") == "admin", me)
+
+            # The admin lets bob in from the settings.
+            page.wait_for_function("window.__emuserver?.connected()", timeout=30000)
+            seen = lambda name: [t["rect"] for t in page.evaluate("window.__emuserver.inspect()")["texts"]
+                                 if t["text"] == name and 90 < t["rect"][1] < page.viewport_size["height"] - 90]
+
+            def press(name):
+                for _ in range(100):
+                    if found := seen(name):
+                        x, y, w, h = found[-1]
+                        page.mouse.click(x + w / 2, y + h / 2)
+                        page.wait_for_timeout(500)
+                        return
+                    page.mouse.move(800, 400)
+                    page.mouse.wheel(0, 300)
+                    page.wait_for_timeout(100)
+                raise AssertionError(f"there is no {name!r} on the screen")
+
+            page.wait_for_timeout(1000)
+            settings = [e for e in page.evaluate("window.__emuserver.inspect()")["elements"] if e.get("label") == "Settings"]
+            x, y, w, h = settings[0]["rect"]
+            page.mouse.click(x + w / 2, y + h / 2)
+            page.wait_for_timeout(500)
+            press("Server")
+            press("Approve")
+            bob = lambda: next(one for one in page.evaluate("fetch('api/server/signin').then(r => r.json())")["logins"]
+                               if one["login"] == "bob")
+            check("Approve in the settings lets bob in", not bob()["held"], bob())
 
             page = browser.new_context().new_page()
             page.goto(f"{url}/#signin-error=bound")
