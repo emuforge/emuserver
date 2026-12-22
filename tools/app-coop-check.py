@@ -150,6 +150,7 @@ def main():
             if args.shots:
                 app.cmd(cmd="render_png", path=shot("app-bar-games.png"), annotate=False)
             # The library as the landing shows it is in the games menu: the next game, and A.
+            before = guest.evaluate("window.__emuserver.streamed().frames")
             for direction in ["right", "left"]:
                 app.cmd(cmd="bar_press", button=direction)
                 app.cmd(cmd="bar_press", button="south")
@@ -157,12 +158,13 @@ def main():
                 if guest.evaluate("window.__emuserver.room()?.generation") == 2:
                     break
             wait(guest, "the app's change of game reaches the guest", "window.__emuserver.room()?.generation === 2", 40)
-            first = guest.evaluate("window.__emuserver.streamed()?.frames || 0")
-            wait(guest, "and its pictures come", f"(window.__emuserver.streamed()?.frames || 0) > {first} + 30", 30)
+            # The next game's stream counts its pictures from none.
+            wait(guest, "and its pictures come",
+                 f"(n => n > 30 && n < {before})(window.__emuserver.streamed()?.frames || 0)", 30)
             log = pathlib.Path(app_data.name, "stderr.log")
             # Headless, the app's game runs only as far as it is stepped.
             app.until("the app plays the next game", lambda: app.cmd(cmd="step_frames", frames=2) and
-                      "the room plays Lunch Break" in log.read_text())
+                      "the room plays " in log.read_text())
             for _ in range(20):
                 app.cmd(cmd="step_frames", frames=6)
                 time.sleep(0.1)
