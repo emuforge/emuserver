@@ -44,6 +44,7 @@ Browsers want HTTPS, or this computer, for gamepads, for clipboards and for soun
 ```sh
 cargo test -p emuserver                       # the server over HTTP and HTTPS, and the app's screens against it
 python3 tools/browser-check.py --roms FOLDER  # the page in Chromium (needs Playwright for Python)
+python3 tools/signin-check.py                 # signing in on the page, with a made-up provider
 ```
 
 `browser-check.py` starts a server of its own with a temporary data folder. It only reads the folder
@@ -55,6 +56,8 @@ of games, and looks nothing up online.
 tools/image.sh emuserver:local          # the image, from ../forge, ../frontend and this repository
 tools/image.sh emuserver:local --dist   # and dist/emuserver-<arch>-linux.tar.gz
 tools/check-image.sh emuserver:local
+# the proxies and providers of the guide, in Docker, with the files that its pages show
+python3 tools/proxy-check.py --image emuserver:local --cores FOLDER --roms FOLDER
 ```
 
 The image is built in its own Ubuntu, so that what the programs link is what the image has: the

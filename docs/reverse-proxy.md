@@ -263,7 +263,18 @@ do nothing then. Ask the provider for a public address, or put emuserver on a re
 
 ## What was tested
 
-VERSIONS_PROXY
+`tools/proxy-check.py` takes the files out of this page and [the next](signin.md), and starts them in Docker with a
+made-up certificate. Then it does what people do: it signs in, starts a co-op room, lets a guest in by the link in a
+second browser, and looks that both still have the picture after a quiet minute. It reads a part of a file and sends a
+large save, and it tries made-up headers and a request from another site, which have to be refused.
+
+| Proxy | Version |
+|---|---|
+| Caddy | 2.11.9 |
+| nginx | 1.29.8 |
+| SWAG | 5.12.1, with its own nginx files. Getting its certificate was left out. |
+| Traefik | 3.8.3. Getting its certificate was left out. |
+| Nginx Proxy Manager | 2.17.1, with a certificate of one's own |
 
 ## When it does not work
 

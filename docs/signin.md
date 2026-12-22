@@ -241,7 +241,8 @@ auth.example.com {
 
 **With SWAG,** take away the `#` before the two Authelia lines of [its file](reverse-proxy.md#swag).
 
-**With Traefik,** a middleware asks Authelia:
+**With Traefik,** Authelia has labels of its own, as emuserver has, for `auth.example.com` and port 9091. A middleware
+asks it:
 
 ```yaml
 # compose.yaml, forward-auth with Traefik, at emuserver
@@ -256,6 +257,9 @@ auth.example.com {
 | Tinyauth | `Remote-User` | `Remote-Groups` | `https://tinyauth.example.com/logout` |
 | Authentik | `X-authentik-username` | `X-authentik-groups` | `https://games.example.com/outpost.goauthentik.io/sign_out` |
 | oauth2-proxy | `X-Auth-Request-Preferred-Username` | `X-Auth-Request-Groups` | `https://games.example.com/oauth2/sign_out` |
+
+oauth2-proxy must not send an `Authorization` header on (`--pass-authorization-header`, `--set-authorization-header`):
+emuserver takes what is in it for a key.
 
 ### The header is not simply believed
 
@@ -317,7 +321,16 @@ They are read when the server starts. Those with **yes** can also be written on 
 
 ## What was tested
 
-VERSIONS_SIGNIN
+`tools/proxy-check.py` starts the files of this page too ([how](reverse-proxy.md#what-was-tested)), and signs two people
+in: an admin, and somebody new who has to wait.
+
+| What | With |
+|---|---|
+| OpenID Connect | Authelia 4.39.28 (the files above) and Keycloak 26.4.7, behind Caddy |
+| Forward-auth | Authelia behind Caddy, SWAG and Traefik, and Tinyauth 5.0.7 behind Caddy |
+| A proxy that forgot to ask for a sign-in | Caddy: the check says `open`, and nobody is signed in |
+
+Authentik, Pocket ID and oauth2-proxy were not run: what stands here is from their documentation.
 
 ## When it does not work
 
