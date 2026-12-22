@@ -19,7 +19,10 @@ curl -k -H "Authorization: Bearer $KEY" https://yourhost:8443/api/games
 |---|---|---|---|
 | `GET` | `/api/me` | public | Returns active session authentication, profile ID/name, and `is_admin`. |
 | `POST` | `/api/auth/login` | public | Accepts `efr_...`, `efk_...`, or `efk_...@host`; sets `HttpOnly; SameSite=Strict` cookie. |
-| `POST` | `/api/auth/logout` | any | Clears active session. |
+| `POST` | `/api/auth/logout` | public | Ends the browser's session. `logout_url` is where a sign-in from elsewhere ends. |
+| `GET` | `/api/auth/config` | public | The ways in that the server offers. |
+| `GET` | `/api/auth/oidc/login`, `/api/auth/oidc/callback` | public | The way to an OpenID Connect provider, and back ([signing in](signin.md)). |
+| `GET` | `/api/auth/proxy`, `/api/rooms/proxy-check` | public | Which made-up sign-in headers arrived: the check of a proxy that signs people in. |
 | `GET` | `/api/cores` | auth | The cores that play in a browser: sizes, release (`tag`, `channel`), the releases that there are (`stable`, `nightly`), the channel that is `wanted`, and what each says of itself (`hello`). |
 | `PUT` | `/api/cores/{id}/channel` | admin | Takes a core from another channel: `{"channel": "stable"}`, `"nightly"`, or `"own"` for the one in the folder of own cores. |
 | `POST` | `/api/cores/check` | admin | Looks for newer cores now. |
@@ -38,19 +41,30 @@ curl -k -H "Authorization: Bearer $KEY" https://yourhost:8443/api/games
 | `GET/DELETE` | `/api/saves/{id}` | auth | A save's bytes; or deletes it. |
 | `POST` | `/api/saves/{id}/use` | auth | Every device plays on with this save. |
 | `POST` | `/api/library/rescan` | admin | Re-scans read-only folders and computes `frontend::identify` hashes. |
-| `GET` | `/api/server/info` | auth | Live server overview, public URL, active profile, folders, profiles, keys, scraper status. |
-| `GET/POST` | `/api/server/profiles` | auth/admin | Lists or makes profiles. |
+| `GET` | `/api/server/info` | auth | Live server overview, public URL and active profile. An admin also has the folders, the profiles, the keys and the scraper's status. |
+| `GET/POST` | `/api/server/profiles` | auth/admin | Lists the profiles (only their own for who is no admin), or makes one. |
 | `POST` | `/api/server/profiles/switch` | admin | Switches active browser session profile. |
-| `DELETE` | `/api/server/profiles/{id}` | admin | Deletes a non-admin profile and revokes its keys (`admin` is protected). |
+| `DELETE` | `/api/server/profiles/{id}` | admin | Deletes a profile, its keys and sign-ins, and ends its games. `admin` and one's own stay. |
+| `PATCH` | `/api/server/profiles/{id}` | root | Changes a login: `login` (a name, or `null`), `approve`, `disabled`, `unbind`, `is_admin`. |
+| `GET/PUT` | `/api/server/signin` | root | The [sign-in settings](signin.md#every-setting) and logins, and how this request arrived; or changes those that an admin may write. |
+| `POST` | `/api/server/signin/test` | root | `{"mode":"oidc"}` asks the provider what it publishes, `{"mode":"proxy"}` checks the proxy anew. |
 | `POST/DELETE` | `/api/server/folders` | admin | Adds/removes read-only ROM folders and rescans. |
-| `POST` | `/api/server/keys` | admin | Mints scoped/expiring `efk_...` key and returns `pairing_string` + `browser_url`. |
-| `DELETE` | `/api/server/keys/{id}` | admin | Revokes an application key. |
+| `POST` | `/api/server/keys` | root | Mints scoped/expiring `efk_...` key and returns `pairing_string` + `browser_url`. |
+| `DELETE` | `/api/server/keys/{id}` | root | Revokes an application key. |
 | `GET/PUT` | `/api/settings` | auth | Per-profile persisted `settings.txt`. |
 | `GET/PUT` | `/api/files` | auth | A person's small files that the app keeps on a disk and a page keeps here: profiles of the cores, controls and layouts, by their names. `PUT` takes those that changed, with `null` for one that is gone. |
 | `GET/PUT` | `/api/hotkeys` | auth | Per-profile persisted `hotkeys.txt` (shared with `Settings -> Controllers -> Hotkeys & Combos` and live in-game tracker). |
 | `GET` | `/api/art/{*key}` | auth | Serves cached artwork with `ETag`, `304`, and `Cache-Control`. |
 
-"Auth" says who may ask: everybody (`public`), who is signed in (`auth`), or only the admin (`admin`).
+"Auth" says who may ask: everybody (`public`), who is signed in (`auth`), an admin (`admin`), or an admin who came in
+with the root key or an account, and not with a device's key (`root`). `401` is for somebody whom the server does not
+know, and `403` for one who may not. `server/tests/people.rs` asks every route as each of them.
+
+What changes something, and every WebSocket, is refused with `403` when a page of another site asks for it with the
+browser's cookie. After five wrong root keys in a minute, an address gets `429` with `Retry-After`.
+
+A socket that is open ends when the way in that opened it does: a key that is revoked, a browser that signs out, a login
+that is switched off.
 
 ## Streams
 
@@ -63,12 +77,24 @@ A [streamed game](streaming.md) has these, each behind the same sign-in. `{id}` 
 | `POST` | `/api/streams` | auth | Starts one: the game, and the Streaming settings it starts with. |
 | `PATCH` | `/api/streams/{id}` | auth | Changes whether others see it. |
 | `DELETE` | `/api/streams/{id}` | auth | Ends it; its save goes back to the server first. |
-| `POST` | `/api/streams/{id}/invite` | auth | A link for someone else to join. |
 | `POST` | `/api/streams/{id}/save` | auth | Keeps the game's save now. |
 | `POST` | `/api/streams/{id}/state/save`, `/state/load` | auth | A savestate in a slot, the same slots as in a browser or the app. |
-| `GET` | `/api/streams/{id}/ws` | auth or `?invite=` | Selkies' WebSocket: the video, the sound and its settings. A listed stream is open to every profile of the server; someone who is not signed in comes only with its invite. |
-| `GET` | `/api/streams/{id}/game` | auth or `?invite=` | The game's WebSocket: buttons, the menu, the size on the screen (`view`), stream scaling and bitrate, and what the stream runs at (`shape`). Let in as the one above. |
-| `GET` | `/api/streams/{id}/view/` | auth | Selkies' player, in the page's frame. |
+| `GET` | `/api/streams/{id}/ws` | its host, or an admin | Selkies' WebSocket: the video, the sound and its settings. Everybody else comes through a room. |
+| `GET` | `/api/streams/{id}/game` | its host, or an admin | The game's WebSocket: buttons, the menu, the size on the screen (`view`), stream scaling and bitrate, and what the stream runs at (`shape`). |
+
+## Rooms
+
+A room is around a streamed game, and has [a bar](streaming.md). `{id}` is the room's.
+
+| Method | Path | Auth | Notes |
+|---|---|---|---|
+| `GET` | `/api/rooms` | auth | The rooms that this person may see. |
+| `POST` | `/api/rooms` | auth | Opens one: the game, and the settings of a stream. Its host is told the tokens of its links. |
+| `GET/DELETE` | `/api/rooms/{id}` | its host | The room, its stream and the tokens of its links; or ends it. |
+| `GET/PUT` | `/api/rooms/{id}/state` | its host | The game's state, or loads one. |
+| `GET` | `/api/rooms/{id}/ws` | auth or `?invite=` | The room's WebSocket: who is there, the chat, the controllers. It gives a `ticket` for the two below, which is good as long as this one is open. |
+| `GET` | `/api/rooms/{id}/media` | `?ticket=` | The video and the sound. |
+| `GET` | `/api/rooms/{id}/game` | `?ticket=` | The game's WebSocket, held to what this member may do. |
 
 ## Events
 

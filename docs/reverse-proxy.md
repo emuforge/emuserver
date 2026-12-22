@@ -1,81 +1,126 @@
-# Behind a reverse proxy, and signing in from elsewhere
+# Behind a reverse proxy
 
-A reverse proxy in front of emuserver can hold the certificate, share port 443 with other services,
-and sign people in with the account they already have for those services. This page is what the
-proxy has to do, what emuserver has to be told, and the three ways in:
+A reverse proxy takes `https://games.example.com` from the internet, holds the certificate that browsers trust, and
+passes everything on to emuserver. With one, a friend opens a link and plays, with no warning and no VPN.
 
-| Way in | Who asks for the password | emuserver learns who it is from |
-|---|---|---|
-| **The root key** | Nobody: the key is the password | The key ([people](people.md)) |
-| **OpenID Connect** (Authelia, Authentik, Keycloak, Pocket ID, and others) | The provider, on its own page | The provider's signed answer |
-| **A proxy that signs people in** (forward-auth) | The proxy, before a request reaches emuserver | A header that the proxy adds |
+You need:
 
-OpenID Connect is the one to prefer. A person who is signed in at the provider goes straight
-through, nothing rests on how the proxy is set up, and invite links, the app and its keys keep
-working. A proxy that signs people in suits a site where every service behind it is already guarded
-that way.
+- **A name that leads to your home,** `games.example.com` here: a domain of yours, or a free one from a dynamic DNS
+  service.
+- **Ports 80 and 443** of your router sent on to the computer with the proxy. 80 is for getting the certificate, and
+  443 is for everything else. The page, the game's picture and sound, the controllers and the webcams all go
+  over 443, so nothing else is opened.
 
-> The configurations below follow each product's own documentation. emuserver's side of them (the
-> check of a proxy, the OpenID Connect flow, logins) is tested against made-up proxies and providers
-> in `server/tests/signin.rs`. They have not been run here against each real product.
+## The shortest way: Caddy
 
-## What the proxy has to do
-
-- **Reach emuserver.** Either over HTTPS, `https://emuserver:8443`, where the proxy does not check the
-  certificate (it is the server's own one unless you placed yours), or over plain HTTP,
-  `http://emuserver:8000`, on a network that only the proxy shares. Do not publish port 8000.
-- **Pass the request as the browser sent it**: `Host`, `Range`, cookies, and WebSockets. No limit on
-  the time or size of answers, since discs are read in parts and streams stay open, and no buffering
-  of what comes slowly: `/api/events` is a stream that stays open.
-- **Say where the request came from**: `X-Forwarded-For`, `X-Forwarded-Proto`, and `X-Forwarded-Host`
-  (or `Host`). Each proxy here sends them unasked.
-
-## What emuserver has to be told
+Put two files in an empty folder. Change the name in both, and the folder of your games.
 
 ```yaml
+# compose.yaml
+services:
+  emuserver:
+    image: ghcr.io/emuforge/emuserver:latest
     environment:
-      - EMUSERVER_TRUSTED_PROXIES=172.20.0.0/16
+      - PUID=1000
+      - PGID=1000
+      - TZ=Etc/UTC
       - EMUSERVER_PUBLIC_URL=https://games.example.com
+      - EMUSERVER_TRUSTED_PROXIES=caddy
+    volumes:
+      - ./config:/config
+      - /path/to/roms:/roms:ro
+    restart: unless-stopped
+
+  caddy:
+    image: caddy:2
+    ports:
+      - 80:80
+      - 443:443
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./caddy:/data
+    restart: unless-stopped
 ```
 
-- **`EMUSERVER_TRUSTED_PROXIES`**: the addresses or networks of the proxy, separated by commas.
-  `X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Host` and `X-Forwarded-Prefix` are believed
-  only from them, and so are the sign-in headers of a proxy that signs people in. Anybody else can
-  write those headers too: from another address they count for nothing. The list of addresses that
-  failed to sign in too often goes by the browser's own address, which only a trusted proxy can say.
-- **`EMUSERVER_PUBLIC_URL`**: the address that browsers open, with a folder where emuserver is in one
-  (`https://example.com/games`). OpenID Connect needs it (or a trusted proxy's `X-Forwarded-Host`) for
-  the address that the provider sends the browser back to, and the check of a proxy that signs people
-  in asks it.
-
-`GET /api/server/signin` (an admin's) says under `arrival` how a request reached the server: the
-address it came from, whether that is a trusted proxy, whether the browser came over HTTPS, and the
-public address as the server sees it.
-
-## Proxies
-
-### Caddy
-
 ```caddyfile
+# Caddyfile
 games.example.com {
 	reverse_proxy emuserver:8000
 }
 ```
 
-`reverse_proxy` passes `Host` and WebSockets and sets the forwarded headers. For the HTTPS port
-instead, `reverse_proxy https://emuserver:8443 { transport http { tls_insecure_skip_verify } }`.
+Start it, and read the root key:
 
-### nginx and SWAG
+```bash
+docker compose up -d
+docker compose exec emuserver cat /config/root_key
+```
+
+Open `https://games.example.com`, paste the key, and you are in. Caddy gets the certificate by itself and renews it.
+
+## The two settings
+
+| Setting | What to write | What goes wrong without it |
+|---|---|---|
+| `EMUSERVER_PUBLIC_URL` | The address that people open, with `https://` | Keys and QR codes may name another address, and [a proxy that signs people in](signin.md#a-proxy-that-signs-people-in) is not believed. |
+| `EMUSERVER_TRUSTED_PROXIES` | The proxy: its container's name, or its address | Everybody seems to come from the proxy, so that one stranger's wrong keys count for all, and the server does not know that you came over HTTPS. |
+
+Name the proxy alone and not your whole network: what a trusted proxy says about a visitor is believed. From everybody
+else it is not, whatever they send. Several are separated by commas. When a proxy passes requests on that is not in the
+list, the server's log says its address.
+
+**Do not publish port 8000.** It has no HTTPS, and is for the proxy in the same Docker network. You can publish 8443
+beside the proxy for your own network (`ports: ["8443:8443"]`).
+
+## Another proxy
+
+Each of these takes the place of Caddy: use the compose file above, with the part here in place of `caddy`, and the
+proxy's name in `EMUSERVER_TRUSTED_PROXIES`.
+
+### nginx
+
+Set `EMUSERVER_TRUSTED_PROXIES=nginx`, and put your certificate (`cert.pem` with its chain, and `cert.key`) in the
+folder `ssl`.
+
+```yaml
+# compose.yaml, in place of caddy
+  nginx:
+    image: nginx:1.29-alpine
+    ports:
+      - 80:80
+      - 443:443
+    volumes:
+      - ./games.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./ssl:/etc/nginx/ssl:ro
+    restart: unless-stopped
+```
 
 ```nginx
+# games.conf
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
+server {
+    listen 80;
+    server_name games.example.com;
+    return 301 https://$host$request_uri;
+}
+
 server {
     listen 443 ssl;
     server_name games.example.com;
-    # SWAG: include /config/nginx/ssl.conf;
+
+    ssl_certificate     /etc/nginx/ssl/cert.pem;
+    ssl_certificate_key /etc/nginx/ssl/cert.key;
+
     client_max_body_size 0;
 
     location / {
-        proxy_pass http://emuserver:8000;
+        resolver 127.0.0.11 valid=30s;
+        set $emuserver http://emuserver:8000;
+        proxy_pass $emuserver;
         proxy_http_version 1.1;
         proxy_set_header Host $http_host;
         proxy_set_header Upgrade $http_upgrade;
@@ -84,18 +129,55 @@ server {
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_set_header X-Forwarded-Host $http_host;
         proxy_buffering off;
-        proxy_read_timeout 1d;
+        proxy_request_buffering off;
     }
 }
 ```
 
-SWAG's `proxy.conf` sets the same headers: `include /config/nginx/proxy.conf;` with
-`proxy_pass http://emuserver:8000;` is enough there. `$connection_upgrade` is the usual `map` of
-`$http_upgrade` to `upgrade` or `close`, which SWAG has already.
+`127.0.0.11` is Docker's own name server: with it, nginx finds emuserver again after an update. Outside of Docker, leave
+out the `resolver` and `set` lines, and write the address after `proxy_pass`.
+
+### SWAG
+
+Set `EMUSERVER_TRUSTED_PROXIES=swag`, and save this as `nginx/proxy-confs/emuserver.subdomain.conf` in SWAG's
+`/config`. emuserver's container has to be in SWAG's network. It answers at `emuserver.` and `games.` of your domain.
+
+```nginx
+# emuserver.subdomain.conf
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+
+    server_name emuserver.* games.*;
+
+    include /config/nginx/ssl.conf;
+
+    client_max_body_size 0;
+
+    #include /config/nginx/authelia-server.conf;
+
+    location / {
+        #include /config/nginx/authelia-location.conf;
+
+        include /config/nginx/proxy.conf;
+        include /config/nginx/resolver.conf;
+        set $upstream_app emuserver;
+        set $upstream_port 8000;
+        set $upstream_proto http;
+        proxy_pass $upstream_proto://$upstream_app:$upstream_port;
+
+        proxy_buffering off;
+        proxy_request_buffering off;
+    }
+}
+```
 
 ### Traefik
 
+Set `EMUSERVER_TRUSTED_PROXIES=traefik`, and give emuserver these labels:
+
 ```yaml
+# compose.yaml, at emuserver
     labels:
       - traefik.enable=true
       - traefik.http.routers.emuserver.rule=Host(`games.example.com`)
@@ -104,279 +186,105 @@ SWAG's `proxy.conf` sets the same headers: `include /config/nginx/proxy.conf;` w
       - traefik.http.services.emuserver.loadbalancer.server.port=8000
 ```
 
-Traefik passes WebSockets and the forwarded headers unasked.
+```yaml
+# compose.yaml, in place of caddy
+  traefik:
+    image: traefik:v3
+    command:
+      - --providers.docker=true
+      - --providers.docker.exposedbydefault=false
+      - --entrypoints.web.address=:80
+      - --entrypoints.web.http.redirections.entrypoint.to=websecure
+      - --entrypoints.websecure.address=:443
+      - --certificatesresolvers.letsencrypt.acme.email=you@example.com
+      - --certificatesresolvers.letsencrypt.acme.storage=/letsencrypt/acme.json
+      - --certificatesresolvers.letsencrypt.acme.tlschallenge=true
+    ports:
+      - 80:80
+      - 443:443
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./letsencrypt:/letsencrypt
+    restart: unless-stopped
+```
 
 ### Nginx Proxy Manager
 
-A proxy host for `games.example.com` to `http` `emuserver` `8000`, with **Websockets Support** on and
-the certificate under **SSL**.
+Set `EMUSERVER_TRUSTED_PROXIES` to the name of its container, and add a **Proxy Host**:
 
-## OpenID Connect
-
-Register emuserver with the provider as a client of the authorization code flow:
-
-- **Redirect URI**: `https://games.example.com/api/auth/oidc/callback`, the public address with
-  `/api/auth/oidc/callback`.
-- **Client type**: confidential, with a secret (a public client works with no secret). emuserver uses
-  PKCE (S256) either way, and sends the secret with HTTP Basic (`client_secret_basic`).
-- **Scopes**: `openid profile email`, and the provider's scope for groups where it has one.
-- **Signing**: RS256 (or PS256, ES256, ES384, EdDSA). HS256, signed with the client's secret, is not
-  taken.
-
-Then tell emuserver, in the environment or in **Settings, Server, Sign-in**:
-
-```yaml
-      - EMUSERVER_OIDC_ISSUER=https://auth.example.com
-      - EMUSERVER_OIDC_CLIENT_ID=emuserver
-      - EMUSERVER_OIDC_CLIENT_SECRET=a-long-random-secret
-      - EMUSERVER_OIDC_LABEL=Authelia
-      - EMUSERVER_ADMIN_GROUP=admins
-```
-
-The sign-in page then offers **Sign in with Authelia**. With `EMUSERVER_AUTO_SIGN_IN=oidc`, a browser
-that is not signed in goes to the provider at once; `#root` at the end of the address shows the
-page with the root key anyway (`https://games.example.com/#root`). The client secret is better kept
-in the environment: what an admin writes on the page is kept in the server's database.
-
-`POST /api/server/signin/test` with `{"mode":"oidc"}` reads what the provider publishes and says
-what came back, the redirect URI to register, and which asked-for scopes the provider does not offer.
-
-### Authelia
-
-```yaml
-identity_providers:
-  oidc:
-    clients:
-      - client_id: emuserver
-        client_name: emuserver
-        client_secret: '$pbkdf2-sha512$310000$...'  # the digest; emuserver gets the secret itself
-        public: false
-        authorization_policy: two_factor
-        require_pkce: true
-        pkce_challenge_method: S256
-        redirect_uris:
-          - https://games.example.com/api/auth/oidc/callback
-        scopes: [openid, profile, email, groups]
-        response_types: [code]
-        grant_types: [authorization_code]
-        token_endpoint_auth_method: client_secret_basic
-```
-
-`EMUSERVER_OIDC_ISSUER=https://auth.example.com` and `EMUSERVER_OIDC_SCOPES=openid profile email groups`.
-Where Authelia leaves the name and groups out of the ID token, emuserver reads them from UserInfo.
-
-### Authentik
-
-An **OAuth2/OpenID Provider** with an application: client type **Confidential**, the redirect URI
-above as **Strict**, a signing key (RS256), and the scopes `openid`, `email` and `profile` (Authentik's
-`profile` carries the groups). The issuer is the application's,
-`EMUSERVER_OIDC_ISSUER=https://authentik.example.com/application/o/emuserver/`.
-
-### Keycloak
-
-A client in the realm with **Client authentication** on and **Standard flow**, the redirect URI as
-**Valid redirect URIs**, and under its dedicated scope a **Group Membership** mapper with the token
-claim name `groups` and **Full group path** off.
-`EMUSERVER_OIDC_ISSUER=https://keycloak.example.com/realms/home`.
-
-### Pocket ID
-
-An OIDC client with the callback URL above. `EMUSERVER_OIDC_ISSUER=https://id.example.com` and
-`EMUSERVER_OIDC_SCOPES=openid profile email groups`.
-
-## A proxy that signs people in
-
-Authelia, Authentik, Tinyauth, oauth2-proxy and others guard a site through the proxy (forward-auth):
-the proxy asks them about each request, sends a visitor who is not signed in to their page, and adds
-headers that name the person. emuserver takes the person from those headers:
-
-```yaml
-      - EMUSERVER_TRUSTED_PROXIES=172.20.0.2
-      - EMUSERVER_PUBLIC_URL=https://games.example.com
-      - EMUSERVER_PROXY_AUTH_USER_HEADER=Remote-User
-      - EMUSERVER_PROXY_AUTH_GROUPS_HEADER=Remote-Groups
-      - EMUSERVER_ADMIN_GROUP=admins
-```
-
-| Provider | User header | Groups header |
-|---|---|---|
-| Authelia | `Remote-User` | `Remote-Groups` (commas between them) |
-| Authentik | `X-authentik-username` | `X-authentik-groups` (bars between them) |
-| Tinyauth | `Remote-User` | `Remote-Groups` |
-| oauth2-proxy | `X-Auth-Request-Preferred-Username` | `X-Auth-Request-Groups` |
-
-Name only headers that the proxy sets for this site. The groups header has no default: a header the
-proxy does not set is one that a signed-in visitor can write, and with it their own groups.
-
-The page opens signed in. The root key still signs in once the browser is past the proxy: it wins over
-the proxy's person, and signing out of it goes back to the proxy's.
-
-### The headers are believed only from a proxy that sets them
-
-A header is something any visitor can send. Two mistakes at a proxy let a visitor's own header
-through: the forward-auth is left out of this site, or the proxy sets the user header and not the
-groups header that emuserver was told to read. So emuserver does not take the proxy on trust. The
-headers count only when:
-
-- the connection comes from an address in `EMUSERVER_TRUSTED_PROXIES`;
-- the request was not made by a page of another site (`Origin`, `Sec-Fetch-Site`), which the browser's
-  cookie of the proxy would go with;
-- **the check passes.** The server asks its own public address for `/api/auth/proxy` with the sign-in
-  headers set to a made-up value, once with no sign-in and once with the cookies of the request that it
-  is about to believe, which are the proxy's own sign-in. The page sends the same from the browser of
-  everybody the proxy signs in.
-
-| The check finds | What it means | Header sign-ins |
-|---|---|---|
-| `guarded` | The proxy answered with its sign-in page or a refusal, or passed the request on with its own values in place of the made-up ones. | Taken |
-| `open` | A made-up value arrived: the proxy does not set that header for this site. | Refused |
-| `unreachable` | The server could not reach its public address. | Refused |
-
-A `guarded` result is kept for a minute and checked again in the background while it is used; any
-other is tried again after 15 seconds. A made-up value that arrives from a browser holds the headers
-off for five minutes, or until `POST /api/server/signin/test` with `{"mode":"proxy"}` finds it gone.
-The server's log says each change.
-
-A server that cannot reach its own public address (a router that does not turn its own address
-around) gives it a name of its own, the proxy's address on the network:
-
-```yaml
-    extra_hosts:
-      - games.example.com:192.168.1.10
-```
-
-Where that cannot be done, `EMUSERVER_PROXY_AUTH_UNCHECKED=true` believes the headers without the
-check. Set it only after checking by hand that a made-up header does not get in, with no sign-in and
-with the proxy's cookie of a signed-in browser:
-
-```bash
-curl -i -H 'Remote-User: admin' -H 'Remote-Groups: admins' https://games.example.com/api/auth/proxy
-curl -i -H 'Remote-User: admin' -H 'Remote-Groups: admins' -b 'authelia_session=...' https://games.example.com/api/auth/proxy
-```
-
-A proxy that sets the headers answers the first with its sign-in page or a 401, and the second with
-`"forged":[]`. Any header named under `"forged"` is one that the proxy leaves to the visitor.
-
-### Caddy with Authelia
-
-```caddyfile
-games.example.com {
-	forward_auth authelia:9091 {
-		uri /api/authz/forward-auth
-		copy_headers Remote-User Remote-Groups
-	}
-	reverse_proxy emuserver:8000
-}
-```
-
-### SWAG with Authelia or Authentik
-
-In the server block, `include /config/nginx/authelia-server.conf;` (or `authentik-server.conf`), and in
-`location /`, `include /config/nginx/authelia-location.conf;` (or `authentik-location.conf`) before
-`proxy_pass`. These set `Remote-User` and `Remote-Groups` (for Authentik, its `X-authentik-*`
-headers) from the provider's answer.
-
-### Traefik with Authelia
-
-```yaml
-      - traefik.http.middlewares.authelia.forwardauth.address=http://authelia:9091/api/authz/forward-auth
-      - traefik.http.middlewares.authelia.forwardauth.trustForwardHeader=true
-      - traefik.http.middlewares.authelia.forwardauth.authResponseHeaders=Remote-User,Remote-Groups
-      - traefik.http.routers.emuserver.middlewares=authelia@docker
-```
-
-### What a guarded site turns away
-
-- **Invite links.** A guest of a room has no account at the provider, and a proxy that guards the whole
-  site turns them away at its sign-in page. Where guests are invited, use OpenID Connect.
-- **The app.** It signs in with a key and has no cookie of the proxy. Use OpenID Connect, or a VPN.
-
-A path that is let past the forward-auth reaches emuserver with whatever headers the visitor wrote,
-unless the proxy takes them away there. The check asks `/api/auth/proxy` alone, so it cannot see that.
-Let nothing past the forward-auth unless the proxy removes the sign-in headers on that path.
-
-### Signing out
-
-The sign-in is the proxy's, and emuserver cannot end it. Set `EMUSERVER_PROXY_AUTH_LOGOUT_URL` to the
-page that does, and signing out goes there:
-
-| Provider | Logout URL |
+| Field | Value |
 |---|---|
-| Authelia | `https://auth.example.com/logout` |
-| Authentik | `https://games.example.com/outpost.goauthentik.io/sign_out` |
-| Tinyauth | `https://tinyauth.example.com/logout` |
-| oauth2-proxy | `https://games.example.com/oauth2/sign_out` |
+| Domain Names | `games.example.com` |
+| Scheme | `http` |
+| Forward Hostname / IP | `emuserver` |
+| Forward Port | `8000` |
+| Websockets Support | on |
+| Block Common Exploits | off |
+| SSL Certificate | your certificate, or **Request a new SSL Certificate** |
+| Force SSL | on |
 
-## Who a sign-in is
+### Any other
 
-The provider's name for the person (`preferred_username`, or `EMUSERVER_USERNAME_CLAIM`), or the
-proxy's header, is a **login**, and a login is a profile here, with its own saves and settings
-([people](people.md#logins)). What becomes of a name that signs in:
+The proxy has to:
 
-- **A name with no login gets one**, with a new profile of that name, unless
-  `EMUSERVER_CREATE_USERS=false`, which refuses it. An admin can also give an existing profile a
-  login name first, so that the person who signs in with it gets that profile and its saves.
-- **A new login is held** until an admin lets it in: it is signed in, and told to wait, and can do
-  nothing else. `EMUSERVER_HOLD_NEW_USERS=false` lets new logins in at once.
-- **The first OpenID Connect sign-in binds the login** to the provider's account (`sub`), and another
-  account with the same name is refused from then on.
-- **Members of `EMUSERVER_ADMIN_GROUP` are admins** (the groups come from `EMUSERVER_GROUPS_CLAIM`,
-  `groups`, or the proxy's groups header), and are never held. They are read again at each sign-in.
-- **A sign-in lasts** `EMUSERVER_SIGN_IN_HOURS` (12) at most, and a proxy's as long while it is used.
-  A login's keys sleep while it has no sign-in, and wake when the person signs in on the web again.
+- pass WebSockets on, and `Host`, `Range` and cookies as they came;
+- set `X-Forwarded-For` and `X-Forwarded-Proto`, and `X-Forwarded-Host` where it changes `Host`;
+- not hold back answers (no buffering), and have no limit on their size or on how long they take. A quiet connection
+  is kept open by emuserver, which says something at least every 25 seconds;
+- not ask for a password of its own in front of emuserver, which would keep out [the app and your
+  guests](signin.md#what-a-guarded-site-turns-away).
 
-Who may sign in at all is the provider's rule, not emuserver's: an access policy at Authelia or
-Authentik, the users assigned to the application at Keycloak or Pocket ID. Where the provider admits
-everybody with an account there, holding new logins, or `EMUSERVER_CREATE_USERS=false`, keeps
-strangers out.
+A proxy that can only speak HTTPS to what is behind it takes `https://emuserver:8443`, with its check of the
+certificate switched off.
 
-## The root key, once there is a provider
+## Invite a friend
 
-The root key is the first way in, and the way in when the provider is away. Once admins sign in through
-the provider (`EMUSERVER_ADMIN_GROUP`, or a profile made an admin), `EMUSERVER_ROOT_SIGN_IN=false`
-switches it off: the sign-in page no longer offers it, and the server refuses it, in a browser and as
-a key of a program. It is set in the environment alone, so that a provider that is gone is put right
-by starting the container again without it.
+A friend needs no account, no app and no VPN to play with you: the server streams the game to their browser.
 
-## What can be set
+1. **Check that your server is reached from outside.** Open `https://games.example.com` on a phone with its Wi-Fi
+   off.
+2. Pick a game, and press **Co-op**.
+3. In the room's bar, turn the invite card over, and copy the **Player Invite Link**, or the **Viewer Invite Link** for
+   somebody who only watches. Send it.
+4. **What your friend sees:** the link opens the room in their browser. They choose a name, and are in the game, with
+   their own gamepad or keyboard. You give them a controller from the bar.
+5. The link opens that one room and nothing else: not your library, your saves or another room. It ends with the room.
 
-Each is read from the environment at the start. Those marked **page** can also be written by an admin
-in **Settings, Server, Sign-in** (`PUT /api/server/signin`), and then take the place of the
-environment's; one written empty goes back to it.
+What it takes on your side is upload: about the stream's bitrate for each guest ([streaming](streaming.md)).
 
-| Variable | Default | What it does | Page |
-|---|---|---|---|
-| `EMUSERVER_TRUSTED_PROXIES` | none | The proxies' addresses or networks, separated by commas. | |
-| `EMUSERVER_PUBLIC_URL` | the request's | The address that browsers open. | |
-| `EMUSERVER_ROOT_SIGN_IN` | `true` | `false`: the root key does not sign in. | |
-| `EMUSERVER_OIDC_ISSUER` | none | The provider's issuer. | page |
-| `EMUSERVER_OIDC_CLIENT_ID` | none | emuserver's client at the provider. | page |
-| `EMUSERVER_OIDC_CLIENT_SECRET` | none | Its secret; none for a public client. Never shown back. | page |
-| `EMUSERVER_OIDC_SCOPES` | `openid profile email` | The scopes asked for. | page |
-| `EMUSERVER_OIDC_LABEL` | `your account` | What the button says after "Sign in with". | page |
-| `EMUSERVER_USERNAME_CLAIM` | `preferred_username` | The claim that names the login. | page |
-| `EMUSERVER_GROUPS_CLAIM` | `groups` | The claim that lists the groups. | page |
-| `EMUSERVER_ADMIN_GROUP` | none | The provider's group whose members are admins. | page |
-| `EMUSERVER_CREATE_USERS` | `true` | A name with no login gets one. | page |
-| `EMUSERVER_HOLD_NEW_USERS` | `true` | A new login waits for an admin. | page |
-| `EMUSERVER_SIGN_IN_HOURS` | `12` | The longest a sign-in from elsewhere lasts. | page |
-| `EMUSERVER_AUTO_SIGN_IN` | none | `oidc`: go to the provider at once. | page |
-| `EMUSERVER_PROXY_AUTH_USER_HEADER` | none | The proxy's header that names the person. | page |
-| `EMUSERVER_PROXY_AUTH_GROUPS_HEADER` | none | The proxy's header that lists the groups. | page |
-| `EMUSERVER_PROXY_AUTH_LOGOUT_URL` | none | Where signing out of a proxy's sign-in goes. | page |
-| `EMUSERVER_PROXY_AUTH_UNCHECKED` | `false` | Believe the proxy's headers without the check. | |
+**Whoever has a link can use it** while the room is open, so send it as you would a key. It is also in the proxy's access
+log, if you keep one.
+
+A friend who comes often can have [a profile and a key](people.md) of their own, or [an account](signin.md). They
+then have their own saves, and see the rooms that are open.
+
+**When it does not open from outside:** some internet providers give no address of your own (CGNAT), and forwarded ports
+do nothing then. Ask the provider for a public address, or put emuserver on a rented server.
+
+## What was tested
+
+`tools/proxy-check.py` takes the files out of this page and [the next](signin.md), and starts them in Docker with a
+made-up certificate. Then it does what people do: it signs in, starts a co-op room, lets a guest in by the link in a
+second browser, and looks that both still have the picture after a quiet minute. It reads a part of a file and sends a
+large save, and it tries made-up headers and a request from another site, which have to be refused.
+
+| Proxy | Version |
+|---|---|
+| Caddy | 2.11.9 |
+| nginx | 1.29.8 |
+| SWAG | 5.12.1, with its own nginx files. Getting its certificate was left out. |
+| Traefik | 3.8.3. Getting its certificate was left out. |
+| Nginx Proxy Manager | 2.17.1, with a certificate of one's own |
 
 ## When it does not work
 
 | What you see | Why |
 |---|---|
-| The check says `unreachable` | The server cannot reach `EMUSERVER_PUBLIC_URL`: a router without hairpin NAT (`extra_hosts`, above), or a certificate that the server does not trust. |
-| The check says `open` | The proxy does not set the header it names for this site: the forward-auth is missing, or it sets the user header and not the groups header. |
-| The provider says the redirect URI is wrong | The public address that emuserver sees is not the one you registered: set `EMUSERVER_PUBLIC_URL`, or `EMUSERVER_TRUSTED_PROXIES` so that `X-Forwarded-Host` counts. |
-| `#signin-error=token` and "is this server's clock right?" | The server's or the provider's clock is more than two minutes off. |
-| "The provider says its issuer is ..." | `EMUSERVER_OIDC_ISSUER` has to be exactly the provider's issuer, as its `/.well-known/openid-configuration` says it. |
-| `#signin-error=bound` | Another account of the provider already has that login. An admin can forget the account it is bound to (`PATCH /api/server/profiles/{id}` with `{"unbind":true}`). |
-| `#signin-error=claim` | The provider gave no `preferred_username` (or the claim set): add the `profile` scope, or set `EMUSERVER_USERNAME_CLAIM` to `email`. |
+| `502 Bad Gateway` | The proxy does not reach emuserver: they are not in the same Docker network, or it is not `http` and port 8000. |
+| The page loads, and a game does not start or ends at once | WebSockets are not passed on. |
+| `a page of another site asked for this` | The proxy changes `Host`, and says no `X-Forwarded-Host`. Set `EMUSERVER_PUBLIC_URL` to the address in the browser. |
+| QR codes and links say `http://` | `EMUSERVER_PUBLIC_URL` is not set, and the proxy is not in `EMUSERVER_TRUSTED_PROXIES` or sends no `X-Forwarded-Proto`. The log names a proxy that is not in the list. |
+| `Too many wrong keys. Wait a minute.` | Five wrong root keys came from your address within a minute. |
 
-emuserver's way of doing this follows [SealSkin](https://github.com/selkies-project/sealskin) (MPL-2.0),
-by the Selkies project ([credits](../ATTRIBUTION.md)).
+How the server sees you is in **Settings → Server → Sign-in**, for an admin: the address you came from, whether the
+proxy is trusted, and whether you came over HTTPS.
