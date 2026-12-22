@@ -54,35 +54,30 @@ function shut(codec) {
 
 // --- Who speaks: the level of a voice, over what its room sounds like, said when it changes. ---
 
+function levelOf(pcm) {
+  let sum = 0;
+  for (let i = 0; i < pcm.length; i++) sum += pcm[i] * pcm[i];
+  return Math.sqrt(sum / (pcm.length || 1));
+}
+
 const LEVEL = 0.003; // -50 dBFS: a browser's noise suppression leaves less than that of a quiet room.
 const OVER_FLOOR = 3;
 const FLOOR_MOST = 0.02;
 const FLOOR_DOUBLES_MS = 5000;
-const LOUD_FOR_MS = 40; // A click is no voice.
 const HOLD_MS = 400;
 
 class Speaking {
   constructor(who) {
     this.who = who;
     this.on = false;
-    this.loud = 0;
     this.last = 0;
     this.floor = LEVEL / OVER_FLOOR;
     this.timer = null;
   }
 
-  hear(pcm, rate) {
-    let sum = 0;
-    for (let i = 0; i < pcm.length; i++) sum += pcm[i] * pcm[i];
-    const level = Math.sqrt(sum / (pcm.length || 1));
-    const ms = (pcm.length * 1000) / rate;
+  hear(level, ms) {
     this.floor = Math.max(1e-5, Math.min(level, this.floor * 2 ** (ms / FLOOR_DOUBLES_MS), FLOOR_MOST));
-    if (level < Math.max(LEVEL, this.floor * OVER_FLOOR)) {
-      this.loud = 0;
-      return;
-    }
-    this.loud += ms;
-    if (this.loud < LOUD_FOR_MS && !this.on) return;
+    if (level < Math.max(LEVEL, this.floor * OVER_FLOOR)) return;
     this.last = now();
     if (!this.on) {
       this.#say(true);
@@ -98,7 +93,6 @@ class Speaking {
 
   stop() {
     clearTimeout(this.timer);
-    this.loud = 0;
     if (this.on) this.#say(false);
   }
 
@@ -108,11 +102,12 @@ class Speaking {
   }
 }
 
+const PLANE = { planeIndex: 0, format: "f32-planar" };
+
 // The samples of an AudioData's first channel.
 function samples(data) {
-  const plane = { planeIndex: 0, format: "f32-planar" };
   const pcm = new Float32Array(data.numberOfFrames);
-  data.copyTo(pcm, plane);
+  data.copyTo(pcm, PLANE);
   return pcm;
 }
 
@@ -265,10 +260,21 @@ async function startCamera(source) {
 
 let mic = null;
 
+// Whether a packet of the microphone's is sent, by the app's rule (the front end's `Gate`): one that is
+// clearly louder than the room is by itself, and those of a moment after it. What is as loud as speech
+// always is.
+const SENT_FROM = 0.002; // -54 dBFS
+const SENT_ALWAYS = 0.02; // -34 dBFS
+const CLEAR = 2.8;
+const SENT_AFTER_MS = 400;
+const PACKETS = 50; // a second
+
 class Mic {
   constructor() {
     this.speaking = new Speaking(0);
     this.cursor = 0;
+    this.open = 0; // for how many ms more packets are sent
+    this.sent = 0;
     this.encoder = new AudioEncoder({
       output: (chunk) => send(AUDIO, 0, chunk),
       error: (e) => this.fail(String(e?.message || e)),
@@ -279,15 +285,20 @@ class Mic {
   take(data) {
     try {
       if (this.encoder.state === "closed") return;
-      if (this.rate !== data.sampleRate) {
-        // Opus is 48 kHz inside whatever it is given.
-        this.rate = data.sampleRate;
-        this.encoder.configure({ codec: "opus", sampleRate: this.rate, numberOfChannels: 1, bitrate: VOICE_BITRATE, opus: { complexity: 5 } });
+      if (this.rate !== data.sampleRate) this.#start(data.sampleRate);
+      const [count, room] = [data.numberOfFrames, this.packet.length - this.at];
+      if (count <= room) {
+        data.copyTo(this.packet.subarray(this.at, this.at + count), PLANE);
+        this.#filled(count);
+      } else {
+        const pcm = samples(data);
+        for (let from = 0; from < count; ) {
+          const part = pcm.subarray(from, from + this.packet.length - this.at);
+          this.packet.set(part, this.at);
+          from += part.length;
+          this.#filled(part.length);
+        }
       }
-      const pcm = samples(data);
-      this.speaking.hear(pcm, this.rate);
-      if (data.numberOfChannels === 1) this.encoder.encode(data);
-      else this.#mono(pcm, data.timestamp);
     } catch (e) {
       this.fail(String(e?.message || e));
     } finally {
@@ -295,10 +306,38 @@ class Mic {
     }
   }
 
-  #mono(pcm, timestamp) {
-    const one = new AudioData({ format: "f32", sampleRate: this.rate, numberOfFrames: pcm.length, numberOfChannels: 1, timestamp, data: pcm });
-    this.encoder.encode(one);
-    one.close();
+  #start(rate) {
+    this.rate = rate;
+    this.packet = new Float32Array(Math.round(rate / PACKETS));
+    this.before = new Float32Array(this.packet.length);
+    this.at = 0;
+    // Opus is 48 kHz inside whatever it is given.
+    this.encoder.configure({ codec: "opus", sampleRate: rate, numberOfChannels: 1, bitrate: VOICE_BITRATE, opus: { complexity: 5 } });
+  }
+
+  // More of the packet is there; a whole one is sent, or kept as the one before a word.
+  #filled(count) {
+    this.at += count;
+    if (this.at < this.packet.length) return;
+    this.at = 0;
+    const [level, ms] = [levelOf(this.packet), 1000 / PACKETS];
+    this.speaking.hear(level, ms);
+    const wasOpen = this.open > 0;
+    const least = Math.min(Math.max(this.speaking.floor * CLEAR, SENT_FROM), SENT_ALWAYS);
+    this.open = level >= least ? SENT_AFTER_MS : Math.max(0, this.open - ms);
+    if (this.open > 0) {
+      // A word begins before it is loud.
+      if (!wasOpen) this.#encode(this.before);
+      this.#encode(this.packet);
+    }
+    [this.packet, this.before] = [this.before, this.packet];
+  }
+
+  #encode(pcm) {
+    const timestamp = Math.round((this.sent++ * 1e6) / PACKETS);
+    const data = new AudioData({ format: "f32", sampleRate: this.rate, numberOfFrames: pcm.length, numberOfChannels: 1, timestamp, data: pcm });
+    this.encoder.encode(data);
+    data.close();
   }
 
   async read(readable) {
@@ -367,6 +406,8 @@ function codecOf(bytes) {
   return H264;
 }
 
+const PAUSE_MS = 200;
+
 class Other {
   constructor(id) {
     this.id = id;
@@ -374,6 +415,7 @@ class Other {
     this.muted = false;
     this.speaking = new Speaking(id);
     this.waitsForKey = true;
+    this.voiceAt = -Infinity;
   }
 
   video(key, payload) {
@@ -445,16 +487,21 @@ class Other {
 
   voice(payload) {
     if (this.muted || !this.player || typeof AudioDecoder === "undefined") return;
+    // Nothing is sent of somebody who is silent. What comes after that is no late packet, for which the
+    // player would keep more ready from then on.
+    const at = now();
+    if (at - this.voiceAt > PAUSE_MS) this.player.postMessage({ quiet: true });
+    this.voiceAt = at;
     try {
       if (this.ear?.state !== "configured") {
         shut(this.ear);
         const ear = new AudioDecoder({
           output: (data) => {
             const pcm = samples(data);
-            const rate = data.sampleRate;
+            const ms = (pcm.length * 1000) / data.sampleRate;
             data.close();
             if (this.ear !== ear || this.muted) return;
-            this.speaking.hear(pcm, rate);
+            this.speaking.hear(levelOf(pcm), ms);
             this.player?.postMessage({ audioData: pcm.buffer }, [pcm.buffer]);
           },
           // The next packet starts another.

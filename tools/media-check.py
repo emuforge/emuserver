@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Uses the webcams and microphones of a room as its people would, in Chromiums with a fake camera and a
-microphone that plays a quiet voice: each sees the other's camera and who speaks, turns someone's voice and
+microphone that plays a quiet voice: each sees the other's camera and who speaks, hears
+each word whole, also when the room changes its game, turns someone's voice and
 camera off for themselves, chooses another device, and lets go of it all; someone who comes later sees the
 cameras at once; and one whose browser refuses is told so.
 
     tools/media-check.py --roms FOLDER --cores FOLDER [--shots FOLDER]
 
-The folder of games needs one game of a system whose native core is in --cores; as tools/coop-check.py.
+The folder of games needs two games of a system whose native core is in --cores; as tools/coop-check.py.
 """
 
 import argparse
@@ -51,6 +52,29 @@ def media(page):
 
 def ask(page, what):
     page.evaluate("(does) => window.__emuserver.ask(does)", what)
+
+
+# What a voice's player is given: the level of each phrase's first packet, and its loudest.
+HEAR = """(id) => {
+  self.heardStarts = [];
+  const player = others.get(id).player, give = player.postMessage.bind(player);
+  let next = false;
+  player.postMessage = (msg, transfer) => {
+    if (msg.quiet) next = true;
+    if (msg.audioData) {
+      const level = levelOf(new Float32Array(msg.audioData));
+      if (next) heardStarts.push([level, level]);
+      next = false;
+      const last = heardStarts.at(-1);
+      if (last) last[1] = Math.max(last[1], level);
+    }
+    give(msg, transfer);
+  };
+}"""
+
+
+def worker(page):
+    return next(w for w in page.workers if "room-media-worker" in w.url)
 
 
 def ok(what, more=""):
@@ -117,12 +141,36 @@ def main():
             until(host.page, "the host sees Sam speak", f"window.__emuserver.media().speaking.includes({sam})", 6)
             shot(host.page, "speaking.png")
 
+            said_in = worker(guest.page).evaluate("mic.sent")
+            worker(host.page).evaluate(HEAR, sam)
+            guest.page.wait_for_timeout(6000)
+            sent = worker(guest.page).evaluate("mic.sent") - said_in
+            assert 130 <= sent <= 220, f"3.6 s of 6 are spoken, or a moment after it, and {sent / 50:.1f} s were sent"
+            starts = worker(host.page).evaluate("heardStarts")
+            assert len(starts) >= 2, f"a pause begins a new phrase: {starts}"
+            assert all(first < most / 4 for first, most in starts), f"a word comes with its beginning: {starts}"
+            ok("nothing is sent while Sam is silent, and each word comes whole", f"({sent / 50:.1f} s of 6 s)")
+
             ask(host.page, {"mute_member": sam, "off": True})
             assert flips(host.page, sam, 3) <= 1 and sam not in media(host.page)["speaking"], "someone muted does not glow"
             until(guest.page, "Sam sees themself speak", f"window.__emuserver.media().speaking.includes({sam})", 6)
             ask(host.page, {"mute_member": sam, "off": False})
             until(host.page, "Sam is heard again", f"window.__emuserver.media().speaking.includes({sam})", 6)
             ok("the host turns Sam's voice off and on for themself alone")
+
+            assert media(host.page)["shared"], "a voice is played in the context of the game's sound"
+            x, y, w, h = media_cpu.bar_place(host.page, "Games")
+            host.page.mouse.click(x + w / 2, y + h / 2)
+            host.page.wait_for_timeout(1500)
+            host.page.keyboard.press("ArrowRight")
+            host.page.wait_for_timeout(500)
+            host.page.keyboard.press("Enter")
+            until(host.page, "the room's next game", "window.__emuserver.room()?.generation === 2 && window.__emuserver.streamed()?.picture", 40)
+            host.page.wait_for_timeout(2000)
+            now = media(host.page)
+            assert now["voices"] == [sam] and now["shared"], f"Sam's voice goes on in the next game's sound: {now}"
+            until(host.page, "Sam is heard in the next game", f"window.__emuserver.media().speaking.includes({sam})", 6)
+            ok("Sam is still heard when the room changes its game")
 
             media_cpu.toggle(guest.page, "CamToggle")
             began = time.monotonic()
