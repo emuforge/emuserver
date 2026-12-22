@@ -36,12 +36,11 @@ fn may_attach(
     profile_id: Option<&str>,
     is_admin: bool,
     invite: Option<&str>,
-    in_room: bool,
 ) -> bool {
     if is_admin || profile_id.is_some_and(|p| p == summary.host_profile_id) {
         return true;
     }
-    if in_room {
+    if summary.for_room {
         return false;
     }
     let signed_in = profile_id.is_some();
@@ -65,6 +64,9 @@ pub struct StreamSummary {
     pub host_profile_id: String,
     pub host_profile_name: String,
     pub multiplayer: bool,
+    /// Whether a room plays it, and only the room lets people onto it.
+    #[serde(skip)]
+    pub for_room: bool,
     pub use_cpu: bool,
     pub started_at: i64,
     pub width: u32,
@@ -111,6 +113,7 @@ pub struct LaunchParams {
     pub host_profile_id: String,
     pub host_profile_name: String,
     pub multiplayer: bool,
+    pub for_room: bool,
     pub use_cpu: Option<bool>,
     pub settings: Map<String, Value>,
     pub stream_settings: Map<String, Value>,
@@ -153,21 +156,9 @@ impl Streams {
         list
     }
 
-    /// Lists public multiplayer sessions for SSE landing updates.
-    pub fn list_multiplayer(&self) -> Vec<StreamSummary> {
-        let mut list: Vec<StreamSummary> = self
-            .lock()
-            .values()
-            .filter(|e| e.summary.multiplayer)
-            .map(|e| e.summary.clone())
-            .collect();
-        list.sort_by_key(|s| std::cmp::Reverse(s.started_at));
-        list
-    }
-
     /// Resolves the Unix socket path for `id` if the caller is allowed to connect.
-    /// Access is granted if the caller is the host or an admin, or (when `in_room` is false) if
-    /// the session has `multiplayer` enabled for a signed-in profile or the caller presents the
+    /// Access is granted if the caller is the host or an admin, or (for a session that no room
+    /// plays) if the session has `multiplayer` enabled for a signed-in profile or the caller presents the
     /// session's matching `invite_token`.
     pub fn socket_for(
         &self,
@@ -175,7 +166,6 @@ impl Streams {
         profile_id: Option<&str>,
         is_admin: bool,
         invite: Option<&str>,
-        in_room: bool,
     ) -> Option<PathBuf> {
         let map = self.lock();
         let entry = map.get(id)?;
@@ -185,7 +175,6 @@ impl Streams {
             profile_id,
             is_admin,
             invite,
-            in_room,
         );
         allowed.then(|| entry.socket_path.clone())
     }
@@ -399,7 +388,8 @@ impl Streams {
             emulator_id: params.emulator_id.clone(),
             host_profile_id: params.host_profile_id.clone(),
             host_profile_name: params.host_profile_name,
-            multiplayer: params.multiplayer,
+            multiplayer: params.multiplayer && !params.for_room,
+            for_room: params.for_room,
             use_cpu,
             started_at: params.now_secs,
             width: health["width"].as_u64().unwrap_or(640) as u32,
@@ -808,12 +798,14 @@ async fn unix_http_send(
 }
 
 /// Proxies an authenticated browser WebSocket bidirectionally to an `emuserver-session` Unix
-/// socket endpoint (`/api/websockets` or `/api/game`).
+/// socket endpoint (`/api/websockets` or `/api/game`). With `only`, what the client says passes
+/// where it is text that `only` takes.
 pub async fn proxy_unix_ws(
     client_ws: WebSocket,
     sock_path: PathBuf,
     upstream_path: String,
     protocol: Option<String>,
+    only: Option<fn(&str) -> bool>,
 ) {
     let Ok(unix) = UnixStream::connect(&sock_path).await else {
         return;
@@ -837,6 +829,14 @@ pub async fn proxy_unix_ws(
 
     let c_to_u = async {
         while let Some(Ok(msg)) = c_stream.next().await {
+            let passes = match (&msg, only) {
+                (AxumMsg::Text(t), Some(only)) => only(t.as_str()),
+                (AxumMsg::Binary(_), Some(_)) => false,
+                _ => true,
+            };
+            if !passes {
+                continue;
+            }
             let mapped = match msg {
                 AxumMsg::Text(t) => TungMsg::Text(t.to_string().into()),
                 AxumMsg::Binary(b) => TungMsg::Binary(b),
@@ -878,6 +878,9 @@ pub async fn proxy_unix_ws(
     }
 }
 
+/// How many buckets a limiter holds before it lets go of those that are at rest.
+const BUCKETS: usize = 1024;
+
 /// Simple sliding-window rate limiter keyed by client bucket (for auth and stream launch).
 #[derive(Default)]
 pub struct RateLimiter {
@@ -891,6 +894,9 @@ impl RateLimiter {
             .buckets
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map.len() >= BUCKETS {
+            map.retain(|_, hits| hits.back().is_some_and(|t| now.duration_since(*t) <= window));
+        }
         let queue = map.entry(key.to_owned()).or_default();
         while queue
             .front()
@@ -920,6 +926,7 @@ mod tests {
             host_profile_id: "host".into(),
             host_profile_name: "Host".into(),
             multiplayer,
+            for_room: false,
             use_cpu: true,
             started_at: 0,
             width: 640,
@@ -933,31 +940,31 @@ mod tests {
     #[test]
     fn a_listed_session_is_for_the_servers_profiles_and_not_for_strangers() {
         let listed = summary(true);
-        assert!(may_attach(&listed, None, Some("other"), false, None, false), "a profile of the server");
-        assert!(!may_attach(&listed, None, None, false, None, false), "nobody, with nothing");
-        assert!(!may_attach(&listed, None, None, false, Some("anything"), false), "an invite that is no invite");
-        assert!(!may_attach(&listed, Some("right"), None, false, Some("wrong"), false), "a wrong invite");
-        assert!(may_attach(&listed, Some("right"), None, false, Some("right"), false), "its invite");
+        assert!(may_attach(&listed, None, Some("other"), false, None), "a profile of the server");
+        assert!(!may_attach(&listed, None, None, false, None), "nobody, with nothing");
+        assert!(!may_attach(&listed, None, None, false, Some("anything")), "an invite that is no invite");
+        assert!(!may_attach(&listed, Some("right"), None, false, Some("wrong")), "a wrong invite");
+        assert!(may_attach(&listed, Some("right"), None, false, Some("right")), "its invite");
     }
 
     #[test]
     fn a_solo_session_is_its_hosts_and_its_invites() {
         let solo = summary(false);
-        assert!(may_attach(&solo, None, Some("host"), false, None, false));
-        assert!(may_attach(&solo, None, Some("other"), true, None, false), "an admin");
-        assert!(!may_attach(&solo, None, Some("other"), false, None, false));
-        assert!(!may_attach(&solo, None, Some("other"), false, Some("x"), false), "no invite was made");
-        assert!(may_attach(&solo, Some("tok"), None, false, Some("tok"), false));
+        assert!(may_attach(&solo, None, Some("host"), false, None));
+        assert!(may_attach(&solo, None, Some("other"), true, None), "an admin");
+        assert!(!may_attach(&solo, None, Some("other"), false, None));
+        assert!(!may_attach(&solo, None, Some("other"), false, Some("x")), "no invite was made");
+        assert!(may_attach(&solo, Some("tok"), None, false, Some("tok")));
     }
 
     #[test]
     fn a_room_owned_stream_refuses_direct_non_host_access() {
-        let listed = summary(true);
-        assert!(may_attach(&listed, None, Some("host"), false, None, true), "host");
-        assert!(may_attach(&listed, None, Some("other"), true, None, true), "admin");
-        assert!(!may_attach(&listed, None, Some("other"), false, None, true), "signed-in non-host cannot bypass room");
-        assert!(!may_attach(&listed, Some("tok"), Some("other"), false, Some("tok"), true), "invite cannot bypass room");
-        assert!(!may_attach(&listed, Some("tok"), None, false, Some("tok"), true), "guest cannot bypass room");
-        assert!(!may_attach(&listed, None, None, false, None, true), "unauthenticated");
+        let listed = StreamSummary { for_room: true, ..summary(true) };
+        assert!(may_attach(&listed, None, Some("host"), false, None), "host");
+        assert!(may_attach(&listed, None, Some("other"), true, None), "admin");
+        assert!(!may_attach(&listed, None, Some("other"), false, None), "signed-in non-host cannot bypass room");
+        assert!(!may_attach(&listed, Some("tok"), Some("other"), false, Some("tok")), "invite cannot bypass room");
+        assert!(!may_attach(&listed, Some("tok"), None, false, Some("tok")), "guest cannot bypass room");
+        assert!(!may_attach(&listed, None, None, false, None), "unauthenticated");
     }
 }

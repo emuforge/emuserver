@@ -581,6 +581,7 @@ pub async fn api_profile_patch(
         Ok(login) => {
             if req.disabled == Some(true) || req.is_admin.is_some() {
                 state.live.cut(|who| who.profile_id == id);
+                state.rooms.forget(&id);
             }
             let db = state.db();
             let profile = crate::admin::list_profiles(&db)
