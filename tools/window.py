@@ -38,7 +38,7 @@ def certificate(folder):
 class Window:
     """The browser's window, `size` large, at the server that listens for https on `port`."""
 
-    def __init__(self, home, size, port, dark=True, gpu=()):
+    def __init__(self, home, size, port, dark=True, gpu=(), browser=None, play=None):
         self.size = size
         read, write = os.pipe()
         self.screen = subprocess.Popen(
@@ -50,9 +50,11 @@ class Window:
         self.profile = tempfile.TemporaryDirectory(prefix="emuserver-window-")
         # Only the hidden screen, also where somebody's own desktop is there.
         env = {k: v for k, v in os.environ.items() if not k.startswith(("WAYLAND", "XDG_", "DBUS_"))}
-        self.play = sync_playwright().start()
+        # Two windows share one Playwright: the first one's `play`.
+        self.own = None if play else sync_playwright().start()
+        self.play = play or self.own
         self.context = self.play.chromium.launch_persistent_context(
-            self.profile.name, executable_path=chromium(), headless=False, no_viewport=True,
+            self.profile.name, executable_path=browser or chromium(), headless=False, no_viewport=True,
             color_scheme="dark" if dark else "light",
             ignore_default_args=["--enable-automation", "--no-sandbox"],
             env=env | {"DISPLAY": self.display, "HOME": str(home)},
@@ -72,7 +74,8 @@ class Window:
 
     def close(self):
         self.context.close()
-        self.play.stop()
+        if self.own:
+            self.own.stop()
         self.screen.terminate()
         self.screen.wait()
         self.profile.cleanup()

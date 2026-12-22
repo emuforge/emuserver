@@ -8,8 +8,8 @@ sends files.
 [How games stream from the server](streaming.md) says how it works and what it needs. A streamed game has the same menu,
 with its **Streaming** settings first.
 
-**Co-op** streams a game that others can join. When somebody plays in co-op, a red **LIVE** light blinks on the home
-screen: press it, choose the room, and ask to play or to watch ([Playing together](streaming.md#playing-together)).
+**Co-op** streams a game that others can join, with a link, or from the red **LIVE** light on their home screen. Four can
+play, more can watch, and the room has webcams, voices and a chat ([Playing together](coop.md)).
 
 ![A game in the page](pictures/playing-dark.webp)
 

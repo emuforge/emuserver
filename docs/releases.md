@@ -1,5 +1,36 @@
 # Releases
 
+## 0.1.2
+
+Games that run on the server, and playing them together.
+
+### What is new
+
+- **Streaming:** a game runs on the server, and its picture and sound come to a browser or the app. The N64 and the
+  Xbox play in a browser this way. The picture has the size of your screen, a GPU encodes it where the server has one, and
+  saves and savestates are the same as ever ([how](streaming.md)). The streaming is [Selkies](https://selkies.io/).
+- **Playing together:** **Co-op** starts a game in a room for up to four players, and more who watch. People with a
+  profile see a red **LIVE** light and ask to come in, and a friend comes in by a link, with neither an account nor the
+  app ([how](coop.md)).
+- **The room's bar** under the game: who is there, who holds which controller, the chat, and the server's games, of which
+  the host starts the next one while everybody stays. It is laid out as SealSkin's collaboration room.
+- **Webcams and voices** in a room, between browsers and the app. A browser needs HTTPS for them.
+- **Signing in with an account:** through OpenID Connect, or a proxy that signs people in ([how](signin.md)). Keys work as
+  before.
+- **Behind a reverse proxy:** a guide with files for the usual proxies, and a card in the settings that says what the
+  server sees of yours ([how](reverse-proxy.md)).
+
+### Better
+
+- The log has no keys. The root key is in `/config/root_key`.
+- The app's screens for a phone, in the browser too: larger rows, and menus inside the screen's edges.
+
+### Not yet
+
+- Webcams and voices were not tried in Safari.
+- The app decodes H.264 only, the encoder that a stream starts with. With another one chosen, a room's people in the app have
+  no picture.
+
 ## 0.1.1
 
 Full mobile touch parity in the browser: both the interface and in-game per-console touch controllers now work on phones and tablets.

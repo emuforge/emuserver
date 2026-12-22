@@ -56,6 +56,4 @@ emuforge is free, open source and driven by its community, and stays so.
 
 ## What comes next
 
-- **Games that run on the server,** with their picture streamed, for what a device cannot play itself.
-- **Playing together on one couch,** with several people and several screens.
-- **Signing in with other services.**
+- **Rooms on every browser and phone:** what [nobody has tried yet](coop.md#webcams-and-voices), tried and made to work.

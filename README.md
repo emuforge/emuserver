@@ -72,6 +72,13 @@ each frame without a copy, and every stream setting follows your screen by itsel
 
 Without a GPU, streams are encoded on the CPU.
 
+### Playing together
+
+**Co-op** starts a streamed game in a room for up to four players, and more who watch: in browsers, in the app, or by
+an invite link that needs neither an account nor the app. The room has webcams, voices and a chat, and the host hands
+out the controllers and changes the game while everybody stays ([how](docs/coop.md)). For friends outside your home,
+put the server [behind a reverse proxy](docs/reverse-proxy.md).
+
 ### Your own certificate
 
 Put it in place of the one in `/config/ssl`, as `cert.pem` (with its chain) and `cert.key`. It is used

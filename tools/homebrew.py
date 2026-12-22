@@ -26,14 +26,14 @@ def free_port():
 class Server:
     """Runs until `close`."""
 
-    def __init__(self, homebrew, binary, web, cores, port=None, tls=None):
+    def __init__(self, homebrew, binary, web, cores, port=None, tls=None, left_out=LEFT_OUT, **settings):
         self.tmp = tempfile.TemporaryDirectory(prefix="emuserver-homebrew-")
         root = pathlib.Path(self.tmp.name)
         self.data, self.roms = root / "data", root / "roms"
         self.data.mkdir()
         self.homebrew = pathlib.Path(homebrew).resolve()
         catalog = json.loads((self.homebrew / "catalog.json").read_text(encoding="utf-8"))
-        self.games = [g for g in catalog["games"] if not {g["system"], g["slug"]} & set(LEFT_OUT)]
+        self.games = [g for g in catalog["games"] if not {g["system"], g["slug"]} & set(left_out)]
         for game in self.games:
             to = self.roms / game["system"] / pathlib.Path(game["rom"]).name
             to.parent.mkdir(parents=True, exist_ok=True)
@@ -49,6 +49,7 @@ class Server:
             EMUSERVER_WEB_DIR=str(pathlib.Path(web).resolve()),
             EMUSERVER_CORE_DOWNLOADS="off",
         )
+        self.env |= settings
         if tls:
             https, cert, key, public = tls
             self.env |= dict(EMUSERVER_HTTPS_BIND=f"127.0.0.1:{https}", EMUSERVER_CERT=str(cert),

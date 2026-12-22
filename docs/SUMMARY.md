@@ -5,6 +5,7 @@
 - [Install it and sign in](install.md)
 - [Your games](games.md)
 - [Playing](playing.md)
+- [Playing together](coop.md)
 - [Saves and savestates](saves.md)
 - [The app with your server](app.md)
 - [People and devices](people.md)

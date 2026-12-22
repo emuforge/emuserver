@@ -84,7 +84,7 @@ A [streamed game](streaming.md) has these, each behind the same sign-in. `{id}` 
 
 ## Rooms
 
-A room is around a streamed game, and has [a bar](streaming.md#playing-together). `{id}` is the room's.
+A room is around a streamed game, and has [a bar](coop.md#the-bar). `{id}` is the room's.
 
 | Method | Path | Auth | Notes |
 |---|---|---|---|

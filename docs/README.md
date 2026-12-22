@@ -21,10 +21,13 @@ server behind it. Then [install it](install.md).
 
 **Playing**
 
-- 20 of emuforge's emulators in the browser, with nothing to install, and all 22 in the app.
+- 20 of emuforge's emulators in the browser, with nothing to install, and the N64 and the Xbox streamed to it. All 22 run
+  in the app.
 - **Stream** a game from the server, for what a device cannot run: Xbox and N64 on a phone. The server's GPU draws
   and encodes it without a copy, and every setting sets itself to your screen ([how](streaming.md)). Streaming is
   [Selkies](https://selkies.io/).
+- **Play together:** up to four in one game, in browsers and in the app, with webcams, voices and a chat. A friend needs
+  only a link ([how](coop.md)).
 - Discs are read as they are needed, and start at once ([how](discs.md)).
 - The same menu as in the app: volume, picture, controls, save slots and the emulator's own settings, for each game
   or for a console.
@@ -35,7 +38,8 @@ server behind it. Then [install it](install.md).
 - Saves and savestates are on the server. Start in the browser, go on in the app, and come back
   ([how](sync.md)).
 - The app downloads games from the server into its own library, to play without it ([the app](app.md)).
-- A profile for each person, and a key for each device, as a QR code or as text.
+- A profile for each person, and a key for each device, as a QR code or as text. Or everybody
+  [signs in with an account](signin.md) that they have, through OpenID Connect or your proxy.
 
 **Running it**
 

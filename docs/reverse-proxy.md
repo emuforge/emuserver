@@ -250,6 +250,8 @@ A friend needs no account, no app and no VPN to play with you: the server stream
    their own gamepad or keyboard. You give them a controller from the bar.
 5. The link opens that one room and nothing else: not your library, your saves or another room. It ends with the room.
 
+[Playing together](coop.md) has the rest: the bar, webcams and voices, and who may do what.
+
 What it takes on your side is upload: about the stream's bitrate for each guest ([streaming](streaming.md)).
 
 **Whoever has a link can use it** while the room is open, so send it as you would a key. It is also in the proxy's access
