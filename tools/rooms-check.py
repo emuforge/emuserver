@@ -298,6 +298,7 @@ def story(args, play, url, https, root):
         wait(other, "the app's host lets the page in", PICTURE, 30)
         assert other.evaluate(seated("Cat"))
         other.reload()
+        other.wait_for_function("window.__emuserver?.inspect()")
         ask(other, "LIVE 1")
         ask(other, "Return")
         wait(other, "a page that was loaded again returns", PICTURE, 30)
