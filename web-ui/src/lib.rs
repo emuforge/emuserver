@@ -85,6 +85,11 @@ struct WebState {
     bar_does: Vec<frontend::room_ui::UiDoes>,
     /// The size the room's UI was drawn at last, and whether it showed then.
     bar_drawn: ((u32, u32), bool),
+    /// The room's UI as it was drawn last and before, and the first row of each that has something.
+    bar_now: (Vec<u8>, usize),
+    bar_before: (Vec<u8>, usize),
+    /// The rows that the last drawing changed.
+    bar_rows: std::ops::Range<usize>,
     /// When the games' art was given to the room's UI last.
     art_at: Option<forge_app::clock::Instant>,
     /// The library as the games menu drew it last.
@@ -333,6 +338,9 @@ pub extern "C" fn ef_init(width: u32, height: u32, scale: f32, touch: u32) {
             bar: frontend::room_ui::RoomUi::new(),
             bar_does: Vec::new(),
             bar_drawn: ((0, 0), false),
+            bar_now: Default::default(),
+            bar_before: Default::default(),
+            bar_rows: 0..0,
             art_at: None,
             picker_pixels: Vec::new(),
             picker_click: None,
@@ -1280,9 +1288,17 @@ fn bar_shows(st: &mut WebState) -> bool {
     st.front.home.in_game().room().is_some_and(|room| room.state.listed || room.state.members.len() > 1)
 }
 
-/// Draws the room's UI into the out buffer at the window's size and the page's pixel ratio when it
-/// changed, and gives its length; 0 when it is as before. A room that does not show is drawn
-/// empty, once.
+/// Whether any pixel of two rows of the same length differs. Never inlined: by itself it is compiled to
+/// vectors, and WebAssembly goes through bytes one at a time otherwise.
+#[inline(never)]
+fn differs(a: &[u8], b: &[u8]) -> bool {
+    let word = |c: &[u8]| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]);
+    a.chunks_exact(4).zip(b.chunks_exact(4)).fold(0, |acc, (a, b)| acc | (word(a) ^ word(b))) != 0
+}
+
+/// Draws the room's UI at the window's size and the page's pixel ratio when it changed, and gives how many
+/// rows of the window are not as they were; 0 when all are. They start at [`ef_bar_row`], with their pixels at
+/// [`ef_bar_pixels`]. A window of another size starts empty. A room that does not show is drawn empty, once.
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_bar_draw(width: u32, height: u32, scale: f32) -> usize {
     with_state(|st| {
@@ -1301,14 +1317,23 @@ pub extern "C" fn ef_bar_draw(width: u32, height: u32, scale: f32) -> usize {
             && (View::changed(&st.front.home)
                 || View::next(&st.front.home).is_some_and(|at| at <= forge_app::clock::Instant::now()));
         let ((dw, dh), was) = st.bar_drawn;
-        let same = (dw, dh) == (width, height) && was == shows;
-        if same && (!shows || (!st.bar.changed() && !home_moves)) {
+        let resized = (dw, dh) != (width, height);
+        if !resized && was == shows && (!shows || (!st.bar.changed() && !home_moves)) {
             return 0;
         }
         st.bar_drawn = ((width, height), shows);
-        let mut pixels = std::mem::take(&mut st.out_buf);
-        pixels.clear();
-        pixels.resize((width * height * 4) as usize, 0);
+        let (stride, rows) = (width as usize * 4, height as usize);
+        std::mem::swap(&mut st.bar_now, &mut st.bar_before);
+        if resized {
+            for (pixels, first) in [&mut st.bar_now, &mut st.bar_before] {
+                pixels.clear();
+                pixels.resize(stride * rows, 0);
+                *first = rows;
+            }
+        }
+        // Most of the window is the game's: only what was drawn on is cleared, compared and given.
+        let (mut pixels, first) = std::mem::take(&mut st.bar_now);
+        pixels[first * stride..].fill(0);
         if shows && let Some(room) = st.front.home.in_game().room().cloned() {
             let theme = st.front.home.active_theme();
             {
@@ -1319,9 +1344,33 @@ pub extern "C" fn ef_bar_draw(width: u32, height: u32, scale: f32) -> usize {
                 draw_picker(st, &mut pixels, (width, height), area);
             }
         }
-        st.out_buf = pixels;
-        st.out_buf.len()
+        let empty = vec![0; stride];
+        let first = pixels.chunks_exact(stride).position(|row| differs(row, &empty)).unwrap_or(rows);
+        st.bar_now = (pixels, first);
+        let (now, before) = (&st.bar_now.0, &st.bar_before.0);
+        let changed = |&row: &usize| {
+            let at = row * stride..(row + 1) * stride;
+            differs(&now[at.clone()], &before[at])
+        };
+        let mut span = first.min(st.bar_before.1)..rows;
+        st.bar_rows = match span.find(changed) {
+            Some(from) => from..(from..rows).rev().find(changed).unwrap_or(from) + 1,
+            None => 0..0,
+        };
+        st.bar_rows.len()
     })
+}
+
+/// The window's first row that [`ef_bar_draw`] changed.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_bar_row() -> usize {
+    with_state(|st| st.bar_rows.start)
+}
+
+/// The pixels of the rows that [`ef_bar_draw`] changed, RGBA, until it is called again.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_bar_pixels() -> *const u8 {
+    with_state(|st| st.bar_now.0[st.bar_rows.start * st.bar_drawn.0.0 as usize * 4..].as_ptr())
 }
 
 /// The pointer at a point of the page, in its pixels: pressed (0), moved (1) or let go (2).
@@ -1485,8 +1534,9 @@ pub extern "C" fn ef_bar_press(code: u32) {
 }
 
 /// What the room's UI asked since the last call, as JSON: `{"room": message}`, `{"copy": text}`,
-/// `{"volume": v}`, `{"mute": bool}`, `{"mic": bool}`, `{"camera": bool}`, `"reload"`, `"menu"`
-/// or `"fullscreen"`.
+/// `{"volume": v}`, `{"mute": bool}`, `{"mic": bool}`, `{"camera": bool}`, `{"mute_member": id,
+/// "off": bool}`, `{"hide_member": id, "off": bool}`, `{"mic_device": id}`, `{"camera_device": id}`,
+/// `"devices"`, `"reload"`, `"menu"` or `"fullscreen"`.
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_bar_take() -> usize {
     use frontend::room_ui::UiDoes;
@@ -1518,22 +1568,42 @@ pub extern "C" fn ef_bar_take() -> usize {
     })
 }
 
-/// Sets or clears a room member's decoded webcam frame (RGBA pixels of size `w * h * 4`).
-/// Pass `w == 0`, `h == 0`, or a null pointer to clear the member's face image.
+/// Whether someone's camera is shown by the page, under the bar, which leaves their tile open for it.
 #[unsafe(no_mangle)]
-pub extern "C" fn ef_bar_face(member: u32, ptr: *const u8, w: u32, h: u32) {
-    let image = if w == 0 || h == 0 || ptr.is_null() {
-        None
-    } else {
-        let Some(len) = (w as usize).checked_mul(h as usize).and_then(|p| p.checked_mul(4)) else {
-            return;
-        };
-        let rgba = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
-        Some(std::sync::Arc::new(frontend::draw::Image::new(rgba, (w, h))))
-    };
+pub extern "C" fn ef_bar_live(member: u32, on: u32) {
+    with_state(|st| st.bar.set_live(member, on != 0));
+}
+
+/// Where the cameras of [`ef_bar_live`] show, as the bar was drawn last, in the page's pixels, as JSON:
+/// `[{"member": id, "rect": [x, y, w, h], "shown": [x, y, w, h]}]`.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_bar_live_tiles() -> usize {
     with_state(|st| {
-        st.bar.set_face(member, image);
-    });
+        let shows = bar_shows(st) && st.bar.inset() > 0;
+        let tiles: Vec<serde_json::Value> = (st.bar.live_tiles().iter())
+            .filter(|_| shows)
+            .map(|t| {
+                let [rect, shown] = [t.rect, t.shown].map(|r| [r.x, r.y, r.w, r.h]);
+                serde_json::json!({ "member": t.member, "rect": rect, "shown": shown })
+            })
+            .collect();
+        st.out_buf = serde_json::to_vec(&tiles).unwrap_or_default();
+        st.out_buf.len()
+    })
+}
+
+/// The microphones and cameras to choose from, as JSON: `{"mics": [{"id": ..., "name": ...}],
+/// "mic": id, "cams": [...], "cam": id}`, with the chosen ones' ids (empty: the system's choice).
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_bar_devices(ptr: *const u8, len: usize) {
+    let Ok(said) = serde_json::from_str::<serde_json::Value>(read_str(ptr, len)) else { return };
+    let text = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_owned();
+    let list = |key: &str| {
+        (said[key].as_array().into_iter().flatten())
+            .map(|d| frontend::room_ui::Device { id: text(&d["id"]), name: text(&d["name"]) })
+            .collect()
+    };
+    with_state(|st| st.bar.set_devices(list("mics"), &text(&said["mic"]), list("cams"), &text(&said["cam"])));
 }
 
 /// Sets whether a room member is currently speaking (`speaking != 0`).

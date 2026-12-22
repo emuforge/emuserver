@@ -21,7 +21,7 @@
 //! the people stay, everyone opens the new game (its `generation`), and the last one is ended,
 //! with its saves kept as when it is quit.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -31,7 +31,7 @@ use axum::extract::ws::{Message as AxumMsg, WebSocket, close_code};
 use forge_stream::game::{FromGame, PLAYERS, ToGame};
 use forge_stream::room::{
     FromRoom, Game, Knock, Line, Links, MAX_LINE, Member, Role, RoomState, ToRoom,
-    decode_client_frame, prefix_sender,
+    MEDIA_VIDEO, decode_client_frame, decode_server_frame, prefix_sender,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
@@ -214,6 +214,8 @@ pub const KEEP_OPEN: Duration = Duration::from_secs(25);
 /// The most media frames, and bytes of them, that wait for someone before new ones are dropped.
 const MEDIA_QUEUE: usize = 64;
 const MEDIA_QUEUE_BYTES: usize = 2 * 1024 * 1024;
+/// Of those, the most when a camera's is added: the voices have the rest.
+const VIDEO_QUEUE: usize = 32;
 /// The most messages that wait for someone. Whoever is further behind is cut off.
 const TEXT_QUEUE: usize = 512;
 
@@ -222,6 +224,8 @@ struct Queued {
     items: VecDeque<Out>,
     media: usize,
     media_bytes: usize,
+    /// Whose camera left a frame out here: the ones after it need it, up to the next key frame.
+    broken: HashSet<u32>,
     /// Nothing more comes: what waits is sent, and the socket closes.
     closed: bool,
 }
@@ -264,7 +268,20 @@ impl Outbox {
 
     fn send_binary(&self, bytes: Arc<[u8]>) -> bool {
         let mut g = self.0.lock();
-        if g.closed || g.media >= MEDIA_QUEUE || g.media_bytes + bytes.len() > MEDIA_QUEUE_BYTES {
+        let camera = decode_server_frame(&bytes).filter(|f| f.1 == MEDIA_VIDEO).map(|f| (f.0, f.2 & 1 == 1));
+        let most = if camera.is_some() { VIDEO_QUEUE } else { MEDIA_QUEUE };
+        let full = g.media >= most || g.media_bytes + bytes.len() > MEDIA_QUEUE_BYTES;
+        if let Some((sender, key)) = camera {
+            if full {
+                g.broken.insert(sender);
+            } else if key {
+                g.broken.remove(&sender);
+            }
+            if g.broken.contains(&sender) {
+                return false;
+            }
+        }
+        if g.closed || full {
             return false;
         }
         g.media += 1;
@@ -1967,6 +1984,23 @@ mod tests {
         assert_eq!((0..100).filter(|_| tx.send_binary(Arc::clone(&frame))).count(), 10);
         assert!(rx.try_next().is_some());
         assert!(tx.send_binary(frame), "there is room again");
+    }
+
+    #[test]
+    fn a_camera_that_lost_a_frame_goes_on_at_its_next_key_frame() {
+        let (tx, rx) = outbox();
+        let camera = |sender: u32, key: u8| {
+            let frame = forge_stream::room::encode_client_frame(MEDIA_VIDEO, key, &[1, 2, 3]).unwrap();
+            tx.send_binary(prefix_sender(sender, &frame).into())
+        };
+        let voice = forge_stream::room::encode_client_frame(forge_stream::room::MEDIA_AUDIO_OPUS, 0, &[1]).unwrap();
+        assert!(camera(1, 1));
+        assert_eq!((0..100).filter(|_| camera(1, 0)).count(), VIDEO_QUEUE - 1);
+        assert!(tx.send_binary(prefix_sender(1, &voice).into()), "a voice still has room");
+        while rx.try_next().is_some() {}
+        assert!(!camera(1, 0), "this one needs the one that was left out");
+        assert!(camera(2, 0), "another camera is whole");
+        assert!(camera(1, 1) && camera(1, 0));
     }
 
     #[test]
