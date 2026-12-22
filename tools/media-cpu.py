@@ -188,12 +188,12 @@ class Person:
     """Someone in a Chromium of their own."""
     count = 0
 
-    def __init__(self, play, chromium, args=()):
+    def __init__(self, play, chromium, args=(), size=(1280, 800), ratio=1):
         Person.count += 1
         self.mark = f"--emuserver-person={os.getpid()}-{Person.count}"
         self.browser = play.chromium.launch(executable_path=chromium, args=[*GPU, *FAKE, self.mark, *args],
                                             ignore_default_args=["--use-angle=swiftshader-webgl", "--mute-audio"])
-        self.page = self.browser.new_context(viewport={"width": 1280, "height": 800}).new_page()
+        self.page = self.browser.new_context(viewport={"width": size[0], "height": size[1]}, device_scale_factor=ratio).new_page()
         self.page.add_init_script("navigator.getGamepads = () => []")
         self.errors = []
         self.log = []
@@ -220,7 +220,8 @@ def open_room(server, people):
     until(host, "Co-op is offered", "window.__emuserver.inspect().elements.some(e => e.label === 'Co-op')")
     seen = host.evaluate("window.__emuserver.inspect()")
     x, y, w, h = next(e for e in seen["elements"] if e.get("label") == "Co-op")["rect"]
-    host.mouse.click(x + w / 2, y + h / 2)
+    ratio = host.evaluate("devicePixelRatio")
+    host.mouse.click((x + w / 2) / ratio, (y + h / 2) / ratio)
     until(host, "the host's game", "window.__emuserver.streamed()?.picture")
     until(host, "the bar", "window.__emuserver.bar().some(h => h.name === 'InviteFront')")
 

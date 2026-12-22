@@ -85,10 +85,13 @@ def main():
     args.add_argument("--roms", required=True)
     args.add_argument("--cores", required=True)
     args.add_argument("--level", type=float, default=0.012, help="how loud the voice is")
+    args.add_argument("--size", default="1280x800", help="the windows', in the page's pixels")
+    args.add_argument("--ratio", type=float, default=1, help="the screens' pixels to one of the page's")
     args.add_argument("--shots", help="a folder for screenshots")
     args.add_argument("--chromium", default=shutil.which("chromium") or shutil.which("google-chrome"))
     args = args.parse_args()
     shot = lambda page, name: args.shots and page.screenshot(path=str(pathlib.Path(args.shots, name)))
+    size = [int(n) for n in args.size.split("x")]
     scratch = tempfile.TemporaryDirectory(prefix="emuserver-voice-")
     said = pathlib.Path(scratch.name, "voice.wav")
     voice(said, args.level)
@@ -96,7 +99,7 @@ def main():
     try:
         with sync_playwright() as play:
             speaks = [f"--use-file-for-fake-audio-capture={said}"]
-            host, guest, late = [media_cpu.Person(play, args.chromium, speaks) for _ in range(3)]
+            host, guest, late = [media_cpu.Person(play, args.chromium, speaks, size, args.ratio) for _ in range(3)]
             media_cpu.open_room(server, [host])
             link = media_cpu.invite(host.page)
             media_cpu.join(guest, link, "Sam")
