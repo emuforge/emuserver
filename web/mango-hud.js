@@ -170,7 +170,7 @@ export class MangoHud {
     if (data.latest) this.latest = data.latest;
     if (data.info) this.info = data.info;
     if (typeof data.clientFps === "number") this.clientFps = data.clientFps;
-    if (data.encoderName) this.encoderName = data.encoderName;
+    if (data.codec) this.codec = data.codec;
     // Fallback frametime sample when requestVideoFrameCallback is unavailable or canvas sink is active.
     if (!this.vfcReceiving && this.mode === "Detailed") {
       const fps = this.clientFps || this.latest?.encoded_fps || 0;
@@ -193,18 +193,14 @@ export class MangoHud {
   }
 
   #shortCodec() {
-    const raw = String(this.info?.codec || this.encoderName || "H264").toLowerCase();
-    if (raw.includes("265") || raw.includes("hevc")) return "H265";
-    if (raw.includes("vp9")) return "VP9";
-    if (raw.includes("av1")) return "AV1";
-    return "H264";
+    return (this.codec || "H264").split(" ")[0].replace(".", "");
   }
 
   #gpuTag() {
     const hw = this.info?.hardware ?? this.hardware;
     const zc = this.info?.zero_copy ?? this.zeroCopy;
     if (!hw) return "CPU";
-    const enc = String(this.info?.encoder || "GPU").toUpperCase();
+    const enc = String(this.info?.encoder || this.encoderName || "GPU").toUpperCase();
     const short = enc.includes("VAAPI") ? "VAAPI" : enc.includes("NVENC") ? "NVENC" : "GPU";
     return zc ? `${short} 0C` : short;
   }

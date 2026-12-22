@@ -682,6 +682,7 @@ impl Room {
             role,
             client: who.client.chars().filter(char::is_ascii_alphanumeric).take(8).collect(),
             plays: None,
+            stuck: None,
             camera: false,
             mic: false,
         };
@@ -906,13 +907,18 @@ impl Room {
                     }
                 }
             }
-            ToRoom::Decodes { plays } => {
+            ToRoom::Decodes { plays, stuck } => {
+                use forge_stream::caps::{format_named, format_of};
                 let plays: Vec<String> =
                     plays.iter().take(8).map(|p| forge_stream::caps::encoder_named(p).to_owned()).collect();
+                let stuck = stuck.map(|format| {
+                    let (encoder, full_color) = format_of(&format);
+                    format_named(encoder, full_color)
+                });
                 if let Some(person) = inner.people.iter_mut().find(|p| p.member.id == id)
-                    && person.member.plays.as_ref() != Some(&plays)
+                    && (person.member.plays.as_ref() != Some(&plays) || person.member.stuck != stuck)
                 {
-                    person.member.plays = Some(plays);
+                    (person.member.plays, person.member.stuck) = (Some(plays), stuck);
                     self.changed(&mut inner);
                 }
             }
@@ -1727,6 +1733,7 @@ mod tests {
             role,
             client: "web".into(),
             plays: None,
+            stuck: None,
             camera: false,
             mic: false,
         }

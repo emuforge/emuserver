@@ -25,8 +25,9 @@ The page plays them with the app's own code, the same that the native app plays 
 4. **The player.** Selkies sends the frames and the Opus sound over a socket of their own. In the browser a worker of
    the page reads it with forge-stream (the app's own code for a streamed game, as WebAssembly) and decodes with the
    browser's WebCodecs, configured from each key frame as Selkies' own page does; the picture is drawn by the same WebGL picture as a game that runs in the page, and the sound
-   by its player. The app does the same with its own decoders. The page asks the browser's decoder which codecs it
-   takes, and the Streaming settings offer only those: the app decodes H.264. Your buttons, the stick and the menu go back over a
+   by its player. The app does the same with the decoders of its system. The page and the app ask their decoder which
+   codecs it takes, and the Streaming settings offer only those
+   ([what the app decodes](https://github.com/emuforge/frontend/blob/main/docs/using.md)). Your buttons, the stick and the menu go back over a
    second socket to the emulator.
 
 A frame that is the same as the one before is not sent again. A paused game or a still screen is sharpened for a moment

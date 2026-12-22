@@ -46,11 +46,32 @@ function send(socket, text) {
   if (socket?.readyState === WebSocket.OPEN) socket.send(text);
 }
 
+// The stream's format as the room says it (forge-stream's `caps::format_named`), from its codec string.
+function formatOf(codec) {
+  const [name, full] = {
+    avc1: ["H.264", /^avc1\.F4/i], hev1: ["H.265", /^hev1\.4\./], vp09: ["VP9", /^vp09\.01/], av01: ["AV1", /^av01\.1/],
+  }[codec.slice(0, 4)] || ["H.264", /^$/];
+  return full.test(codec) ? `${name} full color` : name;
+}
+
+// The format that the page was told gives no picture (null when the stream does), and the errors since
+// the last picture.
+let stuck;
+let failures = 0;
+
+function saysStuck(format) {
+  if (stuck === format) return;
+  stuck = format;
+  self.postMessage({ type: "stuck", format });
+}
+
 function newVideo() {
   video?.state !== "closed" && video?.close();
   video = new VideoDecoder({
     output: (frame) => {
       counts.decoded++;
+      failures = 0;
+      saysStuck(null);
       const started = decoding.get(frame.timestamp);
       if (started !== undefined) {
         decoding.delete(frame.timestamp);
@@ -61,6 +82,7 @@ function newVideo() {
     error: (e) => {
       counts.errors++;
       counts.lastError = String(e?.message || e);
+      if (++failures >= 2 && video?.codec) saysStuck(formatOf(video.codec));
       video = null;
       fs.fs_need_key(now());
       drain();
@@ -119,6 +141,7 @@ function decodeVideo() {
     if (video.state === "configured") newVideo();
     video.configure({ codec, codedWidth: width, codedHeight: height, optimizeForLatency: true });
     Object.assign(video, { codec, width, height });
+    counts.codec = formatOf(codec);
   }
   if (video.state !== "configured") {
     fs.fs_need_key(now());

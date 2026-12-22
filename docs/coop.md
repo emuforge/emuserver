@@ -68,8 +68,9 @@ controller the bar, and the game back. From the left:
 The host's saves are the game's, as when they play alone, and the menu's other pages are the host's: a guest's menu has
 their controls, the volume and **Leave Room**. The host's menu holds the game only while nobody else is in the room.
 
-Someone whose browser or app cannot decode the stream's encoder is tagged on their tile, and in the People list for a
-viewer, who has none: they have no picture until the host chooses another encoder in the
+Someone whose browser or app cannot decode the stream is tagged on their tile, and in the People list for a viewer, who
+has none: `Can't decode H.265`, or `H.265 full color` where it is the full color (4:4:4). They read the same over the
+game, and have no picture until the host chooses another encoder, or turns full color off, in the
 [Streaming settings](streaming.md#settings-that-set-themselves). The app and the usual browsers decode H.264, the one it starts with.
 
 ## Webcams and voices
@@ -149,5 +150,7 @@ outside your home takes that from your upload. The game itself runs once, howeve
   `room-check.py` takes `--url` and `--key` for a server that runs, such as an image's. `tools/media-check.py` uses a
   room's webcams and voices in three browsers, and `tools/app-media-check.py` sends made pictures and tones between the
   app and a browser in one room, and looks for each on the other's screen.
+- `tools/app-codec-check.py` changes a room's encoder and its full color, with the app and a browser in it: who shows
+  the picture, and who is tagged.
 - `tools/capture-coop.py` takes this page's pictures: four players, three webcams that are drawn (`tools/faces.py`), and
   a homebrew game.

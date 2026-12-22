@@ -30,8 +30,8 @@ Games that run on the server, and playing them together.
 ### Not yet
 
 - Webcams and voices were not tried in Safari.
-- The app decodes H.264 only, the encoder that a stream starts with. With another one chosen, a room's people in the app have
-  no picture.
+- The app has no picture of a stream in full color (4:4:4). Its decoders for H.265, AV1 and VP9 were not tried on Windows,
+  iOS or an NVIDIA GPU.
 
 ## 0.1.1
 

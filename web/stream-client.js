@@ -90,6 +90,9 @@ export class StreamWorker {
     } else if (msg.type === "counts") {
       this.#figures(msg.counts);
       this.counts = msg.counts;
+    } else if (msg.type === "stuck") {
+      this.stuck = msg.format;
+      this.onStuck?.();
     } else if (msg.type === "sound") {
       this.onSound?.(msg.pcm);
     } else if (msg.type === "game") {
@@ -187,6 +190,7 @@ export class StreamWorker {
     const mbps = before ? ((counts.bytes - before.bytes) * 8) / seconds / 1e6 : null;
     this.#send({ type: "ping", at: now });
     this.onStats?.({
+      codec: counts.codec,
       clientFps: Math.round(shown),
       latest: {
         ...(this.server || {}),

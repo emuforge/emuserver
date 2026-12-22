@@ -1837,7 +1837,7 @@ let decodedNames = [];
 // stream's settings count it.
 function sayDecodes() {
   if (!decodes) return;
-  sendRoom({ type: "decodes", plays: decodedNames.filter((_, n) => decodes.codecs[n] !== false) });
+  sendRoom({ type: "decodes", stuck: (activeStream && worker?.stuck) || undefined, plays: decodedNames.filter((_, n) => decodes.codecs[n] !== false) });
 }
 
 async function probeDecodes() {
@@ -2927,6 +2927,7 @@ function attachStreamSession(req, summary, invite, isHost) {
     },
   });
   worker = sw;
+  sw.onStuck = () => worker === sw && sayDecodes();
   sw.onmessage = (ev) => {
     const msg = ev.data;
     if (msg.type === "hello") {
