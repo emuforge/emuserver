@@ -30,11 +30,11 @@ wait = stream_check.wait
 class App:
     """The native app, driven over its agent interface."""
 
-    def __init__(self, exe, data):
+    def __init__(self, exe, data, *options):
         # The cores keep their saves in the person's own folders unless these say otherwise.
         env = dict(os.environ, **{f"XDG_{what}_HOME": os.path.join(data, what.lower())
                                   for what in ("DATA", "CONFIG", "CACHE")})
-        self.process = subprocess.Popen([exe, "--data-dir", data, "--agent"], env=env, stdin=subprocess.PIPE,
+        self.process = subprocess.Popen([exe, "--data-dir", data, "--agent", *options], env=env, stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=open(f"{data}/stderr.log", "w"),
                                         text=True, bufsize=1)
         self.lines = queue.Queue()
