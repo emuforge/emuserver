@@ -1273,14 +1273,12 @@ fn bar_shows(st: &mut WebState) -> bool {
     st.front.home.in_game().room().is_some_and(|room| room.state.listed || room.state.members.len() > 1)
 }
 
-/// A row's pixels as numbers: WebAssembly goes through bytes one at a time.
-fn words(row: &[u8]) -> impl Iterator<Item = u32> {
-    row.chunks_exact(4).map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
-}
-
-/// Whether any pixel of two rows of the same length differs.
+/// Whether any pixel of two rows of the same length differs. Never inlined: by itself it is compiled to
+/// vectors, and WebAssembly goes through bytes one at a time otherwise.
+#[inline(never)]
 fn differs(a: &[u8], b: &[u8]) -> bool {
-    words(a).zip(words(b)).fold(0, |acc, (a, b)| acc | (a ^ b)) != 0
+    let word = |c: &[u8]| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]);
+    a.chunks_exact(4).zip(b.chunks_exact(4)).fold(0, |acc, (a, b)| acc | (word(a) ^ word(b))) != 0
 }
 
 /// Draws the room's UI at the window's size and the page's pixel ratio when it changed, and gives how many
@@ -1331,9 +1329,8 @@ pub extern "C" fn ef_bar_draw(width: u32, height: u32, scale: f32) -> usize {
                 draw_picker(st, &mut pixels, (width, height), area);
             }
         }
-        let first = (pixels.chunks_exact(stride))
-            .position(|row| words(row).fold(0, |acc, word| acc | word) != 0)
-            .unwrap_or(rows);
+        let empty = vec![0; stride];
+        let first = pixels.chunks_exact(stride).position(|row| differs(row, &empty)).unwrap_or(rows);
         st.bar_now = (pixels, first);
         let (now, before) = (&st.bar_now.0, &st.bar_before.0);
         let changed = |&row: &usize| {

@@ -117,7 +117,7 @@ A browser gives a page the devices only over HTTPS, or on the server's own compu
 | Chrome, Edge and others on Chromium | yes | yes |
 | Firefox (computers) | yes | yes |
 | Safari 26, iOS 26 | written for it, not tried | written for it, not tried |
-| Safari 16.4 to 18 | camera only: it has no sound codec for pages | cameras only |
+| Safari 16.4 to 18 | not tried; a camera at most, as it has no sound codec for pages | not tried; cameras at most |
 
 A webcam is 240 by 180 at 30 frames a second in H.264, about 0.5 Mbps, and a voice Opus at 64 kbps, for each person who
 sends to each who receives. They pass through the server, which only hands them on.
