@@ -29,8 +29,8 @@ wait = stream_check.wait
 class App:
     """The native app, driven over its agent interface."""
 
-    def __init__(self, exe, data):
-        self.process = subprocess.Popen([exe, "--data-dir", data, "--agent"], stdin=subprocess.PIPE,
+    def __init__(self, exe, data, *options):
+        self.process = subprocess.Popen([exe, "--data-dir", data, "--agent", *options], stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=open(f"{data}/stderr.log", "w"),
                                         text=True, bufsize=1)
         self.lines = queue.Queue()
