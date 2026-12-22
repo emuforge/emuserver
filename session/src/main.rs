@@ -289,6 +289,19 @@ impl log::Log for StderrLogger {
 
 static LOGGER: StderrLogger = StderrLogger;
 
+/// Stops the game when the server that started it is gone. One that ends by itself stops its games; one
+/// that is killed does not get to it.
+fn end_with_server(stop: Arc<AtomicBool>) {
+    let server = std::os::unix::process::parent_id();
+    let _ = thread::Builder::new().name("emuserver-watch".into()).spawn(move || {
+        while std::os::unix::process::parent_id() == server {
+            thread::sleep(std::time::Duration::from_secs(1));
+        }
+        eprintln!("[emuserver-session] the server is gone");
+        stop.store(true, Ordering::Release);
+    });
+}
+
 #[tokio::main]
 async fn main() {
     let _ = log::set_logger(&LOGGER);
@@ -570,6 +583,7 @@ async fn main() {
             std::process::exit(1);
         });
         eprintln!("[emuserver-session] listening on unix:{}", sock_path.display());
+        end_with_server(Arc::clone(&stop_flag));
         let shutdown = make_shutdown(Arc::clone(&stop_flag), Arc::clone(&shutdown_notify));
         let _ = axum::serve(listener, app)
             .with_graceful_shutdown(shutdown)
