@@ -113,6 +113,8 @@ export class StreamWorker {
       baseHeight: msg.base_height || msg.height || this.lastShape.baseHeight,
       shape: msg.shape || this.lastShape.shape,
       note: msg.note || this.lastShape.note || "",
+      square: msg.square || this.lastShape.square,
+      controller: msg.controller ?? this.lastShape.controller ?? null,
     };
     this.onStatus?.({
       ...this.lastShape,
