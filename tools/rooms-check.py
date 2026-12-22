@@ -134,6 +134,9 @@ def story(args, play, url, https, root):
                                    ignore_default_args=["--use-angle=swiftshader-webgl"])
     shot = lambda page, name: args.shots and page.screenshot(path=str(pathlib.Path(args.shots, name)))
     host = stream_check.open_page(browser, url, ann)
+    # Counts the chimes: two notes each.
+    host.evaluate("""() => { window.rung = 0; const make = AudioContext.prototype.createOscillator;
+        AudioContext.prototype.createOscillator = function () { window.rung++; return make.call(this); }; }""")
     wait(host, "the games are identified",
          "fetch('/api/games').then(r => r.json()).then(g => g.length > 1 && g.every(x => x.game || x.failed))", 90)
     other = stream_check.open_page(browser, url, cat)
@@ -174,7 +177,14 @@ def story(args, play, url, https, root):
         shot(other, "page-waits.png")
         ask(other, "Cancel")
         wait(host, "it stops waiting: the card goes", "!" + bar_has(PLAY))
+        host.keyboard.press("Escape")
+        wait(host, "the host opens the menu", on_screen("Resume"))
+        rung = host.evaluate("window.rung")
         ask(other, "Ask to watch")
+        wait(host, "the open menu says who asks", on_screen("Cat asks to watch"))
+        shot(host, "host-menu-nag.png")
+        wait(host, "and the chime comes, and comes again", f"window.rung >= {rung} + 4", 30)
+        host.keyboard.press("Escape")
         wait(host, "it asks to watch", bar_has(WATCH))
         bar_click(host, WATCH)
         wait(other, "it watches", PICTURE, 30)

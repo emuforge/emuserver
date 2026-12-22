@@ -64,7 +64,8 @@ profile of the server sees among its live rooms.
 number of rooms, in the browser and in the app. It opens the live rooms: each with its game, its host, who plays and
 who watches, the free seats, and how long it runs. **Ask to play** or **Ask to watch** asks the host, who gets a card over
 the game with **Play**, **Watch** and **Deny**, and a chime that comes again until they answer. The game does not
-stop for it, and its controls stay the game's. While the host has the game's menu open, the menu says who asks. The host
+stop for it, and its controls stay the game's: click the card, or press **F8**, or **Select and Up** on a controller,
+and the card is chosen. While the host has the game's menu open, the menu says who asks. The host
 has two minutes to answer. After a no, the same person can ask again in a minute, or come in at once by a link that the
 host gives them; someone whom the host removed stays out for ten minutes.
 Someone who was in the room and lost their connection presses **Return**, and is not asked about again.
