@@ -641,6 +641,46 @@ pub extern "C" fn ef_take_action() -> usize {
     })
 }
 
+/// What the server says of its live rooms, and of the one that this person asked to come into.
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RoomsTold {
+    Rooms(Vec<frontend::live_rooms::Room>),
+    Line(frontend::live_rooms::Line),
+    Waiting(String),
+    Said(String),
+    Left(bool),
+}
+
+/// Tells the screen of the live rooms what the page heard, as JSON.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_rooms_tell(ptr: *const u8, len: usize) {
+    use frontend::live_rooms::Asking;
+    let Ok(told) = serde_json::from_str(read_str(ptr, len)) else { return };
+    with_state(|st| {
+        let home = &mut st.front.home;
+        let changed = match told {
+            RoomsTold::Rooms(rooms) => home.rooms.came("", "", rooms),
+            RoomsTold::Line(line) => home.rooms.connected("", "", line),
+            RoomsTold::Waiting(says) => {
+                home.rooms.told(Some(Asking::Waiting(says)));
+                true
+            }
+            RoomsTold::Said(says) => {
+                home.rooms.told(Some(Asking::Said(says)));
+                true
+            }
+            RoomsTold::Left(_) => {
+                home.rooms.left();
+                true
+            }
+        };
+        if changed {
+            home.mark_changed();
+        }
+    });
+}
+
 /// Opens or closes Settings (wired to Xbox / Guide button on controllers).
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_toggle_settings() {

@@ -26,7 +26,7 @@ curl -k -H "Authorization: Bearer $KEY" https://yourhost:8443/api/games
 | `GET` | `/api/cores/coming` | auth | The emulators whose first core the server is still getting: a game of theirs that is started waits for it. |
 | `GET` | `/api/cores/{id}` | auth | The core, packed; `?v=` is its version, and that address never changes what it has. |
 | `GET` | `/api/games` | auth | Each game's file (`frontend::remote::RemoteGame`): its system, name, size, what it is, and how often this person played it. |
-| `GET` | `/api/events` | auth | Server-sent events: `hello` (the number to ask with), `meta` (what the metadata worker says) and `library` (the list of games is a new one). |
+| `GET` | `/api/events` | auth | Server-sent events ([below](#events)). |
 | `POST` | `/api/meta/ask?client=N` | auth | Asks the metadata worker, as that number. Only an admin may change or look up anything; the others see what is known. |
 | `GET` | `/api/games/{id}/rom` | auth | Read-only ROM bytes with `Range` (`206`), `ETag`, `304`, COOP/COEP headers. |
 | `POST` | `/api/plays/{id}` | auth | Increments per-profile play count and timestamp. |
@@ -70,6 +70,20 @@ A [streamed game](streaming.md) has these, each behind the same sign-in. `{id}` 
 | `GET` | `/api/streams/{id}/game` | auth or `?invite=` | The game's WebSocket: buttons, the menu, the size on the screen (`view`), stream scaling and bitrate, and what the stream runs at (`shape`). Let in as the one above. |
 | `GET` | `/api/streams/{id}/view/` | auth | Selkies' player, in the page's frame. |
 
+## Rooms
+
+A streamed game that is played is in a room ([Playing together](streaming.md#playing-together)). `{id}` is the room's.
+
+| Method | Path | Auth | Notes |
+|---|---|---|---|
+| `GET` | `/api/rooms` | auth | The rooms that this person may come into: those that are `listed`, and those that they are in (`yours`: `host`, `player` or `viewer`). Each with its game (`game_id`, `title`, `system`), its `host`, its `seats` and the `players` who hold one, `people`, `viewers`, whether it is `full` or `open` to come in without asking, and `running_for` in seconds. |
+| `POST` | `/api/rooms` | auth | Starts a game in a room (`game_id`, `stream_settings`, `listed`): `{room, stream}`. |
+| `GET` | `/api/rooms/{id}` | host | The room, its stream and its two links' tokens. |
+| `DELETE` | `/api/rooms/{id}` | host | Ends it. |
+| `GET` | `/api/rooms/{id}/ws` | auth or `?invite=` | The room's WebSocket, whose messages are forge-stream's `room`. Someone with no invite asks with `?wants=player` or `viewer`: they hear `waiting`, and then `welcome`, with the ticket for the next two, or `ended`, with the reason. A room that is not there, or that this person does not see, is a 404. |
+| `GET` | `/api/rooms/{id}/media`, `/game` | `?ticket=` | The stream and the game, as `/api/streams/{id}/ws` and `/game` have them. A viewer's buttons and settings are refused. |
+| `GET/PUT` | `/api/rooms/{id}/state` | host | The game's state. |
+
 ## Events
 
 `GET /api/events` stays open and sends server-sent events:
@@ -78,6 +92,7 @@ A [streamed game](streaming.md) has these, each behind the same sign-in. `{id}` 
 |---|---|
 | `hello` | This connection's number, to ask the metadata worker with. |
 | `library` | There is a new list of games: get `/api/games`. |
+| `rooms` | This person's list of live rooms, as `/api/rooms` gives it: when the connection starts, and each time that it is another one. |
 | `meta` | Something came in about a game: its texts, a picture, or how far a scan is. |
 
 The answers' forms are the frontend's own types: `frontend::remote` for games and saves, and `frontend::meta::link` for metadata.

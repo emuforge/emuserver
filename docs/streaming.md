@@ -57,8 +57,27 @@ compact, detailed, or off, in the browser and in the app.
 
 ## Playing together
 
-Every streamed game is in a **room**. **Stream** starts one that only you are in; **Co-op** starts one that every
-profile of the server sees in its list of live rooms. A co-op room has its **bar** under the game, laid out as SealSkin's
+Every streamed game is in a **room**. **Stream** starts one that only you see; **Co-op** starts one that every
+profile of the server sees among its live rooms.
+
+**Getting in.** While somebody plays in co-op, a red light blinks on everyone else's home screen: **LIVE**, with the
+number of rooms, in the browser and in the app. It opens the live rooms: each with its game, its host, who plays and
+who watches, the free seats, and how long it runs. **Ask to play** or **Ask to watch** asks the host, who gets a card over
+the game with **Play**, **Watch** and **Deny**, and a chime that comes again until they answer. The game does not
+stop for it, and its controls stay the game's: click the card, or press **F8**, or **Select and Up** on a controller,
+and the card is chosen. While the host has the game's menu open, the menu says who asks. The host
+has two minutes to answer. After a no, the same person can ask again in a minute, or come in at once by a link that the
+host gives them; someone whom the host removed stays out for ten minutes.
+Someone who was in the room and lost their connection presses **Return**, and is not asked about again.
+
+**Join by link**, on the same screen, takes the link of an invite card, also in an app that is not paired with that
+server: it comes in as a guest, and asks about a certificate that nobody vouches for. In the app, copy the link first
+(on Android, its screen for a server's code takes a room's link too). The start menu and **Settings → Server** open the
+screen as well, when nobody plays.
+
+**When it ends.** Only the host ends a room. When the host's connection is lost, the room waits a minute for them.
+
+A co-op room has its **bar** under the game, laid out as SealSkin's
 collaboration room, in the theme you chose, the same in the browser and in the app. The game is fitted above it. From
 the left:
 
@@ -144,9 +163,10 @@ holds the game only while nobody else is in the room.
 - forge's `forge-stream`: the game's and the room's messages, the stream's receiving side (`selkies`), what a
   player decodes (`caps`), and the codec string a decoder is configured with (`codecs`), for the page and the app. The frontend's `room_ui` is the room's bar, `room_menu` the room as a
   front end has it, and `stream_play` the game in the app.
-- `tools/stream-check.py`, `tools/room-check.py`, `tools/coop-check.py` and `tools/app-coop-check.py` play a stream, a
-  room, a room in two browsers, and a room hosted by the app, on a server of their own; `tools/media-check.py` uses its
-  webcams and voices. `tools/codec-check.py` plays
+- `tools/stream-check.py`, `tools/room-check.py`, `tools/coop-check.py`, `tools/app-coop-check.py` and
+  `tools/rooms-check.py` play a stream, a room, a room in two browsers, a room hosted by the app, and how people find
+  a room and are let in, on a server of their own; `tools/media-check.py` uses
+  its webcams and voices. `tools/codec-check.py` plays
   every encoder the page offers. `room-check.py` and `codec-check.py` take `--url` and `--key` for a server that runs,
   such as an image's.
 - Selkies' side is `ws::app` in the `selkies` crate, and `AppPipeline` in pixelflux ([its documentation](https://github.com/selkies-project/selkies/blob/main/docs/embedding.md)).
