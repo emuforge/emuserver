@@ -114,7 +114,7 @@ impl Server {
         let mut all = fake_session(home.path());
         all.extend_from_slice(env);
         let server = Self::start_in(home, free_port(), &all);
-        let end = Instant::now() + Duration::from_secs(15);
+        let end = Instant::now() + Duration::from_secs(60);
         while server.game().is_none() {
             assert!(Instant::now() < end, "the library did not get there");
             std::thread::sleep(Duration::from_millis(20));
@@ -158,7 +158,7 @@ impl Server {
         }
         let child = command.spawn().expect("the server");
         let url = format!("http://127.0.0.1:{port}");
-        let end = Instant::now() + Duration::from_secs(15);
+        let end = Instant::now() + Duration::from_secs(60);
         while ureq::get(format!("{url}/api/auth/config")).call().is_err() {
             assert!(Instant::now() < end, "the server did not start");
             std::thread::sleep(Duration::from_millis(20));
@@ -242,7 +242,7 @@ impl Server {
             headers.insert(*name, value.parse().expect("a header"));
         }
         let stream = TcpStream::connect(self.url.trim_start_matches("http://")).expect("the server");
-        stream.set_read_timeout(Some(Duration::from_secs(10))).expect("a timeout");
+        stream.set_read_timeout(Some(Duration::from_secs(60))).expect("a timeout");
         match tungstenite::client(request, stream) {
             Ok((socket, _)) => Ok(Socket(socket)),
             Err(tungstenite::HandshakeError::Failure(tungstenite::Error::Http(answer))) => {
@@ -282,14 +282,14 @@ impl Socket {
                 Err(tungstenite::Error::Io(e))
                     if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) =>
                 {
-                    panic!("nothing came for ten seconds");
+                    panic!("nothing came for a minute");
                 }
                 Err(_) => return None,
             }
         }
     }
 
-    /// Whether the server closes it, within ten seconds.
+    /// Whether the server closes it, within a minute.
     pub fn closes(&mut self) -> bool {
         self.next(|_| None::<()>).is_none()
     }

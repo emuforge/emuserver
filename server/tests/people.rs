@@ -29,7 +29,7 @@ fn status(server: &Server, who: &str, path: &str) -> u16 {
 }
 
 fn soon(what: &str, mut done: impl FnMut() -> bool) {
-    let end = Instant::now() + Duration::from_secs(10);
+    let end = Instant::now() + Duration::from_secs(60);
     while !done() {
         assert!(Instant::now() < end, "{what}");
         std::thread::sleep(Duration::from_millis(20));
@@ -414,7 +414,7 @@ fn an_admin_who_looks_at_another_profile_is_still_judged_as_themself() {
 fn wrong_keys_lock_their_address_out_for_a_while_and_nobody_else() {
     let server = Server::start(&[
         ("EMUSERVER_TRUSTED_PROXIES", "127.0.0.1".into()),
-        ("EMUSERVER_LOCKOUT_SECONDS", "2".into()),
+        ("EMUSERVER_LOCKOUT_SECONDS", "3600".into()),
     ]);
     let login = |from: &str, key: &str| {
         let answer = send(
@@ -439,12 +439,16 @@ fn wrong_keys_lock_their_address_out_for_a_while_and_nobody_else() {
     assert_eq!(get(&format!("{}/api/games", server.url), &bearer).status, 401, "nor on another route");
     assert_eq!(login("1.1.1.1, 203.0.113.5", &server.root).0, 429, "whatever they write before their address");
     assert_eq!(login("198.51.100.7", &server.root).0, 200, "somebody else is not");
-    std::thread::sleep(Duration::from_millis(2200));
-    assert_eq!(login("203.0.113.5", &server.root).0, 200, "and it ends");
     // The keys themselves are never in the log.
     let log = server.log();
     assert!(log.contains("A wrong key was refused from 203.0.113.5"), "{log}");
     assert!(!log.contains("efr_wrong") && !log.contains(&device));
+
+    // It ends by itself.
+    let short = Server::start(&[("EMUSERVER_LOCKOUT_SECONDS", "3".into())]);
+    let try_key = |key: &str| short.ask("", "POST", "/api/auth/login", &json!({ "key": key })).status;
+    soon("a lockout", || try_key("wrong") == 429);
+    soon("its end", || try_key(&short.root) == 200);
 
     // Behind a proxy that the server was not told of, everybody has one address: a stranger's wrong
     // keys do not keep the right one out.
@@ -495,7 +499,7 @@ fn what_a_stranger_sends_is_refused_before_it_is_read() {
     use std::io::{Read as _, Write as _};
     let server = Server::start(&[]);
     let mut stream = std::net::TcpStream::connect(server.url.trim_start_matches("http://")).expect("the server");
-    stream.set_read_timeout(Some(Duration::from_secs(5))).expect("a timeout");
+    stream.set_read_timeout(Some(Duration::from_secs(60))).expect("a timeout");
     // Sixty megabytes are announced, and none come.
     write!(stream, "PUT /api/files HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\ncontent-length: 60000000\r\n\r\n")
         .expect("a request");

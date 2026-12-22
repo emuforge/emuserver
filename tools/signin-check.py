@@ -80,7 +80,8 @@ class Provider(BaseHTTPRequestHandler):
     def do_POST(self):
         iss = f"http://127.0.0.1:{self.server.server_port}"
         self.rfile.read(int(self.headers.get("content-length", 0)))
-        claims = dict(STATE["user"], iss=iss, aud="emuserver", exp=int(time.time()) + 300, nonce=STATE["nonce"])
+        claims = dict(STATE["user"], iss=iss, aud="emuserver", exp=int(time.time()) + 300,
+                      iat=int(time.time()), nonce=STATE["nonce"])
         head = b64(json.dumps({"alg": "ES256", "kid": "k1"}).encode())
         body = b64(json.dumps(claims).encode())
         r, s = decode_dss_signature(KEY.sign(f"{head}.{body}".encode(), ec.ECDSA(hashes.SHA256())))
