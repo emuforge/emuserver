@@ -16,8 +16,8 @@ Choose a game, and press **Co-op** beside **Play** and **Stream**. The game star
 2. Copy the **Player Invite Link**, or the **Viewer Invite Link** for someone who only watches, and send it.
 3. The link opens the room in their browser. They choose a name, and play with their own gamepad, keyboard or phone.
 
-Your server has to be reached from outside for that: [Behind a reverse proxy](reverse-proxy.md#invite-a-friend) sets
-it up. A link says what one is in the room, even for the host's own profile. It lets its guest into that room and
+For that, forward your server's port in the router, and open the server by its address on the internet
+([how](internet.md#invite-a-friend)). A link says what one is in the room, even for the host's own profile. It lets its guest into that room and
 nothing else on the server: not the library, the saves or another room. When the room ends, or the guest leaves it or
 the link no longer works, their page says **This session has ended**.
 

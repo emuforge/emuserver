@@ -23,7 +23,8 @@ docker logs -f emuserver
 
 - **"the server has no ... for browsers yet":** it could not get the emulator. `docker logs` says why. **Settings → Cores →
   Check Now** tries again.
-- **N64 and Xbox** games do not play in browsers. Use the [app](app.md).
+- **N64 and Xbox** games run on the server for a browser: choose **Stream** ([streaming](streaming.md)). The [app](app.md) plays
+  them itself.
 - **An arcade game** needs its whole set, with the files of its parent. A game that also needs a hard disk or CD
   (`.chd` in a folder of its own) does not play from a server yet.
 

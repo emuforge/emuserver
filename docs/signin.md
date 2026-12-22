@@ -14,7 +14,8 @@ emuserver has no passwords of its own. The provider asks for them, on its own pa
 ## Authelia, step by step
 
 This is a whole setup: Caddy, emuserver and [Authelia](https://www.authelia.com), which keeps its accounts in a file.
-You need what [the shortest way](reverse-proxy.md#the-shortest-way-caddy) needs, and a second name, `auth.example.com`,
+If you have a provider already, go on at [Another provider](#another-provider): emuserver needs no proxy for it.
+You need what [a new proxy](reverse-proxy.md#with-a-new-proxy) needs, and a second name, `auth.example.com`,
 that leads to the same place.
 
 **1. Make the secrets.** In the folder with `compose.yaml`:
@@ -300,6 +301,7 @@ They are read when the server starts. Those with **yes** can also be written on 
 | `EMUSERVER_PUBLIC_URL` | the request's | The address that people open. Needed for a proxy that signs people in. | |
 | `EMUSERVER_TRUSTED_PROXIES` | none | The proxies: names, addresses or networks (`172.20.0.0/16`), with commas. | |
 | `EMUSERVER_LOCKOUT_SECONDS` | `60` | After five wrong root keys from an address within this time, it waits this long. | |
+| `EMUSERVER_BAN_SECONDS` | `3600` | After ten different wrong keys from an address on the internet within an hour, it is refused this long ([bans](internet.md#bans)). `0`: never. | |
 | `EMUSERVER_ROOT_SIGN_IN` | `true` | `false`: the root key signs nobody in. | |
 | `EMUSERVER_OIDC_ISSUER` | none | The provider's address, exactly as it says it itself. | yes |
 | `EMUSERVER_OIDC_CLIENT_ID` | none | emuserver's name at the provider. | yes |

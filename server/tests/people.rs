@@ -465,6 +465,48 @@ fn wrong_keys_lock_their_address_out_for_a_while_and_nobody_else() {
 }
 
 #[test]
+fn an_address_that_guesses_keys_is_banned_for_a_while() {
+    let server = Server::start(&[
+        ("EMUSERVER_TRUSTED_PROXIES", "127.0.0.1".into()),
+        ("EMUSERVER_BAN_SECONDS", "4".into()),
+    ]);
+    let login = |from: &str, key: &str| {
+        let body = json!({ "key": key }).to_string();
+        send("POST", &format!("{}/api/auth/login", server.url), &[("x-forwarded-for", from)], &body).status
+    };
+    let page = |from: &str, more: &[(&str, &str)]| {
+        let mut headers = vec![("x-forwarded-for", from)];
+        headers.extend_from_slice(more);
+        get(&format!("{}/", server.url), &headers).status
+    };
+    let (_, device, _) = server.person("Player");
+    let browser = server.sign_in(&server.root);
+    let (guest, home) = ("203.0.113.5", "192.168.1.5");
+    // The same wrong key again and again is an old app, and no guess.
+    for _ in 0..30 {
+        assert_eq!(login(guest, "efk_00_00"), 401);
+    }
+    assert_ne!(page(guest, &[]), 403);
+    for i in 1..10 {
+        assert_eq!(login(guest, &format!("efk_00_0{i}")), 401);
+        assert_eq!(login(home, &format!("efk_00_0{i}")), 401);
+    }
+    // Every answer is a refusal, the page's and the right root key's too.
+    assert_eq!(page(guest, &[]), 403);
+    assert_eq!(login(guest, &server.root), 403);
+    assert_eq!(page(guest, &[("authorization", &server.bearer())]), 403);
+    // Who is signed in goes on, and so does everybody else.
+    assert_ne!(page(guest, &[("cookie", &browser)]), 403);
+    assert_ne!(page(guest, &[("authorization", &format!("Bearer {device}"))]), 403);
+    assert_ne!(page("198.51.100.7", &[]), 403);
+    // An address of a home's own network is never banned.
+    assert_eq!(login(home, "efk_00_99"), 401);
+    assert_ne!(page(home, &[]), 403);
+    assert!(server.log().contains("Banned 203.0.113.5 for 4 seconds"), "{}", server.log());
+    soon("its end", || login(guest, &server.root) == 200);
+}
+
+#[test]
 fn a_page_of_another_site_does_nothing_with_a_browsers_cookie() {
     let server = Server::start_streaming(&[]);
     let browser = server.sign_in(&server.root);

@@ -1,78 +1,27 @@
 # Behind a reverse proxy
 
-A reverse proxy takes `https://games.example.com` from the internet, holds the certificate that browsers trust, and
-passes everything on to emuserver. With one, a friend opens a link and plays, with no warning and no VPN.
+**You do not need one.** emuserver has HTTPS and its own sign-in, and its port can be [opened to the
+internet](internet.md) as it is. This page is for you if you run a proxy already, and want emuserver to be one more site
+of it, with the certificate and the port that your other sites have.
 
-You need:
+## What to add
 
-- **A name that leads to your home,** `games.example.com` here: a domain of yours, or a free one from a dynamic DNS
-  service.
-- **Ports 80 and 443** of your router sent on to the computer with the proxy. 80 is for getting the certificate, and
-  443 is for everything else. The page, the game's picture and sound, the controllers and the webcams all go
-  over 443, so nothing else is opened.
+1. Put emuserver in the proxy's Docker network. It needs no `ports` then.
+2. Tell it its address, and the proxy's name:
 
-## The shortest way: Caddy
+   ```yaml
+       environment:
+         - EMUSERVER_PUBLIC_URL=https://games.example.com
+         - EMUSERVER_TRUSTED_PROXIES=caddy
+   ```
 
-Put two files in an empty folder. Change the name in both, and the folder of your games.
-
-```yaml
-# compose.yaml
-services:
-  emuserver:
-    image: ghcr.io/emuforge/emuserver:latest
-    environment:
-      - PUID=1000
-      - PGID=1000
-      - TZ=Etc/UTC
-      - EMUSERVER_PUBLIC_URL=https://games.example.com
-      - EMUSERVER_TRUSTED_PROXIES=caddy
-    volumes:
-      - ./config:/config
-      - /path/to/roms:/roms:ro
-    restart: unless-stopped
-
-  caddy:
-    image: caddy:2
-    ports:
-      - 80:80
-      - 443:443
-    volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      - ./caddy:/data
-    restart: unless-stopped
-```
-
-```caddyfile
-# Caddyfile
-games.example.com {
-	reverse_proxy emuserver:8000
-}
-```
-
-Start it, and read the root key:
-
-```bash
-docker compose up -d
-docker compose exec emuserver cat /config/root_key
-```
-
-Open `https://games.example.com`, paste the key, and you are in. Caddy gets the certificate by itself and renews it.
-
-**Caddy signs nobody in here.** It brings HTTPS and passes everything on, and emuserver asks who somebody is. The root key
-is yours, the admin's. For everybody else, choose one:
-
-- **Keys:** make a profile for each person in the settings, and a key for each of their devices ([People and
-  devices](people.md)). Nothing more to set up.
-- **Accounts with passwords:** an account provider beside Caddy, such as Authelia
-  ([the whole setup](signin.md#authelia-step-by-step)).
-- **Only an invite link,** for a friend who joins one game ([below](#invite-a-friend)).
-
-## The two settings
+3. Send the site to `http://emuserver:8000`, as below for [Caddy](#caddy), [nginx](#nginx), [SWAG](#swag),
+   [Traefik](#traefik), [Nginx Proxy Manager](#nginx-proxy-manager) or [any other](#any-other).
 
 | Setting | What to write | What goes wrong without it |
 |---|---|---|
 | `EMUSERVER_PUBLIC_URL` | The address that people open, with `https://` | Keys and QR codes may name another address, and [a proxy that signs people in](signin.md#a-proxy-that-signs-people-in) is not believed. |
-| `EMUSERVER_TRUSTED_PROXIES` | The proxy: its container's name, or its address | Everybody seems to come from the proxy, so that one stranger's wrong keys count for all, and the server does not know that you came over HTTPS. |
+| `EMUSERVER_TRUSTED_PROXIES` | The proxy: its container's name, or its address | Everybody seems to come from the proxy, so that nobody who guesses keys is [banned](internet.md#bans), and the server does not know that you came over HTTPS. |
 
 Name the proxy alone and not your whole network: what a trusted proxy says about a visitor is believed. From everybody
 else it is not, whatever they send. Several are separated by commas. When a proxy passes requests on that is not in the
@@ -81,28 +30,27 @@ list, the server's log says its address.
 **Do not publish port 8000.** It has no HTTPS, and is for the proxy in the same Docker network. You can publish 8443
 beside the proxy for your own network (`ports: ["8443:8443"]`).
 
-## Another proxy
+**The proxy signs nobody in.** emuserver does that as it does without one: with [keys](people.md), or with
+[accounts](signin.md) if you have a provider such as Authelia. An invite link is also in the proxy's access log, if you
+keep one.
 
-Each of these takes the place of Caddy: use the compose file above, with the part here in place of `caddy`, and the
-proxy's name in `EMUSERVER_TRUSTED_PROXIES`.
+**Bans need nothing in the proxy.** emuserver bans [who guesses keys](internet.md#bans) by the address that the proxy says,
+which is why it has to know the proxy.
+
+## Your proxy
+
+### Caddy
+
+```caddyfile
+# Caddyfile
+games.example.com {
+	reverse_proxy emuserver:8000
+}
+```
 
 ### nginx
 
-Set `EMUSERVER_TRUSTED_PROXIES=nginx`, and put your certificate (`cert.pem` with its chain, and `cert.key`) in the
-folder `ssl`.
-
-```yaml
-# compose.yaml, in place of caddy
-  nginx:
-    image: nginx:1.29-alpine
-    ports:
-      - 80:80
-      - 443:443
-    volumes:
-      - ./games.conf:/etc/nginx/conf.d/default.conf:ro
-      - ./ssl:/etc/nginx/ssl:ro
-    restart: unless-stopped
-```
+`cert.pem`, with its chain, and `cert.key` are your certificate.
 
 ```nginx
 # games.conf
@@ -148,8 +96,8 @@ out the `resolver` and `set` lines, and write the address after `proxy_pass`.
 
 ### SWAG
 
-Set `EMUSERVER_TRUSTED_PROXIES=swag`, and save this as `nginx/proxy-confs/emuserver.subdomain.conf` in SWAG's
-`/config`. emuserver's container has to be in SWAG's network. It answers at `emuserver.` and `games.` of your domain.
+Save this as `nginx/proxy-confs/emuserver.subdomain.conf` in SWAG's `/config`. It answers at `emuserver.` and `games.` of
+your domain.
 
 ```nginx
 # emuserver.subdomain.conf
@@ -183,7 +131,7 @@ server {
 
 ### Traefik
 
-Set `EMUSERVER_TRUSTED_PROXIES=traefik`, and give emuserver these labels:
+Labels for emuserver. `websecure` and `letsencrypt` are the names of your entry point and your certificate resolver:
 
 ```yaml
 # compose.yaml, at emuserver
@@ -195,31 +143,9 @@ Set `EMUSERVER_TRUSTED_PROXIES=traefik`, and give emuserver these labels:
       - traefik.http.services.emuserver.loadbalancer.server.port=8000
 ```
 
-```yaml
-# compose.yaml, in place of caddy
-  traefik:
-    image: traefik:v3
-    command:
-      - --providers.docker=true
-      - --providers.docker.exposedbydefault=false
-      - --entrypoints.web.address=:80
-      - --entrypoints.web.http.redirections.entrypoint.to=websecure
-      - --entrypoints.websecure.address=:443
-      - --certificatesresolvers.letsencrypt.acme.email=you@example.com
-      - --certificatesresolvers.letsencrypt.acme.storage=/letsencrypt/acme.json
-      - --certificatesresolvers.letsencrypt.acme.tlschallenge=true
-    ports:
-      - 80:80
-      - 443:443
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock:ro
-      - ./letsencrypt:/letsencrypt
-    restart: unless-stopped
-```
-
 ### Nginx Proxy Manager
 
-Set `EMUSERVER_TRUSTED_PROXIES` to the name of its container, and add a **Proxy Host**:
+Add a **Proxy Host**:
 
 | Field | Value |
 |---|---|
@@ -246,31 +172,77 @@ The proxy has to:
 A proxy that can only speak HTTPS to what is behind it takes `https://emuserver:8443`, with its check of the
 certificate switched off.
 
-## Invite a friend
+## With a new proxy
 
-A friend needs no account, no app and no VPN to play with you: the server streams the game to their browser.
+If you have no proxy yet and want one, for more sites than this, here is a whole setup to start from. The proxy takes
+ports 80 and 443, which your router sends to it, and `games.example.com` leads to your home. Caddy gets the certificate by
+itself and renews it. Its `Caddyfile` is [above](#caddy).
 
-1. **Check that your server is reached from outside.** Open `https://games.example.com` on a phone with its Wi-Fi
-   off.
-2. Pick a game, and press **Co-op**.
-3. In the room's bar, turn the invite card over, and copy the **Player Invite Link**, or the **Viewer Invite Link** for
-   somebody who only watches. Send it.
-4. **What your friend sees:** the link opens the room in their browser. They choose a name, and are in the game, with
-   their own gamepad or keyboard. You give them a controller from the bar.
-5. The link opens that one room and nothing else: not your library, your saves or another room. It ends with the room.
+```yaml
+# compose.yaml
+services:
+  emuserver:
+    image: ghcr.io/emuforge/emuserver:latest
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=Etc/UTC
+      - EMUSERVER_PUBLIC_URL=https://games.example.com
+      - EMUSERVER_TRUSTED_PROXIES=caddy
+    volumes:
+      - ./config:/config
+      - /path/to/roms:/roms:ro
+    restart: unless-stopped
 
-[Playing together](coop.md) has the rest: the bar, webcams and voices, and who may do what.
+  caddy:
+    image: caddy:2
+    ports:
+      - 80:80
+      - 443:443
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./caddy:/data
+    restart: unless-stopped
+```
 
-What it takes on your side is upload: about the stream's bitrate for each guest ([streaming](streaming.md)).
+With **nginx** in place of Caddy, set `EMUSERVER_TRUSTED_PROXIES=nginx`, and put the certificate in the folder `ssl`:
 
-**Whoever has a link can use it** while the room is open, so send it as you would a key. It is also in the proxy's access
-log, if you keep one.
+```yaml
+# compose.yaml, in place of caddy
+  nginx:
+    image: nginx:1.29-alpine
+    ports:
+      - 80:80
+      - 443:443
+    volumes:
+      - ./games.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./ssl:/etc/nginx/ssl:ro
+    restart: unless-stopped
+```
 
-A friend who comes often can have [a profile and a key](people.md) of their own, or [an account](signin.md). They
-then have their own saves, and see the rooms that are open.
+With **Traefik**, set `EMUSERVER_TRUSTED_PROXIES=traefik`:
 
-**When it does not open from outside:** some internet providers give no address of your own (CGNAT), and forwarded ports
-do nothing then. Ask the provider for a public address, or put emuserver on a rented server.
+```yaml
+# compose.yaml, in place of caddy
+  traefik:
+    image: traefik:v3
+    command:
+      - --providers.docker=true
+      - --providers.docker.exposedbydefault=false
+      - --entrypoints.web.address=:80
+      - --entrypoints.web.http.redirections.entrypoint.to=websecure
+      - --entrypoints.websecure.address=:443
+      - --certificatesresolvers.letsencrypt.acme.email=you@example.com
+      - --certificatesresolvers.letsencrypt.acme.storage=/letsencrypt/acme.json
+      - --certificatesresolvers.letsencrypt.acme.tlschallenge=true
+    ports:
+      - 80:80
+      - 443:443
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./letsencrypt:/letsencrypt
+    restart: unless-stopped
+```
 
 ## What was tested
 
@@ -296,6 +268,7 @@ large save, and it tries made-up headers and a request from another site, which 
 | `a page of another site asked for this` | The proxy changes `Host`, and says no `X-Forwarded-Host`. Set `EMUSERVER_PUBLIC_URL` to the address in the browser. |
 | QR codes and links say `http://` | `EMUSERVER_PUBLIC_URL` is not set, and the proxy is not in `EMUSERVER_TRUSTED_PROXIES` or sends no `X-Forwarded-Proto`. The log names a proxy that is not in the list. |
 | `Too many wrong keys. Wait a minute.` | Five wrong root keys came from your address within a minute. |
+| `too many wrong keys came from this address` | It is [banned](internet.md#bans) for an hour. |
 
 How the server sees you is in **Settings → Server → Sign-in**, for an admin: the address you came from, whether the
 proxy is trusted, and whether you came over HTTPS.

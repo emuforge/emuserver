@@ -81,9 +81,8 @@ or **Add to Home Screen** on a phone.
 
 ## From outside, and for friends
 
-A friend plays with you by opening a link: no account, no app, no VPN. For that, your server needs a name on the
-internet and a certificate that browsers trust. [Behind a reverse proxy](reverse-proxy.md) has a setup to copy, and
-[what your friend sees](reverse-proxy.md#invite-a-friend).
+Forward port 8443 in your router, and open the server from anywhere. The port is made for that: [On the
+internet](internet.md) says what protects it, and how a friend joins your game by a link.
 
 To sign people in with the accounts that they have at Authelia, Authentik, Keycloak or another provider, see
 [Sign in with an account](signin.md).
@@ -135,7 +134,8 @@ databases are written to while it runs.
 | `PUID`, `PGID` | The user that emuserver runs as. |
 | `TZ` | The time zone. |
 | `EMUSERVER_PUBLIC_URL` | The address that people open, for keys, QR codes and links. Without it, it is the one that you opened. |
-| `EMUSERVER_TRUSTED_PROXIES` | The [reverse proxy](reverse-proxy.md#the-two-settings) in front of it, by name or address. |
+| `EMUSERVER_TRUSTED_PROXIES` | The [reverse proxy](reverse-proxy.md#what-to-add) in front of it, by name or address. |
+| `EMUSERVER_BAN_SECONDS` | How long an address that guesses keys is [banned](internet.md#bans): an hour, without it. |
 | `EMUSERVER_CORE_DOWNLOADS` | `off`: no emulators are downloaded, and those in `/config/own-cores` are used. |
 | `EMUSERVER_STREAM_CPU` | `true`: streams are encoded on the CPU even where there is a GPU. |
 

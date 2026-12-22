@@ -365,6 +365,29 @@ pub fn source(proxies: &Proxies, headers: &HeaderMap) -> String {
     }
 }
 
+/// Whether an address is one of the internet's, and not of a home's or a container's network. In those
+/// everybody may have one address: Docker's own proxy gives every visitor its gateway's.
+pub fn on_the_internet(address: IpAddr) -> bool {
+    match canonical(address) {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            let shared = a == 100 && (64..128).contains(&b);
+            !(v4.is_private() || v4.is_loopback() || v4.is_link_local() || v4.is_unspecified() || shared)
+        }
+        IpAddr::V6(v6) => {
+            !(v6.is_loopback() || v6.is_unspecified() || v6.is_unique_local() || v6.is_unicast_link_local())
+        }
+    }
+}
+
+/// The address that is banned for guessing keys: the browser's ([`source`]), where it is one of the
+/// internet's and nobody else's.
+pub fn bannable(proxies: &Proxies, headers: &HeaderMap) -> Option<String> {
+    let client = client_ip(proxies, headers)?;
+    (on_the_internet(client) && !proxies.trusts(client) && !behind_a_stranger(proxies, headers))
+        .then(|| source(proxies, headers))
+}
+
 /// Whether a request came through a proxy that is not in `EMUSERVER_TRUSTED_PROXIES`: everybody
 /// behind it has its address then.
 pub fn behind_a_stranger(proxies: &Proxies, headers: &HeaderMap) -> bool {
@@ -550,6 +573,18 @@ mod tests {
         assert!(foreign(&ported), "another port of the machine");
         let proxied = [ported[0], ported[1], ("x-forwarded-proto", "https")];
         assert!(!foreign(&proxied), "a proxy left the port out");
+    }
+
+    #[test]
+    fn only_an_address_of_the_internet_is_banned() {
+        for home in ["192.168.1.9", "10.0.0.1", "172.17.0.1", "127.0.0.1", "169.254.0.3", "100.100.1.1", "::1",
+            "fd00::1", "fe80::1", "::ffff:172.17.0.1"]
+        {
+            assert!(!on_the_internet(home.parse().unwrap()), "{home}");
+        }
+        for outside in ["203.0.113.5", "8.8.8.8", "172.32.0.1", "100.128.0.1", "2001:db8::1", "::ffff:8.8.8.8"] {
+            assert!(on_the_internet(outside.parse().unwrap()), "{outside}");
+        }
     }
 
     #[test]

@@ -76,7 +76,7 @@ Whoever sends five wrong root keys within a minute has to wait for a minute. Oth
 
 ## Letting people in from outside
 
-- **To play together now and then:** send a link to your room. [What your friend sees](reverse-proxy.md#invite-a-friend).
+- **To play together now and then:** send a link to your room. [What your friend sees](internet.md#invite-a-friend).
 - **To play your games when they like:** make them a profile and a key, or let them sign in with an
   [account](signin.md). They see your whole library then.
 

@@ -274,6 +274,10 @@ async fn api_login(
     } else if cleaned.starts_with("efk_") {
         let Some(ident) = admin::verify_api_key(&state.db(), cleaned, now_secs()) else {
             log::warn!("A device key that is not known, or ended, was refused from {source}");
+            let made_up = admin::made_up(&state.db(), cleaned);
+            if made_up {
+                accounts::count_guess(&state, &headers, cleaned);
+            }
             return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "invalid or expired key" })))
                 .into_response();
         };
@@ -287,6 +291,7 @@ async fn api_login(
         }
         state.lockout.count(&source);
         log::warn!("A wrong key was refused from {source}");
+        accounts::count_guess(&state, &headers, cleaned);
         return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "invalid key" })))
             .into_response();
     };

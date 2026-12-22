@@ -20,6 +20,22 @@ pub fn settings(state: &AppState) -> signin::Settings {
     signin::load(&state.db(), &state.signin_env)
 }
 
+/// Counts a key that is none for the address that sent it, which may be banned for it.
+pub fn count_guess(state: &AppState, headers: &HeaderMap, key: &str) {
+    let Some(source) = net::bannable(&state.proxies, headers) else { return };
+    if let Some(seconds) = state.lockout.guess(&source, key) {
+        log::warn!("Banned {source} for {seconds} seconds: too many different wrong keys");
+    }
+}
+
+/// How many seconds the address of a request is still banned, where it is. Who is signed in goes on:
+/// a home has one address on the internet for everybody in it.
+pub fn banned(state: &AppState, headers: &HeaderMap) -> Option<u64> {
+    let left = state.lockout.banned(&net::bannable(&state.proxies, headers)?)?;
+    let guess = auth::extract_token(headers).is_none_or(|token| token.starts_with("efr_"));
+    (guess || identify_any(state, headers).is_none()).then_some(left)
+}
+
 /// Who a request is, also somebody who may only wait ([`AuthIdentity::shut_out`]).
 pub fn identify_any(state: &AppState, headers: &HeaderMap) -> Option<AuthIdentity> {
     let now = now_secs();
@@ -46,11 +62,17 @@ pub fn identify_any(state: &AppState, headers: &HeaderMap) -> Option<AuthIdentit
             log::warn!("A wrong root key was refused from {source}");
         }
         state.lockout.count(&source);
+        drop(db);
+        count_guess(state, headers, guess.as_deref().unwrap_or_default());
         return None;
     }
     // A key that is none signs nobody in by a header beside it: a proxy may let what has a key past
     // its sign-in, for the app.
-    if auth::bearer(headers).is_some() {
+    if let Some(key) = auth::bearer(headers) {
+        if key.starts_with("efk_") && crate::admin::made_up(&db, key) {
+            drop(db);
+            count_guess(state, headers, key);
+        }
         return None;
     }
     if !settings.proxy_enabled()

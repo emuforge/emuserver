@@ -77,7 +77,12 @@ Without a GPU, streams are encoded on the CPU.
 **Co-op** starts a streamed game in a room for up to four players, and more who watch: in browsers, in the app, or by
 an invite link that needs neither an account nor the app. The room has webcams, voices and a chat, and the host hands
 out the controllers and changes the game while everybody stays ([how](docs/coop.md)). For friends outside your home,
-put the server [behind a reverse proxy](docs/reverse-proxy.md).
+forward port 8443 ([how](docs/internet.md)).
+
+### On the internet
+
+Port 8443 is made to be opened to the internet: it is HTTPS, the keys are long and random, and nothing answers without
+one. An address that guesses keys is banned for an hour. Forward it in your router, and that is all ([how](docs/internet.md)). A reverse proxy is not needed.
 
 ### Your own certificate
 
@@ -91,6 +96,8 @@ has its own window and icon. Chrome and Edge offer that only where they trust th
 takes one of your own or a reverse proxy with one.
 
 ### Reverse proxies
+
+For those who run one already ([examples](docs/reverse-proxy.md)).
 
 A proxy that does not check the certificate can be given `https://emuserver:8443`.
 

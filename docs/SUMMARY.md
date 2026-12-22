@@ -9,6 +9,7 @@
 - [Saves and savestates](saves.md)
 - [The app with your server](app.md)
 - [People and devices](people.md)
+- [On the internet](internet.md)
 - [Behind a reverse proxy](reverse-proxy.md)
 - [Sign in with an account](signin.md)
 - [The emulators](cores.md)

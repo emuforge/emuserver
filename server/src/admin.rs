@@ -350,6 +350,17 @@ pub fn key_name(conn: &Connection, id: &str) -> Option<String> {
     conn.query_row("SELECT name FROM api_keys WHERE id = ?1", params![id], |r| r.get(0)).ok()
 }
 
+/// Whether a device key was never one of this server's: its id is nobody's, or its secret is wrong.
+/// One that was revoked or ended is known.
+pub fn made_up(conn: &Connection, raw_token: &str) -> bool {
+    let token = raw_token.split('@').next().unwrap_or(raw_token);
+    let Some((id, secret)) = token.strip_prefix("efk_").and_then(|rest| rest.split_once('_')) else { return true };
+    let known: Option<String> =
+        conn.query_row("SELECT secret_hash FROM api_keys WHERE id = ?1", params![id], |r| r.get(0)).ok();
+    let actual = sha256_hex(format!("emuserver-key {secret}").as_bytes());
+    known.is_none_or(|known| !crate::auth::constant_time_eq(actual.as_bytes(), known.as_bytes()))
+}
+
 /// Verifies an `efk_<id>_<secret>` bearer token, enforcing revocation & expiry, and updates `last_used`.
 pub fn verify_api_key(
     conn: &Connection,

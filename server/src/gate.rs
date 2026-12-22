@@ -34,7 +34,11 @@ pub async fn gate(State(state): State<Arc<AppState>>, request: Request, next: Ne
     let socket = headers.contains_key(header::UPGRADE);
     // A page cannot send a key in `Authorization` to another site; a cookie goes by itself.
     let bearer = auth::bearer(headers).is_some();
-    let answer = if (changes || socket) && !bearer && net::of_another_site(headers) {
+    let answer = if let Some(left) = accounts::banned(&state, headers) {
+        let mut answer = refused(StatusCode::FORBIDDEN, "too many wrong keys came from this address");
+        answer.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(left));
+        answer
+    } else if (changes || socket) && !bearer && net::of_another_site(headers) {
         refused(StatusCode::FORBIDDEN, "a page of another site asked for this")
     } else if api
         && changes

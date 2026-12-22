@@ -17,8 +17,10 @@ Games that run on the server, and playing them together.
 - **Webcams and voices** in a room, between browsers and the app. A browser needs HTTPS for them.
 - **Signing in with an account:** through OpenID Connect, or a proxy that signs people in ([how](signin.md)). Keys work as
   before.
-- **Behind a reverse proxy:** a guide with files for the usual proxies, and a card in the settings that says what the
-  server sees of yours ([how](reverse-proxy.md)).
+- **On the internet:** forward port 8443, and that is all ([how](internet.md)). An address that guesses keys is banned for
+  an hour. For those who run a reverse proxy already,
+  there are examples for the usual ones ([how](reverse-proxy.md)), and a card in the settings that says what the server
+  sees of it.
 
 ### Better
 
