@@ -815,7 +815,12 @@ pub async fn proxy_unix_ws(
     };
 
     let u_to_c = async {
-        while let Some(Ok(msg)) = u_stream.next().await {
+        loop {
+            let msg = match tokio::time::timeout(crate::rooms::KEEP_OPEN, u_stream.next()).await {
+                Ok(Some(Ok(msg))) => msg,
+                Ok(_) => break,
+                Err(_) => TungMsg::Ping(Vec::new().into()),
+            };
             let mapped = match msg {
                 TungMsg::Text(t) => AxumMsg::Text(t.to_string().into()),
                 TungMsg::Binary(b) => AxumMsg::Binary(b),

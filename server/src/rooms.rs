@@ -93,6 +93,10 @@ pub enum Out {
     Binary(Vec<u8>),
 }
 
+/// How long a socket is silent before it is pinged: a proxy ends one that nothing goes over, many of
+/// them after a minute.
+pub const KEEP_OPEN: Duration = Duration::from_secs(25);
+
 /// Maximum number of binary media frames buffered per recipient before dropping new frames.
 const MEDIA_QUEUE: usize = 64;
 
@@ -933,6 +937,11 @@ pub async fn knock_socket(
     let (mut sink, mut stream) = socket.split();
     let decision = loop {
         tokio::select! {
+            () = tokio::time::sleep(KEEP_OPEN) => {
+                if sink.send(AxumMsg::Ping(Vec::new().into())).await.is_err() {
+                    break None;
+                }
+            }
             res = &mut rx => break Some(res),
             msg = stream.next() => match msg {
                 Some(Ok(AxumMsg::Close(_))) | Some(Err(_)) | None => break None,
@@ -973,10 +982,10 @@ pub async fn room_socket(rooms: Arc<Rooms>, room: Arc<Room>, socket: WebSocket, 
     let mut here = Here { rooms, room, id, writer: None };
     here.writer = Some(tokio::spawn(async move {
         loop {
-            let out = rx.next().await;
-            let sent = match out {
-                Out::Text(text) => sink.send(AxumMsg::Text(text.into())).await,
-                Out::Binary(bytes) => sink.send(AxumMsg::Binary(bytes.into())).await,
+            let sent = match tokio::time::timeout(KEEP_OPEN, rx.next()).await {
+                Ok(Out::Text(text)) => sink.send(AxumMsg::Text(text.into())).await,
+                Ok(Out::Binary(bytes)) => sink.send(AxumMsg::Binary(bytes.into())).await,
+                Err(_) => sink.send(AxumMsg::Ping(Vec::new().into())).await,
             };
             if sent.is_err() {
                 break;
@@ -1103,7 +1112,17 @@ pub async fn game_socket(room: Arc<Room>, member: Member, client: WebSocket, soc
         }
     };
     let down = async {
-        while let Some(Ok(message)) = u_stream.next().await {
+        loop {
+            let message = match tokio::time::timeout(KEEP_OPEN, u_stream.next()).await {
+                Ok(Some(Ok(message))) => message,
+                Ok(_) => break,
+                Err(_) => {
+                    if c_sink.send(AxumMsg::Ping(Vec::new().into())).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+            };
             let TungMsg::Text(text) = message else {
                 if matches!(message, TungMsg::Close(_)) {
                     break;
