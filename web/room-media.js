@@ -401,6 +401,8 @@ export class RoomMedia {
       this.wake();
       if (this.players.get(id) !== mine || this.voices !== ctx) return;
       const node = new AudioWorkletNode(ctx, "emuforge-stream-audio", { outputChannelCount: [1], processorOptions: { channels: 1 } });
+      // Past the game's volume (`gainNode` in app.js), on purpose: people turn the game down, or off, to
+      // hear each other.
       node.connect(ctx.destination);
       const line = new MessageChannel();
       node.port.postMessage({ type: "pcmPort", port: line.port1 }, [line.port1]);
