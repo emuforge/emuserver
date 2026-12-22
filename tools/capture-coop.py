@@ -112,13 +112,13 @@ def take(args, out, dark):
             print(name, mode, flush=True)
 
         try:
-            ann, kim, max_ = (rooms.person(server.url, server.key, name) for name in ("Ann", "Kim", "Max"))
+            dan, ben, max_ = (rooms.person(server.url, server.key, name) for name in ("Dan", "Ben", "Max"))
             hosting = window.Window(home, SIZE, https, dark, [*SHOWN, *camera(0)], args.chromium)
             ends.append(hosting.close)
             host = hosting.page
             host.on("pageerror", lambda e: print("the host's page:", e, file=sys.stderr))
             host.on("console", lambda m: m.type == "error" and print("the host's page:", m.text, file=sys.stderr))
-            hosting.open(f"#key={ann}")
+            hosting.open(f"#key={dan}")
             until(host, "signed in", "window.__emuserver?.connected()", 60)
             until(host, "the library is drawn", "window.__emuserver.inspect().elements.length > 8")
             host.wait_for_timeout(1500)
@@ -147,9 +147,9 @@ def take(args, out, dark):
                 people.append(page)
             looking = window.Window(home, SIZE, https, dark, SHOWN, args.chromium, play)
             ends.append(looking.close)
-            looking.open(f"#key={kim}")
-            until(looking.page, "Kim is signed in", "window.__emuserver?.connected() && window.__emuserver.inspect()", 60)
-            until(looking.page, "Kim sees the light", rooms.has("LIVE"), 60)
+            looking.open(f"#key={ben}")
+            until(looking.page, "Ben is signed in", "window.__emuserver?.connected() && window.__emuserver.inspect()", 60)
+            until(looking.page, "Ben sees the light", rooms.has("LIVE"), 60)
             looking.page.wait_for_timeout(1000)
             save_window = lambda which, name: (which.picture(pathlib.Path(tmp, "shot.png")), save(name, pathlib.Path(tmp, "shot.png")))
             rooms.ask(looking.page, "LIVE")
