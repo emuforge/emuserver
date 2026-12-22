@@ -407,7 +407,7 @@ def comes_back(page):
             if page.url.startswith(f"https://{AUTH}") and page.locator(accept).is_visible():
                 page.click(accept)
         page.wait_for_timeout(250)
-    raise AssertionError(f"the provider did not come back: {page.url} {page.inner_text('body')[:400]}")
+    raise AssertionError(f"the provider did not come back: {page.url} {page.errors} {page.log} {page.inner_text('body')[:400]!r}")
 
 
 def by_provider(form):
@@ -473,8 +473,7 @@ def by_proxy(form):
         bob = sign_in("bob")
         seen = bob.evaluate("""fetch('/api/me', { headers: { 'Remote-User': 'alice', 'Remote-Groups': 'admins' } })
             .then(r => r.json())""")
-        said("bob writes alice's name and the admins' group, and stays bob", seen.get("login", seen.get("profile_name", "")).lower() == "bob"
-             and not seen["is_admin"], seen)
+        said("bob writes alice's name and the admins' group, and stays bob", seen.get("user") == "bob" and not seen["is_admin"], seen)
         status, _ = setup.curl("/api/games", "-H", f"Authorization: Bearer {setup.root()}")
         said("a key alone does not get past the proxy, as the page says", status in (302, 303, 307, 401), status)
         out = alice.evaluate("fetch('/api/auth/logout', { method: 'POST' }).then(r => r.json())")
@@ -685,8 +684,9 @@ def main():
             setup.up()
             if not getattr(check, "early", False):
                 setup.until("emuserver answers through the proxy", lambda: setup.curl("/api/auth/config")[0] in (200, 302, 303, 307, 401))
-                if name.startswith("caddy-keycloak"):
-                    setup.until("Keycloak answers", lambda: setup.curl("/realms/home", url=f"https://{AUTH}")[0] == 200)
+                if "-" in name:
+                    path = "/realms/home" if name == "caddy-keycloak" else "/"
+                    setup.until("the sign-in page answers", lambda: setup.curl(path, url=f"https://{AUTH}")[0] in (200, 301, 302, 307))
             with sync_playwright() as play:
                 browser = Browser(play, setup)
                 check(browser, setup)
