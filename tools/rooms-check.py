@@ -89,6 +89,10 @@ class App(app_coop.App):
     def quit(self):
         super().quit()
         self.process.wait()
+        try:
+            self.process.stdin.close()
+        except OSError:
+            pass  # It is gone.
         self.folder.cleanup()
 
 
