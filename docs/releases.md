@@ -1,5 +1,22 @@
 # Releases
 
+## 0.1.3
+
+The library scan of the app's 0.2.4.
+
+### What is new
+
+- **New games are listed by their names at once,** with title lists for 21 systems. The contents of each file are read
+  after it, several files at a time, and decide which game it is.
+- **More folders are recognized:** a folder inside a console's (`psx/RPGs`), and one with a name of its own whose files
+  can only be one console's (`.sfc`, `.z64`).
+- **Hide Unidentified Games** in **Settings → Library**.
+
+### Better
+
+- Saves are kept by a game's contents and never by its name alone, as before: a file that is renamed keeps its saves, and
+  two versions with one name have their own.
+
 ## 0.1.2
 
 Games that run on the server, and playing them together.
