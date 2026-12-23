@@ -12,7 +12,7 @@ use forge_app::standalone::Waker;
 use frontend::SYSTEMS;
 use frontend::cores::CoreUpdater;
 use frontend::identify;
-use frontend::library::{Entry, Library};
+use frontend::library::{Entry, IdKind, Library};
 use frontend::meta::link::GameRef;
 use frontend::meta::{Game, Version};
 use frontend::places;
@@ -72,9 +72,11 @@ impl List {
 }
 
 /// What a person's saves of a game are kept by: what the game is, so that they stay with it when
-/// its file is moved or renamed. A file that nothing is known of has only its place.
+/// its file is moved or renamed. A file that nothing is known of has only its place, and so has one
+/// that only its name speaks for: another version or a hack can have the same name.
 pub fn save_key(id: &str, entry: &Entry) -> String {
-    let game = entry.identity.as_ref().map_or_else(|| format!("file-{id}"), |i| i.id.clone());
+    let known = entry.identity.as_ref().filter(|_| entry.id_kind != IdKind::Name);
+    let game = known.map_or_else(|| format!("file-{id}"), |i| i.id.clone());
     let safe = |c: char| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c } else { '_' };
     format!("{}-{}", SYSTEMS[entry.system].folder, game.chars().map(safe).collect::<String>())
 }
@@ -166,6 +168,21 @@ fn folders(roots: &[PathBuf]) -> Vec<(usize, PathBuf)> {
     all
 }
 
+/// Whether games are known by their names only, which their contents have to confirm.
+fn unconfirmed(library: &Library) -> bool {
+    library.games.iter().any(|game| game.id_kind == IdKind::Name && game.failed.is_none())
+}
+
+/// Lists the folders again. Games that their names tell are listed as such at once, and their
+/// contents are read after it, as saves are kept by them.
+fn rescan(library: &mut Library, roots: &[PathBuf]) -> Result<(), String> {
+    library.rescan(&folders(roots))?;
+    if unconfirmed(library) {
+        library.deep_scan_all();
+    }
+    Ok(())
+}
+
 /// The emulators whose native cores should be downloaded: arcade/disc systems for library
 /// identification, plus every scanned system when `all_native` is true (streaming enabled).
 fn needed(library: &Library, all_native: bool) -> Vec<String> {
@@ -223,7 +240,7 @@ fn run(
         match job {
             Some(Job::Scan(now, tell)) => {
                 roots = now;
-                let result = library.rescan(&folders(&roots));
+                let result = rescan(&mut library, &roots);
                 if let Some(cores) = cores {
                     let needed = needed(&library, all_native);
                     if !needed.is_empty() {
@@ -242,7 +259,7 @@ fn run(
             }
             Some(Job::Cores) => {
                 if library.waits_for_core() {
-                    if let Err(e) = library.rescan(&folders(&roots)) {
+                    if let Err(e) = rescan(&mut library, &roots) {
                         log::error!(target: "library", "{e}");
                     }
                 } else if !all_native {
@@ -306,6 +323,64 @@ mod tests {
         let again = Shelf::open(&file, vec![root], None, false, |_| {}).expect("a library");
         let ids = |list: &Arc<List>| list.games.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
         assert_eq!(ids(&known(&again, 3).await), ids(&list));
+    }
+
+    fn snes(folder: &Path, name: &str, what: u8) {
+        std::fs::create_dir_all(folder).expect("a folder");
+        std::fs::write(folder.join(name), vec![what; 32768]).expect("a game");
+    }
+
+    /// The save key of each file, by its name, once the contents of all are read.
+    async fn keys(shelf: &Shelf, count: usize) -> HashMap<String, String> {
+        for _ in 0..400 {
+            let list = shelf.list();
+            if list.games.len() == count
+                && list.games.iter().all(|(_, e)| e.id_kind == IdKind::Hash)
+            {
+                let name = |e: &Entry| e.path.file_name().unwrap().to_string_lossy().into_owned();
+                return list.games.iter().map(|(id, e)| (name(e), save_key(id, e))).collect();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the games' contents were not read");
+    }
+
+    #[tokio::test]
+    async fn a_name_alone_never_decides_whose_saves_they_are() {
+        let home = tempfile::tempdir().expect("a folder");
+        let root = home.path().join("library");
+        // Both names are the one title's, and the contents are two games.
+        snes(&root.join("snes"), "Super Mario World (USA).sfc", 1);
+        snes(&root.join("snes/changed"), "Super Mario World.sfc", 2);
+        let file = home.path().join("library.sqlite");
+        let shelf = Shelf::open(&file, vec![root], None, false, |_| {}).expect("a library");
+        let keys = keys(&shelf, 2).await;
+        assert_ne!(keys["Super Mario World (USA).sfc"], keys["Super Mario World.sfc"]);
+    }
+
+    #[tokio::test]
+    async fn saves_stay_with_a_game_that_gets_a_known_name() {
+        let home = tempfile::tempdir().expect("a folder");
+        let root = home.path().join("library");
+        snes(&root.join("snes"), "my dump.sfc", 1);
+        let file = home.path().join("library.sqlite");
+        let shelf =
+            Shelf::open(&file, vec![root.clone()], None, false, |_| {}).expect("a library");
+        let before = keys(&shelf, 1).await["my dump.sfc"].clone();
+        let known = "Super Mario World (USA).sfc";
+        std::fs::rename(root.join("snes/my dump.sfc"), root.join("snes").join(known)).unwrap();
+        shelf.scan(vec![root]).await.expect("a scan");
+        assert_eq!(keys(&shelf, 1).await[known], before);
+    }
+
+    #[test]
+    fn a_game_known_by_its_name_only_has_no_other_files_saves() {
+        let home = tempfile::tempdir().expect("a folder");
+        snes(&home.path().join("snes"), "Super Mario World (USA).sfc", 1);
+        let folders = folders(&[home.path().into()]);
+        let library = Library::open(&home.path().join("l.sqlite"), &folders).expect("a library");
+        assert_eq!(library.games[0].id_kind, IdKind::Name);
+        assert_eq!(save_key("abc", &library.games[0]), "snes-file-abc");
     }
 
     #[tokio::test]

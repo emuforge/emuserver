@@ -54,7 +54,7 @@ More folders are added in **Settings → Server**. They have to be in the contai
 
 ## How a game is known
 
-Each file is read once, and what is in it says which game it is, as emuforge's test results and other catalogs list
+A new file with a known title's name is listed as that title at once. Then each file is read once, and what is in it says which game it is, as emuforge's test results and other catalogs list
 them. So:
 
 - The name of a file does not matter for pictures, texts or saves.

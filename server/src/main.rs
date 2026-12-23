@@ -38,7 +38,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 
 use forge_stream::room::{Member, Role};
-use frontend::library::Entry;
+use frontend::library::{Entry, IdKind};
 use frontend::meta::link::{Ask, Audience, Desk};
 use frontend::remote::{RemoteGame, SavedGame};
 
@@ -496,17 +496,19 @@ fn not_found(what: &str) -> Response {
 }
 
 /// What a person's saves of the game in a file are kept by. A game that is not identified yet is
-/// identified now, as what is saved before would not be found after.
+/// identified now, as what is saved before would not be found after. Its name alone does not count.
 async fn save_key(state: &AppState, file: &str) -> Result<String, Response> {
     let missing = || not_found("game not found");
     let mut entry: Entry = state.shelf.list().file(file).cloned().ok_or_else(missing)?;
-    if entry.identity.is_none() && entry.failed.is_none() {
+    let unread = entry.identity.is_none() || entry.id_kind == IdKind::Name;
+    if unread && entry.failed.is_none() {
         let (kind, path) = (frontend::SYSTEMS[entry.system].kind, entry.path.clone());
         entry.identity =
             tokio::task::spawn_blocking(move || frontend::identify::identify(kind, &path).ok())
                 .await
                 .ok()
                 .flatten();
+        entry.id_kind = if entry.identity.is_some() { IdKind::Hash } else { IdKind::None };
     }
     Ok(shelf::save_key(file, &entry))
 }

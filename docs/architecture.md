@@ -85,7 +85,7 @@ Game files under configured ROM folders are strictly read-only and never modifie
 ## From a file to a game on the screen
 
 1. **The shelf** lists the folders. It is a thread with the library's database, and requests read its last list, so nobody waits for a scan.
-2. **Each new file is identified** from its content. For discs and arcade sets, the server asks the native core of that console.
+2. **Each new file is identified.** One with a known title's name is listed as that title at once. Then the contents of every new file are read, and they decide which game it is and whose saves it has. For discs and arcade sets, the server asks the native core of that console.
 3. **The core for browsers** is fetched when the first game of its console is there.
 4. **Everybody who is connected** hears that the list is a new one, and gets it.
 5. **Play:** the page fetches the core and the save in use, opens the game, and the worker runs it. The app does the same with a native core.

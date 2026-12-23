@@ -162,7 +162,7 @@ def check(browser, url, root, game):
     # The browser's Back closes the menu, ends the game, and goes out of the settings.
     menu = lambda: "PAUSED" in admin.texts()
     admin.page.go_back()
-    admin.wait("Back goes from a page of the menu to the menu", lambda: "Return to the game" in admin.texts())
+    admin.wait("Back goes from a page of the menu to the menu", lambda: "Quit Game" in admin.texts())
     admin.page.go_back()
     admin.wait("Back goes from the menu to the game", lambda: not menu() and admin.page.evaluate(playing))
     admin.page.go_back()
