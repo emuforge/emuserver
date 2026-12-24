@@ -96,6 +96,7 @@ LABEL org.opencontainers.image.licenses="MPL-2.0"
 ENV HOME="/config" \
     ATTACHED_DEVICES_PERMS="/dev/dri -type c" \
     NVIDIA_DRIVER_CAPABILITIES="all" \
+    __GL_SYNC_TO_VBLANK="0" \
     EMUSERVER_BIND="0.0.0.0:8000" \
     EMUSERVER_HTTPS_BIND="0.0.0.0:8443" \
     EMUSERVER_CERT="/config/ssl/cert.pem" \
@@ -107,24 +108,32 @@ ENV HOME="/config" \
     EMUSERVER_SESSION_BIN="/app/emuserver/emuserver-session"
 
 # What the programs link and open (tools/runtime-packages.sh), and the GPU's drivers: VA-API and
-# Vulkan for Intel and AMD, and EGL on GBM for NVIDIA, so that a mounted /dev/dri or NVIDIA GPU
-# encodes without a copy, while the software encoders serve where there is no GPU.
+# Vulkan for Intel (both iHD and legacy i965 shaders) and AMD, Mesa DRI/GLES2/Gallium and EGL on
+# GBM for headless GPU scaling and NVIDIA, libx11/libxext for NVIDIA's Vulkan ICD, and vainfo for
+# init-video's legacy Intel i965 detection.
 COPY --from=build /out/packages.txt /tmp/packages.txt
 RUN \
   apt-get update && \
   if [ "${TARGETARCH}" = "amd64" ]; then \
-    drivers="i965-va-driver-shaders intel-media-va-driver-non-free libnvidia-egl-gbm1"; \
+    drivers="i965-va-driver-shaders intel-media-va-driver-non-free"; \
   fi && \
   DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     $(cat /tmp/packages.txt) \
     ${drivers:-} \
+    ca-certificates \
     libegl-mesa0 \
     libegl1 \
     libgbm1 \
+    libgl1-mesa-dri \
+    libgles2 \
+    libnvidia-egl-gbm1 \
     libvulkan1 \
+    libx11-6 \
     libxext6 \
+    mesa-libgallium \
     mesa-va-drivers \
-    mesa-vulkan-drivers && \
+    mesa-vulkan-drivers \
+    vainfo && \
   apt-get clean && \
   rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
 

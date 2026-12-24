@@ -1,0 +1,58 @@
+#!/usr/bin/with-contenv bash
+# shellcheck shell=bash
+
+# Match GPU render/card device ownership and group permissions for user `abc`,
+# carried over from linuxserver/docker-baseimage-selkies.
+while IFS= read -r dev; do
+    [[ -n "${dev}" ]] || continue
+    VIDEO_GID=$(stat -c '%g' "${dev}")
+    VIDEO_UID=$(stat -c '%u' "${dev}")
+    # check if user matches device
+    if id -u abc | grep -qw "${VIDEO_UID}"; then
+        echo "**** permissions for ${dev} are good ****"
+    else
+        # check if group matches and that device has group rw
+        if id -G abc | grep -qw "${VIDEO_GID}" && [[ "$(stat -c '%A' "${dev}" | cut -b 5,6)" == "rw" ]]; then
+            echo "**** permissions for ${dev} are good ****"
+        # check if device needs to be added to video group
+        elif ! id -G abc | grep -qw "${VIDEO_GID}"; then
+            # check if video group needs to be created
+            VIDEO_NAME=$(getent group "${VIDEO_GID}" | awk -F: '{print $1}')
+            if [[ -z "${VIDEO_NAME}" ]]; then
+                VIDEO_NAME="video$(head -c 16 /dev/urandom | tr -dc 'a-z0-9' | head -c 4 || true)"
+                groupadd "${VIDEO_NAME}"
+                groupmod -g "${VIDEO_GID}" "${VIDEO_NAME}"
+                echo "**** creating video group ${VIDEO_NAME} with id ${VIDEO_GID} ****"
+            fi
+            echo "**** adding ${dev} to video group ${VIDEO_NAME} with id ${VIDEO_GID} ****"
+            usermod -a -G "${VIDEO_NAME}" abc
+        fi
+        # check if device has group rw
+        if [[ "$(stat -c '%A' "${dev}" | cut -b 5,6)" != "rw" ]]; then
+            echo -e "**** The device ${dev} does not have group read/write permissions, attempting to fix inside the container. If it doesn't work, you can run the following on your docker host: ****\nsudo chmod g+rw ${dev}\n"
+            chmod g+rw "${dev}" || true
+        fi
+    fi
+done < <(find /dev/dri /dev/dvb -type c -print 2>/dev/null || true)
+
+# Detect Intel i965 driver requirement for older GPUs (10th gen and lower) when not on NVIDIA
+# and the user has not explicitly pinned LIBVA_DRIVER_NAME.
+if [[ "$(uname -m)" == "x86_64" ]] \
+    && ! command -v nvidia-smi > /dev/null 2>&1 \
+    && [[ -z "${LIBVA_DRIVER_NAME:-}" ]]; then
+    ENCODING_DEVICE="${DRI_NODE:-}"
+    if [[ -z "${ENCODING_DEVICE}" ]]; then
+        for node in /dev/dri/renderD*; do
+            if [[ -e "${node}" ]]; then
+                ENCODING_DEVICE="${node}"
+                break
+            fi
+        done
+    fi
+    if [[ -n "${ENCODING_DEVICE}" ]] && [[ -e "${ENCODING_DEVICE}" ]]; then
+        if LIBVA_DRIVER_NAME=i965 vainfo --display drm --device "${ENCODING_DEVICE}" > /dev/null 2>&1; then
+            echo "**** Intel i965 driver required for this GPU ****"
+            printf '%s' "i965" > /run/s6/container_environment/LIBVA_DRIVER_NAME
+        fi
+    fi
+fi
