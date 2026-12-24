@@ -818,7 +818,8 @@ impl SaveQuery {
         let kind = self.kind()?;
         let list = state.shelf.list();
         let entry = list.file(file).ok_or_else(|| not_found("game not found"))?;
-        let on_card = frontend::SYSTEMS[entry.system].folder == "psx" && kind == "battery";
+        let on_card =
+            matches!(frontend::SYSTEMS[entry.system].folder, "psx" | "ps2") && kind == "battery";
         if kind == "memcard" || on_card {
             return Ok(("memcard", shelf::card_key(entry, self.slot.unwrap_or(1).clamp(1, 8))));
         }
@@ -1578,12 +1579,14 @@ async fn api_stream_capabilities(State(state): State<Arc<AppState>>, headers: He
     }
     let session_bin = streams::find_session_bin().is_some();
     let native_cores = streams::list_available_native_cores(&state.data_dir);
+    let native_core_hellos = streams::native_core_hellos(&state.data_dir);
     let gpu = streams::gpu_available();
     Json(serde_json::json!({
         "streaming_available": session_bin && !native_cores.is_empty(),
         "session_bin": session_bin,
         "gpu_available": gpu,
         "native_cores": native_cores,
+        "native_core_hellos": native_core_hellos,
         "default_stream_systems": streams::DEFAULT_STREAM_SYSTEMS,
     }))
     .into_response()

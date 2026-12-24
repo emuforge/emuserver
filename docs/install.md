@@ -86,6 +86,7 @@ The root key is enough to try the server and to change its settings. What comes 
 | Setup | Users sign in with | Guide |
 |---|---|---|
 | emuserver alone | A key for each device, made by the admin | [People and devices](people.md) |
+| Behind CGNAT (no port forwarding) | Built-in Cloudflare Tunnel or Tailscale with keys or accounts | [Behind CGNAT](tunnels.md) |
 | Behind your reverse proxy, with your auth provider | Their accounts there | [Behind a reverse proxy](reverse-proxy.md), then [Sign in with an account](signin.md) |
 | A new stack with Caddy, VoidAuth and a free DuckDNS domain | A user name and a password | [A stack with user names and passwords](stack.md) |
 
@@ -143,6 +144,8 @@ databases are written to while it runs.
 | `EMUSERVER_BAN_SECONDS` | How long an address that guesses keys is [banned](internet.md#bans): an hour, without it. |
 | `EMUSERVER_CORE_DOWNLOADS` | `off`: no emulators are downloaded, and those in `/config/own-cores` are used. |
 | `EMUSERVER_STREAM_CPU` | `true`: streams are encoded on the CPU even where there is a GPU. |
+| `CLOUDFLARED_TOKEN`, `CLOUDFLARED_QUICK_TUNNEL` | Built-in [Cloudflare Tunnel](tunnels.md#cloudflare-tunnel) for CGNAT breakout. |
+| `TAILSCALE_AUTHKEY`, `TAILSCALE_HOSTNAME`, `TAILSCALE_FUNNEL` | Built-in [Tailscale](tunnels.md#tailscale) HTTPS Serve / Funnel for CGNAT breakout. |
 
 Those for signing in are in [Sign in with an account](signin.md#every-setting). Each can be read from a file too:
 `FILE__EMUSERVER_PUBLIC_URL=/run/secrets/address`.

@@ -9,6 +9,7 @@ ARG BASE=resolute
 # The build: on the same Ubuntu as the image, so that what it links is what the image has.
 FROM ghcr.io/linuxserver/baseimage-ubuntu:${BASE} AS build
 ARG VERSION
+ARG TARGETARCH
 ENV CARGO_HOME=/usr/local/cargo \
     RUSTUP_HOME=/usr/local/rustup \
     PATH=/usr/local/cargo/bin:$PATH
@@ -61,6 +62,21 @@ RUN \
   tools/runtime-packages.sh /out/emuserver > /out/packages.txt && \
   cat /out/packages.txt
 
+# Built-in CGNAT breakout helpers (Cloudflare Tunnel + Tailscale), installed as multi-arch static binaries.
+RUN \
+  mkdir -p /out/bin /tmp/tailscale && \
+  curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${TARGETARCH}" \
+    -o /out/bin/cloudflared && \
+  chmod 755 /out/bin/cloudflared && \
+  TS_FILE="$(curl -fsSL 'https://pkgs.tailscale.com/stable/?mode=json' | python3 -c "import json,sys; print(json.load(sys.stdin)['Tarballs']['${TARGETARCH}'])")" && \
+  curl -fsSL "https://pkgs.tailscale.com/stable/${TS_FILE}" -o /tmp/tailscale.tgz && \
+  curl -fsSL "https://pkgs.tailscale.com/stable/${TS_FILE}.sha256" -o /tmp/tailscale.tgz.sha256 && \
+  echo "$(cat /tmp/tailscale.tgz.sha256)  /tmp/tailscale.tgz" | sha256sum -c - && \
+  tar -C /tmp/tailscale --strip-components=1 -xzf /tmp/tailscale.tgz && \
+  cp /tmp/tailscale/tailscale /tmp/tailscale/tailscaled /out/bin/ && \
+  chmod 755 /out/bin/tailscale /out/bin/tailscaled && \
+  rm -rf /tmp/tailscale /tmp/tailscale.tgz /tmp/tailscale.tgz.sha256
+
 # The release's archive alone, for tools/image.sh --dist.
 FROM scratch AS dist
 COPY --from=build /out/*.tar.gz /
@@ -112,6 +128,7 @@ RUN \
   rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
 
 COPY --from=build /out/emuserver /app/emuserver
+COPY --from=build /out/bin/ /usr/local/bin/
 
 # add local files
 COPY root/ /

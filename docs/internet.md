@@ -70,7 +70,8 @@ then have their own saves, and see the rooms that are open.
 
 ## When it does not open from outside
 
-- **Your provider gives you no address of your own** (CGNAT). Forwarded ports do nothing then. Ask for a public address,
-  or put emuserver on a rented server.
+- **Your provider gives you no address of your own (CGNAT).** Forwarded ports do nothing then. Use the container's
+  built-in **Cloudflare Tunnel** or **Tailscale** helper to break out with no open router ports
+  ([Behind CGNAT](tunnels.md)).
 - **It opens from outside and not from your own network.** Some routers do not lead you back in. Set
   `EMUSERVER_PUBLIC_URL` as above, and use the computer's own address at home.

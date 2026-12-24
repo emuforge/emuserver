@@ -678,13 +678,14 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
 name = "emuserver"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "axum",
  "axum-server",
  "base64 0.22.1",
  "flate2",
  "forge-app",
+ "forge-c",
  "forge-disc",
  "forge-stream",
  "forge-zip",
@@ -713,7 +714,7 @@ dependencies = [
 
 [[package]]
 name = "emuserver-web"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "forge-app",
  "forge-stream",
@@ -1009,7 +1010,7 @@ dependencies = [
 
 [[package]]
 name = "frontend"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "ab_glyph",
  "block2 0.6.2",

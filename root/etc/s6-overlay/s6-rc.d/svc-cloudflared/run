@@ -1,0 +1,23 @@
+#!/usr/bin/with-contenv bash
+# shellcheck shell=bash
+
+port="${EMUSERVER_BIND##*:}"
+port="${port:-8000}"
+
+extra=()
+if [[ -n "${CLOUDFLARED_EXTRA_ARGS:-}" ]]; then
+    read -ra extra <<< "${CLOUDFLARED_EXTRA_ARGS}"
+fi
+
+if [[ -n "${CLOUDFLARED_TOKEN:-}" ]]; then
+    echo "**** starting Cloudflare Tunnel (named tunnel -> http://127.0.0.1:${port}) ****"
+    export TUNNEL_TOKEN="${CLOUDFLARED_TOKEN}"
+    exec s6-setuidgid abc /usr/local/bin/cloudflared tunnel --no-autoupdate run "${extra[@]}"
+fi
+
+if [[ "${CLOUDFLARED_QUICK_TUNNEL:-}" == "true" ]]; then
+    echo "**** starting Cloudflare Quick Tunnel (-> http://127.0.0.1:${port}) ****"
+    exec s6-setuidgid abc /usr/local/bin/cloudflared tunnel --no-autoupdate --url "http://127.0.0.1:${port}" "${extra[@]}"
+fi
+
+exec sleep infinity

@@ -1,5 +1,30 @@
 # Releases
 
+## 0.1.4
+
+Pipelined hardware streaming, PlayStation 2 (`ps2emu`) integration, pre-launch native core settings, and built-in
+CGNAT breakout helpers for Cloudflare Tunnel and Tailscale.
+
+### What is new
+
+- **PlayStation 2 (`ps2emu`):** full library discovery, disc/ELF identification, 8 MB memory card sync, and default
+  server-side streaming with zero-copy DMA-BUF encoding.
+- **Built-in CGNAT helpers ([Behind CGNAT](tunnels.md)):** official `cloudflared` (named tunnel via `CLOUDFLARED_TOKEN`
+  and temporary `CLOUDFLARED_QUICK_TUNNEL`) and `tailscale` / `tailscaled` (userspace networking with automatic HTTPS
+  `tailscale serve` and public `TAILSCALE_FUNNEL`) wired into s6-overlay with automatic loopback trusted-proxy setup.
+- **Pre-launch native core settings:** Global and Per-Game Core Settings in the browser UI now expose native-only cores
+  (`n64emu`, `xbemu`, `ps2emu`) and merge native Vulkan settings (such as `render_scale`, `gpu`, `fxaa`, `anisotropy`)
+  for dual WASM+native cores (`ps1emu`).
+
+### Better
+
+- **Dedicated encode worker + ABI 0.5 DMA-BUF ring:** `emuserver-session` now decouples VA-API, NVENC, and CPU video
+  encoding onto a dedicated `emuserver-encode` thread so GPU rendering overlaps video encoding smoothly (eliminating
+  high-scale stutter on integrated GPUs like Intel Alder Lake-N).
+- **Persistent core caches:** ephemeral streaming sessions now persist core shader and JIT caches under
+  `/config/cache/<emulator>/`.
+- **Trusted proxy IP detection:** added `CF-Connecting-IP` fallback when behind Cloudflare Tunnel.
+
 ## 0.1.3
 
 The library scan of the app's 0.2.4.

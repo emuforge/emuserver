@@ -16,6 +16,7 @@ axum = { version = "0.8", features = ["ws"] }
 # Base64url of the JWTs and keys of an OpenID Connect provider (oidc.rs).
 base64 = "0.22"
 forge-app = { path = "../../forge/crates/forge-app" }
+forge-c = { path = "../../forge/crates/forge-c" }
 forge-disc = { path = "../../forge/crates/forge-disc" }
 frontend = { path = "../../frontend" }
 forge-stream = { path = "../../forge/crates/forge-stream" }

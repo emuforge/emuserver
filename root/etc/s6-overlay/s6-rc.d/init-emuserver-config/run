@@ -3,7 +3,8 @@
 
 # make our folders
 mkdir -p \
-    /config/ssl
+    /config/ssl \
+    /run/tailscale
 
 # a certificate of its own, for browsers want https for gamepads, sound and video
 if [[ ! -f /config/ssl/cert.pem ]] || [[ ! -f /config/ssl/cert.key ]]; then
@@ -14,10 +15,34 @@ if [[ ! -f /config/ssl/cert.pem ]] || [[ ! -f /config/ssl/cert.key ]]; then
         -subj "/C=US/O=emuforge/CN=emuserver" 2>/dev/null
 fi
 
+# When the built-in Cloudflare Tunnel or Tailscale helper is enabled, trust loopback
+# so emuserver honors X-Forwarded-Proto and visitor IPs from the local tunnel proxy.
+tunnel_enabled=false
+if [[ -n "${CLOUDFLARED_TOKEN:-}" ]] || [[ "${CLOUDFLARED_QUICK_TUNNEL:-}" == "true" ]]; then
+    tunnel_enabled=true
+fi
+if [[ "${TAILSCALE_ENABLED:-}" != "false" ]]; then
+    if [[ -n "${TAILSCALE_AUTHKEY:-}" ]] || [[ "${TAILSCALE_ENABLED:-}" == "true" ]] || [[ -f /config/tailscale/tailscaled.state ]]; then
+        tunnel_enabled=true
+        mkdir -p /config/tailscale
+        lsiown abc:abc /config/tailscale
+        chmod 700 /config/tailscale
+    fi
+fi
+if [[ "${tunnel_enabled}" == "true" ]]; then
+    existing="${EMUSERVER_TRUSTED_PROXIES:-}"
+    if [[ -z "${existing}" ]]; then
+        printf '%s' "127.0.0.1,::1" > /run/s6/container_environment/EMUSERVER_TRUSTED_PROXIES
+    elif [[ ",${existing}," != *",127.0.0.1,"* ]]; then
+        printf '%s' "${existing},127.0.0.1,::1" > /run/s6/container_environment/EMUSERVER_TRUSTED_PROXIES
+    fi
+fi
+
 # permissions, not of everything each time: saves and pictures can be many files
 lsiown abc:abc \
     /config \
-    /config/ssl
+    /config/ssl \
+    /run/tailscale
 lsiown abc:abc \
     /config/ssl/cert.pem \
     /config/ssl/cert.key

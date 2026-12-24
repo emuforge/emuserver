@@ -6,10 +6,10 @@
 //! live session visibility (`multiplayer` sessions appear on the landing for other profiles, who come
 //! in through their rooms), and proxies `/api/websockets` (Selkies' video and sound) and `/api/game` (canonical `forge_app::Input` + `Control` RPC).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use axum::extract::ws::{Message as AxumMsg, WebSocket};
 use futures_util::{SinkExt, StreamExt};
@@ -31,7 +31,7 @@ fn may_attach(summary: &StreamSummary, profile_id: &str, is_admin: bool) -> bool
 }
 
 /// Systems that default to server-side streaming in the browser (no WASM build or heavy 3D).
-pub const DEFAULT_STREAM_SYSTEMS: &[&str] = &["xbox", "n64"];
+pub const DEFAULT_STREAM_SYSTEMS: &[&str] = &["xbox", "n64", "ps2"];
 
 /// Public summary of a running stream session.
 #[derive(Clone, Debug, Serialize)]
@@ -678,6 +678,49 @@ pub fn list_available_native_cores(data_dir: &Path) -> Vec<String> {
         .filter(|entry| find_native_core(data_dir, entry.emulator_id).is_some())
         .map(|entry| entry.emulator_id.to_owned())
         .collect()
+}
+
+/// Probes and caches `emuforge_hello` JSON metadata for every available native core on disk.
+///
+/// Used by `/api/streams/capabilities` so pre-launch Core Settings in the browser UI expose
+/// native-only cores (`n64emu`, `xbemu`, `ps2emu`) and native-only Vulkan settings on dual
+/// WASM+native cores (`ps1emu`).
+pub fn native_core_hellos(data_dir: &Path) -> BTreeMap<String, Value> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (u64, u128, Value)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut out = BTreeMap::new();
+    for entry in frontend::cores::CATALOG {
+        let Some(path) = find_native_core(data_dir, entry.emulator_id) else {
+            continue;
+        };
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        let len = meta.len();
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_millis());
+        if let Some((c_len, c_mtime, hello)) = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&path)
+            && *c_len == len
+            && *c_mtime == mtime
+        {
+            out.insert(entry.emulator_id.to_owned(), hello.clone());
+            continue;
+        }
+        if let Ok(found) = forge_c::host::Found::probe(&path) {
+            cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(path, (len, mtime, found.hello.clone()));
+            out.insert(entry.emulator_id.to_owned(), found.hello);
+        }
+    }
+    out
 }
 
 /// Returns `true` if a DRM render node (`/dev/dri/renderD*`) is accessible for GPU encoding.

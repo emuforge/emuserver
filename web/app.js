@@ -174,7 +174,7 @@ let coresById = new Map();
 let wasmCoresById = new Map();
 let gamesById = new Map();
 let lastPadSig = "";
-let streamCaps = { streaming_available: false, native_cores: [], default_stream_systems: ["xbox", "n64"], gpu_available: false };
+let streamCaps = { streaming_available: false, native_cores: [], native_core_hellos: {}, default_stream_systems: ["xbox", "n64", "ps2"], gpu_available: false };
 let activeStream = null;
 
 const BTN = {
@@ -588,6 +588,18 @@ async function changeSignin(url, method, body, done) {
   await refreshSignin(typeof done === "function" ? done(said) : done);
 }
 
+function mergeNativeHello(wasmHello, nativeHello) {
+  if (!nativeHello || typeof nativeHello !== "object") return wasmHello;
+  if (!wasmHello || typeof wasmHello !== "object") return nativeHello;
+  const wasmSettings = Array.isArray(wasmHello.settings) ? wasmHello.settings : [];
+  const nativeSettings = Array.isArray(nativeHello.settings) ? nativeHello.settings : [];
+  if (nativeSettings.length === 0) return wasmHello;
+  const seen = new Set(wasmSettings.map((s) => s && s.id).filter(Boolean));
+  const extras = nativeSettings.filter((s) => s && s.id && !seen.has(s.id));
+  if (extras.length === 0) return wasmHello;
+  return { ...wasmHello, settings: [...wasmSettings, ...extras] };
+}
+
 async function refreshLibrary() {
   // What is coming is asked first: what came meanwhile is in the list.
   const [coming, ready, games, caps] = await Promise.all([
@@ -598,8 +610,18 @@ async function refreshLibrary() {
   ]);
   if (caps) streamCaps = caps;
   wasmCoresById = new Map(ready.map((c) => [c.id, c]));
-  const cores = [...coming.map((id) => ({ id, coming: true })), ...ready];
+  const nativeHellos = (streamCaps && streamCaps.native_core_hellos) || {};
+  const mergedReady = ready.map((c) => {
+    const nh = nativeHellos[c.id];
+    return nh ? { ...c, hello: mergeNativeHello(c.hello, nh) } : c;
+  });
+  const cores = [...coming.map((id) => ({ id, coming: true })), ...mergedReady];
   coresById = new Map(cores.map((c) => [c.id, c]));
+  for (const [id, hello] of Object.entries(nativeHellos)) {
+    if (!coresById.has(id) && hello && typeof hello === "object") {
+      coresById.set(id, { id, hello, native_only: true });
+    }
+  }
   gamesById = new Map(games.map((g) => [g.id, g]));
   const cBuf = writeUtf8(JSON.stringify([...coresById.values()]));
   ui.ef_set_cores(cBuf.ptr, cBuf.len);
@@ -2503,7 +2525,7 @@ async function uploadSave(gameId, kind, bytes, note = "auto") {
 
 // The systems with discs. What a disc's core reads is fetched as it is needed (`FileReader`); a disc in
 // a ZIP can only be unpacked from its start, so that is fetched whole.
-const DISC_SYSTEMS = new Set(["psx", "md", "pcengine", "neogeo"]);
+const DISC_SYSTEMS = new Set(["psx", "ps2", "md", "pcengine", "neogeo"]);
 const isStreamed = (game) => DISC_SYSTEMS.has(game?.system) && /\.(chd|cue|iso|m3u)$/i.test(game.file);
 
 // What the worker opens a game from: its files, with where they are read, or its bytes.
@@ -2586,7 +2608,7 @@ function shouldStreamGame(req) {
   if (req.mode === "stream" || req.mode === "multi") return true;
   if (req.mode === "local") return !wasmCoresById.has(req.emulator_id);
   const hasWasm = wasmCoresById.has(req.emulator_id);
-  const defaultStream = new Set(streamCaps.default_stream_systems || ["xbox", "n64"]);
+  const defaultStream = new Set(streamCaps.default_stream_systems || ["xbox", "n64", "ps2"]);
   return !hasWasm || defaultStream.has(req.system);
 }
 

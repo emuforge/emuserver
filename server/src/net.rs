@@ -258,13 +258,19 @@ pub fn client_ip(proxies: &Proxies, headers: &HeaderMap) -> Option<IpAddr> {
             }
         }
     }
-    Some(
-        chain
-            .into_iter()
-            .rev()
-            .find(|ip| !proxies.trusts(*ip))
-            .unwrap_or(peer),
-    )
+    if let Some(ip) = chain.into_iter().rev().find(|ip| !proxies.trusts(*ip)) {
+        return Some(ip);
+    }
+    if let Some(cf) = headers
+        .get("cf-connecting-ip")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().trim_matches(['[', ']']).parse::<IpAddr>().ok())
+        .map(canonical)
+        && !proxies.trusts(cf)
+    {
+        return Some(cf);
+    }
+    Some(peer)
 }
 
 /// What the nearest proxy said in a forwarded header: the last of a list, as one that adds to the

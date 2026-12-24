@@ -2,7 +2,7 @@
 
 A game can run in your browser, or on the server with its picture and sound streamed to you. **Play** runs it in the
 browser. **Stream** runs it on the server: the browser only shows a video and sends your buttons. That is how a phone,
-an old laptop or a TV plays an Xbox or an N64 game, which no browser can run itself.
+an old laptop or a TV plays an Xbox, PlayStation 2 or N64 game, which no browser can run itself.
 
 The streaming itself is [Selkies](https://selkies.io/), open-source low-latency streaming, built into the server as a
 library. emuserver hands it each frame and each run of sound from the emulator, and Selkies encodes and sends them.
@@ -15,10 +15,10 @@ The page plays them with the app's own code, the same that the native app plays 
 1. **The emulator.** Each stream runs in a process of its own, `emuserver-session`, with the same emulator the app
    uses (its `forge-c` library, downloaded from the hub like the browser's). The server starts it, and talks to it
    over a private socket.
-2. **The GPU, without a copy.** A 3D emulator (Xbox, N64, PlayStation, DS) draws on the GPU, and hands the frame to
-   Selkies where it lies, as a Linux dmabuf. A 2D emulator draws its frame in memory; it is uploaded to the GPU once, at
-   the emulator's own size, and the GPU draws it at the stream's size, as a desktop draws a window. Either way the
-   picture is scaled on the GPU and never read back.
+2. **The GPU, without a copy.** A 3D emulator (Xbox, PlayStation 2, N64, PlayStation, DS) draws on the GPU, and hands
+   the frame to Selkies where it lies, as a pipelined Linux dmabuf ring on a dedicated encode thread. A 2D emulator
+   draws its frame in memory; it is uploaded to the GPU once, at the emulator's own size, and the GPU draws it at the
+   stream's size, as a desktop draws a window. Either way the picture is scaled on the GPU and never read back.
 3. **The encoder.** The GPU's own video encoder (VA-API on Intel and AMD, NVENC on NVIDIA) encodes the frame in
    place: H.264 by default, H.265, VP9 or AV1 if you choose. A server with no GPU encodes on its CPU with the same
    settings, which costs a lot more of it.

@@ -1,0 +1,69 @@
+#!/usr/bin/with-contenv bash
+# shellcheck shell=bash
+
+if [[ "${TAILSCALE_ENABLED:-}" == "false" ]] || { [[ -z "${TAILSCALE_AUTHKEY:-}" ]] && [[ "${TAILSCALE_ENABLED:-}" != "true" ]] && [[ ! -f /config/tailscale/tailscaled.state ]]; }; then
+    exec sleep infinity
+fi
+
+port="${EMUSERVER_BIND##*:}"
+port="${port:-8000}"
+sock="/run/tailscale/tailscaled.sock"
+state="/config/tailscale/tailscaled.state"
+hostname="${TAILSCALE_HOSTNAME:-emuserver}"
+
+tun_mode="userspace-networking"
+run_as=(s6-setuidgid abc)
+if [[ "${TAILSCALE_USERSPACE:-true}" == "false" ]] && [[ -c /dev/net/tun ]]; then
+    tun_mode="tailscale0"
+    run_as=()
+fi
+
+configure_tailscale() {
+    for _ in $(seq 1 60); do
+        [[ -S "${sock}" ]] && break
+        sleep 0.5
+    done
+    if [[ ! -S "${sock}" ]]; then
+        echo "**** tailscale: timed out waiting for ${sock} ****" >&2
+        return 1
+    fi
+
+    local up_args=(--hostname="${hostname}")
+    if [[ -n "${TAILSCALE_EXTRA_ARGS:-}" ]]; then
+        local extra=()
+        read -ra extra <<< "${TAILSCALE_EXTRA_ARGS}"
+        up_args+=("${extra[@]}")
+    fi
+
+    if [[ -n "${TAILSCALE_AUTHKEY:-}" ]]; then
+        TS_AUTHKEY="${TAILSCALE_AUTHKEY}" "${run_as[@]}" /usr/local/bin/tailscale --socket="${sock}" up "${up_args[@]}"
+    else
+        "${run_as[@]}" /usr/local/bin/tailscale --socket="${sock}" up "${up_args[@]}"
+    fi
+
+    if [[ "${TAILSCALE_FUNNEL:-}" == "true" ]]; then
+        echo "**** tailscale: exposing public HTTPS Funnel -> http://127.0.0.1:${port} ****"
+        "${run_as[@]}" /usr/local/bin/tailscale --socket="${sock}" funnel --bg --https=443 "http://127.0.0.1:${port}" || \
+            echo "**** tailscale: funnel failed (enable HTTPS and Funnel for this node in the Tailscale admin console) ****" >&2
+    else
+        echo "**** tailscale: exposing private tailnet HTTPS Serve -> http://127.0.0.1:${port} ****"
+        "${run_as[@]}" /usr/local/bin/tailscale --socket="${sock}" serve --bg --https=443 "http://127.0.0.1:${port}" || \
+            echo "**** tailscale: serve failed (enable MagicDNS and HTTPS certificates in the Tailscale admin console) ****" >&2
+    fi
+
+    local dns
+    dns=$("${run_as[@]}" /usr/local/bin/tailscale --socket="${sock}" status --json 2>/dev/null \
+        | sed -n 's/.*"DNSName"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
+    dns="${dns%.}"
+    if [[ -n "${dns}" ]]; then
+        echo "**** tailscale ready: https://${dns} ****"
+    fi
+}
+
+echo "**** starting tailscaled (tun=${tun_mode}, hostname=${hostname}) ****"
+configure_tailscale &
+
+exec "${run_as[@]}" /usr/local/bin/tailscaled \
+    --state="${state}" \
+    --socket="${sock}" \
+    --tun="${tun_mode}"
