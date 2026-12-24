@@ -1790,7 +1790,7 @@ mod tests {
 
     fn test_rooms() -> (Arc<Rooms>, tempfile::TempDir) {
         let dir = tempfile::tempdir().expect("tempdir");
-        let streams = Streams::new(dir.path().to_path_buf(), Arc::new(|_, _, _, _, _| {}), Arc::new(|| {}));
+        let streams = Streams::new(dir.path().to_path_buf(), Arc::new(|_, _, _, _, _, _| {}), Arc::new(|| {}));
         let launcher: Launcher = Arc::new(|_, _| Box::pin(async { Err("unused".into()) }));
         (Rooms::new(streams, launcher, Times::default()), dir)
     }

@@ -1937,10 +1937,40 @@ async fn start_stream(
             .into_response());
     };
     let key = save_key(state, game_id).await?;
-    let initial_save = {
+    let (initial_save, initial_cards, initial_files) = {
         let db = state.db();
-        saves::in_use(&db, &host.profile_id, &key, "battery")
-            .and_then(|s| saves::bytes(&db, &state.saves_dir, &host.profile_id, s.id))
+        let read_in_use = |save_key: &str, kind: &str| {
+            saves::in_use(&db, &host.profile_id, save_key, kind)
+                .and_then(|s| saves::bytes(&db, &state.saves_dir, &host.profile_id, s.id))
+        };
+        let battery = if matches!(sys.folder, "psx" | "ps2" | "xbox") {
+            None
+        } else {
+            read_in_use(&key, "battery")
+        };
+        let cards = if matches!(sys.folder, "psx" | "ps2" | "n64") {
+            [1u32, 2]
+                .into_iter()
+                .map(|slot| {
+                    let card_key = shelf::card_key(&entry, slot);
+                    let initial = read_in_use(&card_key, "memcard");
+                    streams::StagedCard { slot, save_key: card_key, initial }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let files = if sys.folder == "xbox" {
+            key.strip_prefix("xbox-")
+                .filter(|id| id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+                .map(|title_id| streams::StagedFiles {
+                    title_id: title_id.to_owned(),
+                    initial: read_in_use(&key, "files"),
+                })
+        } else {
+            None
+        };
+        (battery, cards, files)
     };
     let params = streams::LaunchParams {
         game_id: game_id.to_owned(),
@@ -1957,6 +1987,8 @@ async fn start_stream(
         settings,
         stream_settings: host.stream_settings.clone(),
         initial_save,
+        initial_cards,
+        initial_files,
         now_secs: now_secs(),
     };
     state.streams.launch(params).await.map_err(|e| {
@@ -2303,28 +2335,31 @@ async fn main() {
     let db = Arc::new(Mutex::new(conn));
     let save_db = Arc::clone(&db);
     let save_dir_cb = saves_dir.clone();
-    let on_stream_save: streams::SaveCallback = Arc::new(move |profile, game, emu, session, bytes| {
-        let conn = save_db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if admin::profile_role(&conn, profile).is_none() {
-            return;
-        }
-        let new = saves::NewSave {
-            profile,
-            game,
-            kind: "battery",
-            note: "stream",
-            device: "Stream",
-            core: emu,
-            build: VERSION,
-            session,
-            at: now_secs(),
-            use_it: true,
-            replaces: None,
-        };
-        if let Err(e) = saves::keep(&conn, &save_dir_cb, &new, bytes) {
-            eprintln!("[emuserver] failed to persist stream save for {game}: {e}");
-        }
-    });
+    let save_live = Arc::clone(&live);
+    let on_stream_save: streams::SaveCallback =
+        Arc::new(move |profile, game, kind, emu, session, bytes| {
+            let conn = save_db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if admin::profile_role(&conn, profile).is_none() {
+                return;
+            }
+            let new = saves::NewSave {
+                profile,
+                game,
+                kind,
+                note: "stream",
+                device: "Stream",
+                core: emu,
+                build: VERSION,
+                session,
+                at: now_secs(),
+                use_it: true,
+                replaces: None,
+            };
+            match saves::keep(&conn, &save_dir_cb, &new, bytes) {
+                Ok(_) => save_live.saves_changed(profile, game),
+                Err(e) => eprintln!("[emuserver] failed to persist stream {kind} save for {game}: {e}"),
+            }
+        });
     let rooms_slot: Arc<std::sync::OnceLock<std::sync::Weak<rooms::Rooms>>> = Arc::new(std::sync::OnceLock::new());
     let rooms_for_streams = Arc::clone(&rooms_slot);
     let on_stream_change: streams::ChangeCallback = Arc::new(move || {

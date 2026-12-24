@@ -23,6 +23,9 @@ CGNAT breakout helpers for Cloudflare Tunnel and Tailscale.
   high-scale stutter on integrated GPUs like Intel Alder Lake-N).
 - **Persistent core caches:** ephemeral streaming sessions now persist core shader and JIT caches under
   `/config/cache/<emulator>/`.
+- **Full streaming save sync:** server-side streaming now stages and persists memory cards (`ps2`, `psx`, `n64`
+  Controller Paks) and Xbox HDD title saves (`UDATA` / `TDATA`) alongside cartridge battery saves, with periodic
+  background autosaves and synchronized `Pace::Own` flushing on exit.
 - **Trusted proxy IP detection:** added `CF-Connecting-IP` fallback when behind Cloudflare Tunnel.
 - **Hardware GPU init and driver parity (`init-video`):** carried over `docker-baseimage-selkies` GPU device
   permission/group setup, automatic `LIBVA_DRIVER_NAME=i965` detection for older Intel GPUs (`vainfo`), Mesa

@@ -1008,6 +1008,7 @@ pub fn run_session(
     let mut last_shape = display_shape_of(&session);
     let mut last_look = Look::of(&session);
     let mut last_motors = [[0.0f32; 2]; PLAYERS];
+    let mut last_autosave = Instant::now();
     let pace = session.pace();
     let frame_rate = session.console_ref().frame_rate().clamp(15.0, 240.0);
     let frame_period = Duration::from_secs_f64(1.0 / frame_rate);
@@ -1071,7 +1072,13 @@ pub fn run_session(
                     last_presented = None;
                 }
                 SessionCommand::SaveNow { reply } => {
+                    if pace == Pace::Own && !paused {
+                        session.console().run(false);
+                    }
                     session.keep_saves();
+                    if pace == Pace::Own && !paused {
+                        session.console().run(true);
+                    }
                     if let Some(save_out) = &cfg.save_out
                         && let Some(bytes) = session.console_ref().battery()
                         && !bytes.is_empty()
@@ -1256,6 +1263,13 @@ pub fn run_session(
                     high: motors[1],
                 });
             }
+        }
+
+        // Periodically flush modified battery/memcard saves on a background thread so in-game
+        // saves are written to `<session_dir>` well before exit without stalling gameplay.
+        if last_autosave.elapsed() >= Duration::from_secs(5) {
+            last_autosave = Instant::now();
+            session.keep_saves_async();
         }
 
         if let Some(limit) = cfg.max_frames

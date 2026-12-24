@@ -19,9 +19,10 @@ trusted certificate and no open router ports.
 
 ### Named tunnel (permanent domain, recommended)
 
-1. In [Cloudflare Zero Trust](https://one.dash.cloudflare.com/), open **Networks -> Tunnels** and create a **Cloudflared**
-   tunnel.
-2. Copy the tunnel token (the long value after `--token`).
+1. In [Cloudflare Zero Trust](https://one.dash.cloudflare.com/), open **Networks -> Connectors** (or **Networks ->
+   Tunnels** in older dashboard layouts) and create a **Cloudflared** tunnel.
+2. On the connector install screen, copy the tunnel token: the long `eyJ...` value right after `--token` (not a
+   Cloudflare API key).
 3. Add a **Public Hostname** on that tunnel pointing your domain (for example `games.example.com`) to service type
    **HTTP** and URL **`127.0.0.1:8000`**.
 4. Pass `CLOUDFLARED_TOKEN` and `EMUSERVER_PUBLIC_URL` to emuserver:

@@ -7,9 +7,10 @@
 //! in through their rooms), and proxies `/api/websockets` (Selkies' video and sound) and `/api/game` (canonical `forge_app::Input` + `Control` RPC).
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::extract::ws::{Message as AxumMsg, WebSocket};
 use futures_util::{SinkExt, StreamExt};
@@ -21,7 +22,7 @@ use tokio::process::Command;
 use tokio::sync::oneshot;
 use tokio_tungstenite::tungstenite::Message as TungMsg;
 
-use crate::auth::random_hex;
+use crate::auth::{random_hex, sha256_hex};
 
 /// Who may be let onto a session's sockets directly: its host and an admin. Whoever is on them runs
 /// the game for everybody, so anyone else comes through its room (`/api/rooms/{id}/ws`), with the
@@ -53,11 +54,193 @@ pub struct StreamSummary {
     pub zero_copy: bool,
 }
 
-/// Callback invoked when a session produces an updated battery save or terminates.
-pub type SaveCallback = Arc<dyn Fn(&str, &str, &str, &str, &[u8]) + Send + Sync>;
+/// Callback invoked when a session produces an updated save (`battery`, `memcard`, or `files`).
+/// Arguments: `(profile_id, save_key, kind, emulator_id, play_session, bytes)`.
+pub type SaveCallback = Arc<dyn Fn(&str, &str, &'static str, &str, &str, &[u8]) + Send + Sync>;
 
 /// Callback invoked whenever the set of visible sessions changes (start, stop, multiplayer toggle).
 pub type ChangeCallback = Arc<dyn Fn() + Send + Sync>;
+
+/// One staged memory card slot (`cards/port{slot}.sav`) attached to a streaming session.
+#[derive(Clone)]
+pub struct StagedCard {
+    /// 1-based memory card slot (1 or 2).
+    pub slot: u32,
+    /// Server save key (for example `ps2-card1`, `psx-card1`, `n64-card1`).
+    pub save_key: String,
+    /// Existing card bytes from SQLite to pre-populate into `<session_dir>/cards/port{slot}.sav`.
+    pub initial: Option<Vec<u8>>,
+}
+
+/// Staged Xbox title HDD folders (`hdd/Partition1/{UDATA,TDATA}/<title_id>`).
+#[derive(Clone)]
+pub struct StagedFiles {
+    /// 8-hex-digit title ID (for example `4d530002`).
+    pub title_id: String,
+    /// Existing ustar `tar` archive from SQLite to extract into `<session_dir>/hdd/Partition1/`.
+    pub initial: Option<Vec<u8>>,
+}
+
+struct CardTrack {
+    slot: u32,
+    save_key: String,
+    last_sha: Option<String>,
+    last_meta: Option<(u64, SystemTime)>,
+}
+
+struct FilesTrack {
+    title_id: String,
+    last_sha: Option<String>,
+}
+
+/// Tracks staged saves for one streaming session and persists changed saves back to SQLite.
+struct SessionSaves {
+    session_dir: PathBuf,
+    save_out: PathBuf,
+    profile_id: String,
+    save_key: String,
+    emulator_id: String,
+    play_session: String,
+    last_battery_sha: Option<String>,
+    cards: Vec<CardTrack>,
+    files: Option<FilesTrack>,
+}
+
+impl SessionSaves {
+    /// Stages initial saves into `session_dir` before spawning `emuserver-session`.
+    #[allow(clippy::too_many_arguments)]
+    fn stage(
+        session_dir: PathBuf,
+        save_out: PathBuf,
+        profile_id: String,
+        save_key: String,
+        emulator_id: String,
+        play_session: String,
+        initial_save: Option<&[u8]>,
+        initial_cards: &[StagedCard],
+        initial_files: Option<&StagedFiles>,
+    ) -> Self {
+        let last_battery_sha = initial_save.filter(|b| !b.is_empty()).map(sha256_hex);
+
+        let mut cards = Vec::with_capacity(initial_cards.len());
+        for card in initial_cards {
+            let mut last_sha = None;
+            let mut last_meta = None;
+            if let Some(bytes) = card.initial.as_deref().filter(|b| !b.is_empty()) {
+                let path = session_dir.join("cards").join(format!("port{}.sav", card.slot));
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if std::fs::write(&path, bytes).is_ok() {
+                    last_sha = Some(sha256_hex(bytes));
+                    last_meta = file_meta(&path);
+                }
+            }
+            cards.push(CardTrack {
+                slot: card.slot,
+                save_key: card.save_key.clone(),
+                last_sha,
+                last_meta,
+            });
+        }
+
+        let files = initial_files.map(|staged| {
+            let mut last_sha = None;
+            if let Some(bytes) = staged.initial.as_deref().filter(|b| !b.is_empty()) {
+                let root = session_dir.join("hdd/Partition1");
+                if unpack_title_folders(&root, &staged.title_id, bytes).is_ok() {
+                    last_sha = Some(sha256_hex(bytes));
+                }
+            }
+            FilesTrack { title_id: staged.title_id.clone(), last_sha }
+        });
+
+        Self {
+            session_dir,
+            save_out,
+            profile_id,
+            save_key,
+            emulator_id,
+            play_session,
+            last_battery_sha,
+            cards,
+            files,
+        }
+    }
+
+    /// Reads any modified saves (battery, memory cards, Xbox HDD title folders) from `session_dir`
+    /// and invokes `on_save` for each changed save. When `force_check` is false (periodic tick),
+    /// large memory cards are only hashed when their file size or mtime changed.
+    fn persist(&mut self, on_save: &SaveCallback, force_check: bool) {
+        if let Ok(bytes) = std::fs::read(&self.save_out)
+            && !bytes.is_empty()
+        {
+            let sha = sha256_hex(&bytes);
+            if self.last_battery_sha.as_deref() != Some(sha.as_str()) {
+                on_save(
+                    &self.profile_id,
+                    &self.save_key,
+                    "battery",
+                    &self.emulator_id,
+                    &self.play_session,
+                    &bytes,
+                );
+                self.last_battery_sha = Some(sha);
+            }
+        }
+
+        for card in &mut self.cards {
+            let path = self.session_dir.join("cards").join(format!("port{}.sav", card.slot));
+            let meta = file_meta(&path);
+            let Some(meta) = meta else { continue };
+            if !force_check && card.last_meta == Some(meta) {
+                continue;
+            }
+            if let Ok(bytes) = std::fs::read(&path)
+                && !bytes.is_empty()
+            {
+                let sha = sha256_hex(&bytes);
+                card.last_meta = Some(meta);
+                if card.last_sha.as_deref() != Some(sha.as_str()) {
+                    on_save(
+                        &self.profile_id,
+                        &card.save_key,
+                        "memcard",
+                        &self.emulator_id,
+                        &self.play_session,
+                        &bytes,
+                    );
+                    card.last_sha = Some(sha);
+                }
+            }
+        }
+
+        if let Some(files) = &mut self.files {
+            let root = self.session_dir.join("hdd/Partition1");
+            if let Ok(Some(bytes)) = pack_title_folders(&root, &files.title_id)
+                && !bytes.is_empty()
+            {
+                let sha = sha256_hex(&bytes);
+                if files.last_sha.as_deref() != Some(sha.as_str()) {
+                    on_save(
+                        &self.profile_id,
+                        &self.save_key,
+                        "files",
+                        &self.emulator_id,
+                        &self.play_session,
+                        &bytes,
+                    );
+                    files.last_sha = Some(sha);
+                }
+            }
+        }
+    }
+}
+
+fn file_meta(path: &Path) -> Option<(u64, SystemTime)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()?))
+}
 
 struct StreamEntry {
     summary: StreamSummary,
@@ -65,7 +248,7 @@ struct StreamEntry {
     play_session: String,
     socket_path: PathBuf,
     session_dir: PathBuf,
-    save_out: PathBuf,
+    saves: Arc<Mutex<SessionSaves>>,
     stop_tx: Option<oneshot::Sender<()>>,
 }
 
@@ -94,6 +277,8 @@ pub struct LaunchParams {
     pub settings: Map<String, Value>,
     pub stream_settings: Map<String, Value>,
     pub initial_save: Option<Vec<u8>>,
+    pub initial_cards: Vec<StagedCard>,
+    pub initial_files: Option<StagedFiles>,
     pub now_secs: i64,
 }
 
@@ -207,6 +392,17 @@ impl Streams {
         {
             let _ = std::fs::write(&save_in, bytes);
         }
+        let saves = Arc::new(Mutex::new(SessionSaves::stage(
+            session_dir.clone(),
+            save_out.clone(),
+            params.host_profile_id.clone(),
+            params.save_key.clone(),
+            params.emulator_id.clone(),
+            play_session.clone(),
+            params.initial_save.as_deref(),
+            &params.initial_cards,
+            params.initial_files.as_ref(),
+        )));
 
         let ss = &params.stream_settings;
         let ss_str = |k: &str| ss.get(k).and_then(Value::as_str).map(str::trim);
@@ -349,7 +545,7 @@ impl Streams {
             zero_copy: health["zero_copy"].as_bool().unwrap_or(false),
         };
 
-        let (stop_tx, stop_rx) = oneshot::channel();
+        let (stop_tx, mut stop_rx) = oneshot::channel();
         {
             let mut map = self.lock();
             map.insert(
@@ -360,36 +556,53 @@ impl Streams {
                     play_session: play_session.clone(),
                     socket_path: socket_path.clone(),
                     session_dir: session_dir.clone(),
-                    save_out: save_out.clone(),
+                    saves: Arc::clone(&saves),
                     stop_tx: Some(stop_tx),
                 },
             );
         }
         (self.on_change)();
 
-        // Supervise child process: flush saves on stop request or natural exit, then clean up.
+        // Supervise child process: periodically sync autosaves, flush on stop or exit, then clean up.
         let this = Arc::clone(self);
         let sup_id = id.clone();
         let sup_sock = socket_path;
         let sup_dir = session_dir;
-        let sup_save_out = save_out;
-        let sup_profile = params.host_profile_id;
-        let sup_save_key = params.save_key;
-        let sup_emu = params.emulator_id;
-        let sup_play_session = play_session;
+        let sup_saves = saves;
         tokio::spawn(async move {
-            tokio::select! {
-                _ = child.wait() => {}
-                _ = stop_rx => {
-                    let _ = unix_http_request(&sup_sock, "POST", "/internal/save").await;
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
+            let mut autosave = tokio::time::interval(Duration::from_secs(15));
+            autosave.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            autosave.tick().await;
+            loop {
+                tokio::select! {
+                    _ = child.wait() => break,
+                    _ = &mut stop_rx => {
+                        let flushed = matches!(
+                            unix_http_request(&sup_sock, "POST", "/internal/save").await,
+                            Ok((200, _))
+                        );
+                        if !flushed {
+                            // The session may already be finishing its own shutdown save after
+                            // receiving a WebSocket `quit` message; let it flush before killing.
+                            let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+                        }
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        break;
+                    }
+                    _ = autosave.tick() => {
+                        let mut guard = sup_saves
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        guard.persist(&this.on_save, false);
+                    }
                 }
             }
-            if let Ok(bytes) = std::fs::read(&sup_save_out)
-                && !bytes.is_empty()
             {
-                (this.on_save)(&sup_profile, &sup_save_key, &sup_emu, &sup_play_session, &bytes);
+                let mut guard = sup_saves
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.persist(&this.on_save, true);
             }
             let _ = std::fs::remove_file(&sup_sock);
             let _ = std::fs::remove_dir_all(&sup_dir);
@@ -400,14 +613,15 @@ impl Streams {
         Ok(summary)
     }
 
-    /// Requests an immediate battery save flush on a running session and persists it into SQLite.
+    /// Requests an immediate save flush (battery, memory cards, and HDD files) on a running
+    /// session and persists any changes into SQLite.
     pub async fn flush_save(
         &self,
         id: &str,
         profile_id: &str,
         is_admin: bool,
     ) -> Result<(), (u16, String)> {
-        let (sock, save_out, host_profile, save_key, emu, play_session) = {
+        let (sock, saves) = {
             let map = self.lock();
             let Some(entry) = map.get(id) else {
                 return Err((404, "stream session not found".into()));
@@ -415,14 +629,7 @@ impl Streams {
             if entry.summary.host_profile_id != profile_id && !is_admin {
                 return Err((403, "only the session host can flush saves".into()));
             }
-            (
-                entry.socket_path.clone(),
-                entry.save_out.clone(),
-                entry.summary.host_profile_id.clone(),
-                entry.save_key.clone(),
-                entry.summary.emulator_id.clone(),
-                entry.play_session.clone(),
-            )
+            (entry.socket_path.clone(), Arc::clone(&entry.saves))
         };
         let (status, _) = unix_http_request(&sock, "POST", "/internal/save")
             .await
@@ -430,11 +637,10 @@ impl Streams {
         if status != 200 {
             return Err((502, format!("session save returned HTTP {status}")));
         }
-        if let Ok(bytes) = std::fs::read(&save_out)
-            && !bytes.is_empty()
-        {
-            (self.on_save)(&host_profile, &save_key, &emu, &play_session, &bytes);
-        }
+        let mut guard = saves
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.persist(&self.on_save, true);
         Ok(())
     }
 
@@ -920,6 +1126,139 @@ impl RateLimiter {
     }
 }
 
+/// Packs `UDATA/<title_id>` and `TDATA/<title_id>` under `root` (`hdd/Partition1`) into the same
+/// ustar `tar` archive format used by `frontend::server_saves` so streamed Xbox saves sync
+/// seamlessly with desktop and mobile clients.
+fn pack_title_folders(root: &Path, title_id: &str) -> io::Result<Option<Vec<u8>>> {
+    let mut files = Vec::new();
+    for part in ["UDATA", "TDATA"] {
+        let part_dir = root.join(part);
+        let Ok(entries) = std::fs::read_dir(&part_dir) else { continue };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_string_lossy().eq_ignore_ascii_case(title_id)
+                && entry.metadata().is_ok_and(|m| m.is_dir())
+            {
+                let rel_prefix = Path::new(part).join(title_id);
+                walk_title_dir(&entry.path(), &rel_prefix, &mut files)?;
+            }
+        }
+    }
+    if files.is_empty() {
+        return Ok(None);
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut all = Vec::new();
+    for (tar_path, disk_path, at) in files {
+        tar_put(&mut all, &tar_path, at, &std::fs::read(&disk_path)?)?;
+    }
+    all.resize(all.len() + 1024, 0);
+    Ok(Some(all))
+}
+
+fn walk_title_dir(
+    dir: &Path,
+    rel_prefix: &Path,
+    files: &mut Vec<(String, PathBuf, i64)>,
+) -> io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let disk_path = entry.path();
+        let rel = rel_prefix.join(entry.file_name());
+        let meta = entry.metadata()?;
+        if meta.is_dir() {
+            walk_title_dir(&disk_path, &rel, files)?;
+        } else if meta.is_file() {
+            let at = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs() as i64);
+            files.push((rel.to_string_lossy().replace('\\', "/"), disk_path, at));
+        }
+    }
+    Ok(())
+}
+
+/// Extracts a ustar `tar` archive of `UDATA/<title_id>` and `TDATA/<title_id>` into `root`.
+fn unpack_title_folders(root: &Path, title_id: &str, bytes: &[u8]) -> io::Result<()> {
+    let prefixes = [format!("UDATA/{title_id}/"), format!("TDATA/{title_id}/")];
+    for (path, at, data) in tar_read(bytes)? {
+        let allowed = prefixes.iter().any(|p| {
+            path.len() > p.len() && path[..p.len()].eq_ignore_ascii_case(p)
+        });
+        if !allowed {
+            return Err(io::Error::other("save archive contains an unexpected path"));
+        }
+        let dest = root.join(&path);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&dest, data)?;
+        let when = UNIX_EPOCH + Duration::from_secs(at.max(0) as u64);
+        let _ = std::fs::File::options().write(true).open(&dest).and_then(|f| f.set_modified(when));
+    }
+    Ok(())
+}
+
+const TAR_BLOCK: usize = 512;
+
+fn tar_put(all: &mut Vec<u8>, path: &str, at: i64, bytes: &[u8]) -> io::Result<()> {
+    let mut head = [0u8; TAR_BLOCK];
+    let split = if path.len() <= 100 {
+        0
+    } else {
+        let long = || io::Error::other(format!("{path}: path too long for tar header"));
+        let from = path.len() - 101;
+        from + path[from..].find('/').filter(|at| from + at <= 155).ok_or_else(long)?
+    };
+    let name = if split == 0 { path } else { &path[split + 1..] };
+    let mut field = |at: usize, text: &[u8]| head[at..at + text.len()].copy_from_slice(text);
+    field(0, name.as_bytes());
+    field(100, b"0000644\0");
+    field(108, b"0000000\0");
+    field(116, b"0000000\0");
+    field(124, format!("{:011o}\0", bytes.len()).as_bytes());
+    field(136, format!("{:011o}\0", at.max(0)).as_bytes());
+    field(148, b"        ");
+    field(156, b"0");
+    field(257, b"ustar\x0000");
+    field(345, &path.as_bytes()[..split]);
+    let sum: u32 = head.iter().map(|&b| u32::from(b)).sum();
+    head[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+    all.extend(head);
+    all.extend(bytes);
+    all.resize(all.len().next_multiple_of(TAR_BLOCK), 0);
+    Ok(())
+}
+
+fn tar_read(mut all: &[u8]) -> io::Result<Vec<(String, i64, &[u8])>> {
+    let wrong = || io::Error::new(io::ErrorKind::InvalidData, "damaged save archive");
+    let mut files = Vec::new();
+    while let Some((head, rest)) = all.split_at_checked(TAR_BLOCK) {
+        if head.iter().all(|&b| b == 0) {
+            return Ok(files);
+        }
+        let text = |from: usize, to: usize| {
+            let field = head[from..to].split(|&b| b == 0).next().unwrap_or_default();
+            std::str::from_utf8(field).map(str::trim).map_err(|_| wrong())
+        };
+        let number = |from, to| i64::from_str_radix(text(from, to)?, 8).map_err(|_| wrong());
+        let (name, before) = (text(0, 100)?, text(345, 500)?);
+        let path = if before.is_empty() { name.into() } else { format!("{before}/{name}") };
+        let safe = !path.is_empty()
+            && !path.contains('\\')
+            && path.split('/').all(|part| !["", ".", ".."].contains(&part));
+        let size = usize::try_from(number(124, 135)?).map_err(|_| wrong())?;
+        if !safe || head[156] != b'0' || size > rest.len() {
+            return Err(wrong());
+        }
+        files.push((path, number(136, 147)?, &rest[..size]));
+        all = rest.get(size.next_multiple_of(TAR_BLOCK)..).unwrap_or_default();
+    }
+    Err(wrong())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -963,5 +1302,104 @@ mod tests {
             assert!(!may_attach(&session, "other", false), "a profile of the server");
             assert!(!may_attach(&session, "", false), "nobody");
         }
+    }
+
+    #[test]
+    fn session_saves_stage_and_persist_memcards_and_xbox_files() {
+        type SavedLog = Arc<Mutex<Vec<(String, &'static str, Vec<u8>)>>>;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let saved: SavedLog = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&saved);
+        let on_save: SaveCallback = Arc::new(move |_profile, game, kind, _emu, _sess, bytes| {
+            sink.lock().unwrap().push((game.to_owned(), kind, bytes.to_vec()));
+        });
+
+        let card1_init = vec![0xAA; 64];
+        let mut tracker = SessionSaves::stage(
+            dir.path().to_path_buf(),
+            dir.path().join("battery_out.sav"),
+            "p1".into(),
+            "ps2-sc2".into(),
+            "ps2emu".into(),
+            "stream-1".into(),
+            None,
+            &[
+                StagedCard { slot: 1, save_key: "ps2-card1".into(), initial: Some(card1_init.clone()) },
+                StagedCard { slot: 2, save_key: "ps2-card2".into(), initial: None },
+            ],
+            None,
+        );
+
+        // Pre-staged card1 exists on disk before the core starts; card2 is absent.
+        assert_eq!(std::fs::read(dir.path().join("cards/port1.sav")).unwrap(), card1_init);
+        assert!(!dir.path().join("cards/port2.sav").exists());
+
+        // Unchanged card does not trigger a redundant save.
+        tracker.persist(&on_save, true);
+        assert!(saved.lock().unwrap().is_empty());
+
+        // Modifying card1 and creating card2 persists both under kind = "memcard".
+        let card1_updated = vec![0xBB; 64];
+        let card2_created = vec![0xCC; 64];
+        std::fs::write(dir.path().join("cards/port1.sav"), &card1_updated).unwrap();
+        std::fs::write(dir.path().join("cards/port2.sav"), &card2_created).unwrap();
+        tracker.persist(&on_save, true);
+        {
+            let list = saved.lock().unwrap();
+            assert_eq!(list.len(), 2);
+            assert_eq!(list[0], ("ps2-card1".into(), "memcard", card1_updated));
+            assert_eq!(list[1], ("ps2-card2".into(), "memcard", card2_created));
+        }
+        // Second persist without further edits is a no-op.
+        tracker.persist(&on_save, true);
+        assert_eq!(saved.lock().unwrap().len(), 2);
+
+        // Xbox HDD title folders round-trip cleanly via ustar tar.
+        let xb_dir = tempfile::tempdir().expect("xb tempdir");
+        let xb_saved: SavedLog = Arc::new(Mutex::new(Vec::new()));
+        let xb_sink = Arc::clone(&xb_saved);
+        let xb_cb: SaveCallback = Arc::new(move |_p, game, kind, _e, _s, bytes| {
+            xb_sink.lock().unwrap().push((game.to_owned(), kind, bytes.to_vec()));
+        });
+        let mut xb_tracker = SessionSaves::stage(
+            xb_dir.path().to_path_buf(),
+            xb_dir.path().join("battery_out.sav"),
+            "p1".into(),
+            "xbox-4d530002".into(),
+            "xbemu".into(),
+            "stream-2".into(),
+            None,
+            &[],
+            Some(&StagedFiles { title_id: "4d530002".into(), initial: None }),
+        );
+        let udata_file = xb_dir.path().join("hdd/Partition1/UDATA/4d530002/0001/save.bin");
+        std::fs::create_dir_all(udata_file.parent().unwrap()).unwrap();
+        std::fs::write(&udata_file, b"halo-save").unwrap();
+        xb_tracker.persist(&xb_cb, true);
+        let archive = {
+            let list = xb_saved.lock().unwrap();
+            assert_eq!(list.len(), 1);
+            assert_eq!(list[0].0, "xbox-4d530002");
+            assert_eq!(list[0].1, "files");
+            list[0].2.clone()
+        };
+
+        // Re-staging the archive into a fresh session restores the exact file.
+        let xb_dir2 = tempfile::tempdir().expect("xb tempdir 2");
+        let _xb_tracker2 = SessionSaves::stage(
+            xb_dir2.path().to_path_buf(),
+            xb_dir2.path().join("battery_out.sav"),
+            "p1".into(),
+            "xbox-4d530002".into(),
+            "xbemu".into(),
+            "stream-3".into(),
+            None,
+            &[],
+            Some(&StagedFiles { title_id: "4d530002".into(), initial: Some(archive) }),
+        );
+        assert_eq!(
+            std::fs::read(xb_dir2.path().join("hdd/Partition1/UDATA/4d530002/0001/save.bin")).unwrap(),
+            b"halo-save"
+        );
     }
 }
