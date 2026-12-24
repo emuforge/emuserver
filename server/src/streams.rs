@@ -187,6 +187,19 @@ impl Streams {
         std::fs::create_dir_all(&session_dir)
             .map_err(|e| format!("create session dir: {e}"))?;
 
+        // Persist core shader/JIT caches (such as n64emu's `shaders/` and `hot/`) across
+        // ephemeral streaming sessions so games do not recompile pipelines on every launch.
+        #[cfg(unix)]
+        {
+            let cache_dir = self.data_dir.join("cache").join(&params.emulator_id);
+            for sub in ["shaders", "hot"] {
+                let target = cache_dir.join(sub);
+                if std::fs::create_dir_all(&target).is_ok() {
+                    let _ = std::os::unix::fs::symlink(&target, session_dir.join(sub));
+                }
+            }
+        }
+
         let save_in = session_dir.join("battery_in.sav");
         let save_out = session_dir.join("battery_out.sav");
         if let Some(bytes) = &params.initial_save

@@ -140,46 +140,408 @@ pub struct RunnerConfig {
     pub max_frames: Option<u64>,
 }
 
+/// Placeholder slot id used for legacy ABI 0.4 synchronous `ScreenHost::dmabuf` calls.
+const LEGACY_SYNC_DMABUF_ID: u64 = u64::MAX;
+
+/// Maximum reusable host pixel buffers kept between `emuserver-core` and `emuserver-encode`.
+const HOST_RING_SLOTS: usize = 3;
+
+enum EncodeJob {
+    Host {
+        pixels: Vec<u8>,
+        width: u32,
+        height: u32,
+        target_width: u32,
+        target_height: u32,
+    },
+    RepeatHost {
+        width: u32,
+        height: u32,
+        target_width: u32,
+        target_height: u32,
+    },
+    Dmabuf {
+        id: u64,
+        desc: DmabufDesc,
+        target_width: u32,
+        target_height: u32,
+    },
+}
+
+struct EncodeShared {
+    pending: Option<EncodeJob>,
+    active_dmabuf: u64,
+    active_busy: bool,
+    free_host: Vec<Vec<u8>>,
+    dmabuf_error: Option<String>,
+    closed: bool,
+    encoded_frames: u64,
+    dmabuf_frames: u64,
+    host_frames: u64,
+}
+
+/// Ensures `dmabuf_wait` / `wait_idle` can never deadlock if the encoder thread unwinds.
+struct EncodeExitGuard(Arc<(StdMutex<EncodeShared>, Condvar)>);
+
+impl Drop for EncodeExitGuard {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.0;
+        let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+        s.closed = true;
+        s.active_dmabuf = 0;
+        s.active_busy = false;
+        s.pending = None;
+        cv.notify_all();
+    }
+}
+
+/// Dedicated encoder thread decoupling VA-API / NVENC / x264 encodes from the emulator's
+/// step/present loop.
+///
+/// - CPU cores cycle a 3-slot reusable host pixel ring through a 1-deep latest-frame mailbox.
+/// - Ring-aware GPU cores (ABI 0.5) hand completed DMA-BUF slot ids via `submit_dmabuf_async` and
+///   only synchronize via `wait_dmabuf(id)` before overwriting or `wait_dmabuf(0)` before
+///   reallocating/closing buffers.
+/// - Legacy ABI 0.4 GPU cores fall back to `submit_dmabuf_sync`, which waits for completion before
+///   returning.
+struct EncodeWorker {
+    shared: Arc<(StdMutex<EncodeShared>, Condvar)>,
+    /// When `true` (CLI dump/benchmark mode), apply backpressure instead of dropping stale frames.
+    lossless: bool,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl EncodeWorker {
+    fn start(capture: Arc<AppCaptureHost>, lossless: bool) -> Self {
+        let shared = Arc::new((
+            StdMutex::new(EncodeShared {
+                pending: None,
+                active_dmabuf: 0,
+                active_busy: false,
+                free_host: Vec::with_capacity(HOST_RING_SLOTS),
+                dmabuf_error: None,
+                closed: false,
+                encoded_frames: 0,
+                dmabuf_frames: 0,
+                host_frames: 0,
+            }),
+            Condvar::new(),
+        ));
+        let worker_shared = Arc::clone(&shared);
+        let thread = thread::Builder::new()
+            .name("emuserver-encode".into())
+            .spawn(move || {
+                let _guard = EncodeExitGuard(Arc::clone(&worker_shared));
+                let mut previous_pixels = Vec::<u8>::new();
+                let mut last_host_dims = (0u32, 0u32);
+                let (lock, cv) = &*worker_shared;
+                loop {
+                    let job = {
+                        let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while s.pending.is_none() && !s.closed {
+                            s = cv.wait(s).unwrap_or_else(|e| e.into_inner());
+                        }
+                        let Some(job) = s.pending.take() else {
+                            break;
+                        };
+                        s.active_busy = true;
+                        s.active_dmabuf = match &job {
+                            EncodeJob::Dmabuf { id, .. } => *id,
+                            _ => 0,
+                        };
+                        cv.notify_all();
+                        job
+                    };
+
+                    match job {
+                        EncodeJob::Host {
+                            mut pixels,
+                            width,
+                            height,
+                            target_width,
+                            target_height,
+                        } => {
+                            let row = width as usize * 4;
+                            let damage = if last_host_dims == (width, height) {
+                                changed_rows(&previous_pixels, &pixels, row)
+                            } else {
+                                Damage::Area(1.0)
+                            };
+                            std::mem::swap(&mut previous_pixels, &mut pixels);
+                            last_host_dims = (width, height);
+                            let emitted = capture.push_host_scaled(
+                                &previous_pixels,
+                                row,
+                                width,
+                                height,
+                                target_width,
+                                target_height,
+                                true,
+                                damage,
+                            );
+                            let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            if emitted {
+                                s.encoded_frames += 1;
+                                s.host_frames += 1;
+                            }
+                            if s.free_host.len() < HOST_RING_SLOTS {
+                                s.free_host.push(pixels);
+                            }
+                            s.active_busy = false;
+                            cv.notify_all();
+                        }
+                        EncodeJob::RepeatHost {
+                            width,
+                            height,
+                            target_width,
+                            target_height,
+                        } => {
+                            if last_host_dims == (width, height) && !previous_pixels.is_empty() {
+                                capture.push_host_scaled(
+                                    &previous_pixels,
+                                    width as usize * 4,
+                                    width,
+                                    height,
+                                    target_width,
+                                    target_height,
+                                    true,
+                                    Damage::None,
+                                );
+                            }
+                            let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            s.active_busy = false;
+                            cv.notify_all();
+                        }
+                        EncodeJob::Dmabuf {
+                            desc,
+                            target_width,
+                            target_height,
+                            ..
+                        } => {
+                            let res = capture.push_dmabuf_scaled(
+                                &desc,
+                                target_width,
+                                target_height,
+                                Damage::Unknown,
+                            );
+                            let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            match res {
+                                Ok(emitted) => {
+                                    if emitted {
+                                        s.encoded_frames += 1;
+                                        s.dmabuf_frames += 1;
+                                    }
+                                }
+                                Err(err) => {
+                                    s.dmabuf_error = Some(err);
+                                }
+                            }
+                            s.active_dmabuf = 0;
+                            s.active_busy = false;
+                            cv.notify_all();
+                        }
+                    }
+                }
+            })
+            .expect("spawn emuserver-encode thread");
+        Self { shared, lossless, thread: Some(thread) }
+    }
+
+    fn take_host_buf(&self, bytes: usize) -> Vec<u8> {
+        let (lock, _) = &*self.shared;
+        let mut buf = lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .free_host
+            .pop()
+            .unwrap_or_default();
+        buf.resize(bytes, 0);
+        buf
+    }
+
+    fn recycle_job(s: &mut EncodeShared, old: EncodeJob) {
+        if let EncodeJob::Host { pixels, .. } = old
+            && s.free_host.len() < HOST_RING_SLOTS
+        {
+            s.free_host.push(pixels);
+        }
+    }
+
+    fn submit_host(
+        &self,
+        pixels: Vec<u8>,
+        width: u32,
+        height: u32,
+        target_width: u32,
+        target_height: u32,
+    ) {
+        let (lock, cv) = &*self.shared;
+        let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.lossless {
+            while !s.closed && s.pending.is_some() {
+                s = cv.wait(s).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        if let Some(old) = s.pending.replace(EncodeJob::Host {
+            pixels,
+            width,
+            height,
+            target_width,
+            target_height,
+        }) {
+            Self::recycle_job(&mut s, old);
+        }
+        cv.notify_all();
+    }
+
+    fn submit_repeat_host(&self, width: u32, height: u32, target_width: u32, target_height: u32) {
+        let (lock, cv) = &*self.shared;
+        let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if s.pending.is_none() && !s.closed {
+            s.pending = Some(EncodeJob::RepeatHost {
+                width,
+                height,
+                target_width,
+                target_height,
+            });
+            cv.notify_all();
+        }
+    }
+
+    fn submit_dmabuf_async(
+        &self,
+        id: u64,
+        desc: DmabufDesc,
+        target_width: u32,
+        target_height: u32,
+    ) -> Result<(), String> {
+        let (lock, cv) = &*self.shared;
+        let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(err) = s.dmabuf_error.take() {
+            return Err(err);
+        }
+        if s.closed {
+            return Err("encoder thread stopped".into());
+        }
+        if self.lossless {
+            while !s.closed && s.pending.is_some() {
+                s = cv.wait(s).unwrap_or_else(|e| e.into_inner());
+            }
+            if let Some(err) = s.dmabuf_error.take() {
+                return Err(err);
+            }
+        }
+        if let Some(old) = s.pending.replace(EncodeJob::Dmabuf {
+            id,
+            desc,
+            target_width,
+            target_height,
+        }) {
+            Self::recycle_job(&mut s, old);
+        }
+        cv.notify_all();
+        Ok(())
+    }
+
+    fn submit_dmabuf_sync(
+        &self,
+        desc: DmabufDesc,
+        target_width: u32,
+        target_height: u32,
+    ) -> Result<(), String> {
+        self.submit_dmabuf_async(LEGACY_SYNC_DMABUF_ID, desc, target_width, target_height)?;
+        self.wait_dmabuf(LEGACY_SYNC_DMABUF_ID);
+        let (lock, _) = &*self.shared;
+        let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(err) = s.dmabuf_error.take() {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn wait_dmabuf(&self, id: u64) {
+        let (lock, cv) = &*self.shared;
+        let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let in_use = |st: &EncodeShared| {
+            if id == 0 {
+                st.active_dmabuf != 0 || matches!(st.pending, Some(EncodeJob::Dmabuf { .. }))
+            } else {
+                st.active_dmabuf == id
+                    || matches!(st.pending, Some(EncodeJob::Dmabuf { id: pid, .. }) if pid == id)
+            }
+        };
+        while !s.closed && in_use(&s) {
+            s = cv.wait(s).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn wait_idle(&self) {
+        let (lock, cv) = &*self.shared;
+        let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !s.closed && (s.active_busy || s.pending.is_some()) {
+            s = cv.wait(s).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn counts(&self) -> (u64, u64, u64) {
+        let (lock, _) = &*self.shared;
+        let s = lock.lock().unwrap_or_else(|e| e.into_inner());
+        (s.encoded_frames, s.dmabuf_frames, s.host_frames)
+    }
+
+    fn finish(&mut self) {
+        {
+            let (lock, cv) = &*self.shared;
+            let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+            s.closed = true;
+            cv.notify_all();
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for EncodeWorker {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
 /// Bridge implementing [`ScreenHost`] so GPU cores deliver zero-copy DMA-BUFs straight into
-/// `AppCaptureHost::push_dmabuf_scaled` while CPU cores write directly into a reusable pixel
-/// buffer; either way the frame is encoded at the size [`forge_app::stream::size`] gives.
+/// `AppCaptureHost::push_dmabuf_scaled` (asynchronously on `emuserver-encode` for ring-capable
+/// cores) while CPU cores write into a reusable 3-slot pixel ring encoded off-thread; either way
+/// the frame is encoded at the size [`forge_app::stream::size`] gives.
 struct StreamScreenHost {
     capture: Arc<AppCaptureHost>,
+    encoder: EncodeWorker,
     use_cpu: bool,
     scale: Scale,
     /// The game's rectangle on the viewer's screen, once the viewer has reported it.
     view: Option<View>,
     cpu_pixels: Vec<u8>,
-    /// The CPU frame before this one, to tell selkies how much of the picture changed: a still
-    /// screen then costs no frames, and selkies refines it while it holds.
-    previous_pixels: Vec<u8>,
     last_cpu_size: Option<(u32, u32)>,
     /// The size of the last CPU picture that was pushed, which [`StreamScreenHost::repeat`] pushes again.
     kept: Option<(u32, u32)>,
     /// The frame the core drew last (after its own overscan crop) and the size it was encoded at.
     presented: Option<((u32, u32), Sizing)>,
     used_dmabuf: bool,
-    encoded_frames: u64,
-    dmabuf_frames: u64,
-    host_frames: u64,
 }
 
 impl StreamScreenHost {
-    fn new(capture: Arc<AppCaptureHost>, use_cpu: bool, scale: Scale) -> Self {
+    fn new(capture: Arc<AppCaptureHost>, use_cpu: bool, scale: Scale, lossless: bool) -> Self {
+        let encoder = EncodeWorker::start(Arc::clone(&capture), lossless);
         Self {
             capture,
+            encoder,
             use_cpu,
             scale,
             view: None,
             cpu_pixels: Vec::new(),
-            previous_pixels: Vec::new(),
             last_cpu_size: None,
             kept: None,
             presented: None,
             used_dmabuf: false,
-            encoded_frames: 0,
-            dmabuf_frames: 0,
-            host_frames: 0,
         }
     }
 
@@ -188,7 +550,7 @@ impl StreamScreenHost {
         self.presented = None;
     }
 
-    /// Encode CPU pixels if the core wrote into `map_pixels` during `present()`.
+    /// Hand CPU pixels to `emuserver-encode` if the core wrote into `map_pixels` during `present()`.
     fn flush_cpu(&mut self) {
         let Some((w, h)) = self.last_cpu_size else {
             return;
@@ -201,41 +563,32 @@ impl StreamScreenHost {
         }
         self.used_dmabuf = false;
         let sizing = stream::size((w, h), self.scale, self.view);
-        let damage = changed_rows(&self.previous_pixels, &self.cpu_pixels, w as usize * 4);
-        self.previous_pixels.clone_from(&self.cpu_pixels);
-        if self.capture.push_host_scaled(
-            &self.cpu_pixels,
-            w as usize * 4,
-            w,
-            h,
-            sizing.width,
-            sizing.height,
-            true,
-            damage,
-        ) {
-            self.encoded_frames += 1;
-            self.host_frames += 1;
-        }
+        let pixels = std::mem::take(&mut self.cpu_pixels);
+        self.encoder
+            .submit_host(pixels, w, h, sizing.width, sizing.height);
         self.presented = Some(((w, h), sizing));
         self.kept = Some((w, h));
     }
 
-    /// While the game is held: the last CPU picture again, as the same picture, so the encoder
-    /// still has a frame to make a key frame of for someone who joins. A picture that is no
-    /// different costs nothing otherwise.
+    /// While the game is held: re-encode the last CPU picture as unchanged, so the encoder still
+    /// has a frame to make a key frame of for someone who joins.
     fn repeat(&mut self) {
         let Some((w, h)) = self.kept.filter(|_| !self.used_dmabuf) else { return };
         let sizing = stream::size((w, h), self.scale, self.view);
-        self.capture.push_host_scaled(
-            &self.previous_pixels,
-            w as usize * 4,
-            w,
-            h,
-            sizing.width,
-            sizing.height,
-            true,
-            Damage::None,
-        );
+        self.encoder
+            .submit_repeat_host(w, h, sizing.width, sizing.height);
+    }
+
+    fn wait_idle(&self) {
+        self.encoder.wait_idle();
+    }
+
+    fn finish(&mut self) {
+        self.encoder.finish();
+    }
+
+    fn counts(&self) -> (u64, u64, u64) {
+        self.encoder.counts()
     }
 }
 
@@ -279,7 +632,11 @@ fn changed_rows(before: &[u8], now: &[u8], row: usize) -> Damage {
 impl ScreenHost for StreamScreenHost {
     fn map_pixels(&mut self, width: u32, height: u32) -> &mut [u8] {
         let bytes = width as usize * height as usize * 4;
-        self.cpu_pixels.resize(bytes, 0);
+        if self.cpu_pixels.is_empty() {
+            self.cpu_pixels = self.encoder.take_host_buf(bytes);
+        } else {
+            self.cpu_pixels.resize(bytes, 0);
+        }
         self.last_cpu_size = Some((width, height));
         &mut self.cpu_pixels[..]
     }
@@ -308,19 +665,42 @@ impl ScreenHost for StreamScreenHost {
             picture.stride,
         );
         let sizing = stream::size(picture.size, self.scale, self.view);
-        let emitted = self.capture.push_dmabuf_scaled(
-            &desc,
-            sizing.width,
-            sizing.height,
-            Damage::Unknown,
-        )?;
+        self.encoder
+            .submit_dmabuf_sync(desc, sizing.width, sizing.height)?;
         self.presented = Some((picture.size, sizing));
         self.used_dmabuf = true;
-        if emitted {
-            self.encoded_frames += 1;
-            self.dmabuf_frames += 1;
-        }
         Ok(())
+    }
+
+    fn accepts_dmabuf_ring(&self) -> bool {
+        self.accepts_dmabuf()
+    }
+
+    fn dmabuf_push(&mut self, id: u64, picture: DmabufPicture) -> Result<(), String> {
+        let desc = DmabufDesc::single_plane(
+            picture.size.0,
+            picture.size.1,
+            picture.drm_format,
+            picture.modifier,
+            picture.fd,
+            picture.offset as u32,
+            picture.stride,
+        );
+        let sizing = stream::size(picture.size, self.scale, self.view);
+        if id == 0 {
+            self.encoder
+                .submit_dmabuf_sync(desc, sizing.width, sizing.height)?;
+        } else {
+            self.encoder
+                .submit_dmabuf_async(id, desc, sizing.width, sizing.height)?;
+        }
+        self.presented = Some((picture.size, sizing));
+        self.used_dmabuf = true;
+        Ok(())
+    }
+
+    fn dmabuf_wait(&mut self, id: u64) {
+        self.encoder.wait_dmabuf(id);
     }
 }
 
@@ -608,7 +988,8 @@ pub fn run_session(
         m.look = Look::of(&session);
     }
 
-    let mut host = StreamScreenHost::new(Arc::clone(&capture), cfg.use_cpu, cfg.scale);
+    let lossless = cfg.max_frames.is_some() || cfg.dump_h264.is_some();
+    let mut host = StreamScreenHost::new(Arc::clone(&capture), cfg.use_cpu, cfg.scale, lossless);
     let mut bitrate = cfg.bitrate_kbps;
     let mut sent_kbps = 0u32;
     let mut mem_scratch = Vec::new();
@@ -653,6 +1034,9 @@ pub fn run_session(
                     session.plug(plugged, true);
                 }
                 SessionCommand::Control { call, reply } => {
+                    // Drain any in-flight async DMA-BUF reads before control RPCs that may
+                    // reconfigure, reset, or drop the core's Vulkan backend (e.g. `gpu` mode).
+                    host.dmabuf_wait(0);
                     let mut ctl = HeadlessControl {
                         session: &mut session,
                         paused: &mut paused,
@@ -709,6 +1093,7 @@ pub fn run_session(
                     let _ = reply.send(res);
                 }
                 SessionCommand::LoadStateFile { path, reply } => {
+                    host.dmabuf_wait(0);
                     let res = std::fs::read(&path)
                         .map_err(|e| format!("read state {}: {e}", path.display()))
                         .and_then(|bytes| {
@@ -775,6 +1160,9 @@ pub fn run_session(
                     last_shape = shape;
                     last_look.clone_from(&look);
                     let (w, h) = (sizing.width, sizing.height);
+                    if frames_presented == 1 && capture.stream_info().is_none() {
+                        host.wait_idle();
+                    }
                     display.set_size(w, h);
                     if let Some(cb) = &on_resize {
                         cb(w, h);
@@ -905,6 +1293,10 @@ pub fn run_session(
         }
     }
 
+    // Drain and join the encoder thread BEFORE closing the core session so no DMA-BUF fd
+    // remains in use when the core destroys its Vulkan buffers.
+    host.finish();
+
     // Flush battery/memcard saves cleanly before exit.
     if pace == Pace::Own {
         session.console().run(false);
@@ -940,11 +1332,12 @@ pub fn run_session(
         reason: "session closed".into(),
     });
     let _ = Path::new(&cfg.game_path);
+    let (frames_encoded, dmabuf_frames, host_frames) = host.counts();
     Ok(RunSummary {
         frames_presented,
-        frames_encoded: host.encoded_frames,
-        dmabuf_frames: host.dmabuf_frames,
-        host_frames: host.host_frames,
+        frames_encoded,
+        dmabuf_frames,
+        host_frames,
         last_size: last_presented.map_or((0, 0), |(_, s)| (s.width, s.height)),
         encoder,
         elapsed: started.elapsed(),
