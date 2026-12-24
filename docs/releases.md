@@ -24,6 +24,7 @@ CGNAT breakout helpers for Cloudflare Tunnel and Tailscale.
 - **Persistent core caches:** ephemeral streaming sessions now persist core shader and JIT caches under
   `/config/cache/<emulator>/`.
 - **Trusted proxy IP detection:** added `CF-Connecting-IP` fallback when behind Cloudflare Tunnel.
+- **Fixed NVIDIA Vulkan ICD in Docker:** installed `libxext6` in the container image so NVIDIA's `libGLX_nvidia.so.0` Vulkan ICD loads cleanly under `--runtime=nvidia` instead of falling back to CPU `llvmpipe`.
 
 ## 0.1.3
 

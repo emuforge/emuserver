@@ -122,6 +122,7 @@ RUN \
     libegl1 \
     libgbm1 \
     libvulkan1 \
+    libxext6 \
     mesa-va-drivers \
     mesa-vulkan-drivers && \
   apt-get clean && \
