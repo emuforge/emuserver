@@ -3,7 +3,8 @@
 copies the link to play from the invite card, a guest with no profile on the server comes in by it and
 chooses a name, the host drags a controller onto the guest, names them the speaker, mutes them, looks at
 their own tile's buttons and has the whole screen, the guest writes in the chat, and the host changes the
-game from the games menu while the guest keeps their controllers.
+game from the games menu while the guest keeps their controllers. Then a phone comes in, whose touch
+controls have to lie over the game, and the host ends the room: the link says so from then on.
 
     tools/coop-check.py --roms FOLDER --cores FOLDER [--shots FOLDER]
 
@@ -152,7 +153,46 @@ def main():
             wait(host, "and the host's", "window.__emuserver.streamed()?.frames > 30", 30)
             assert guest.evaluate(f"window.__emuserver.room().seats[{free}]") == guest_id, "the guest keeps the controller"
             shot(guest, "guest-next-game.png")
+            # A phone in the room: its touch controls are over the game and not over the bar.
+            phone = browser.new_context(viewport={"width": 915, "height": 412}, has_touch=True, is_mobile=True).new_page()
+            phone.add_init_script("navigator.getGamepads = () => []")
+            phone.errors = []
+            phone.on("pageerror", lambda e: phone.errors.append(str(e)))
+            phone.goto(link)
+            wait(phone, "a phone comes in and sees the game", "window.__emuserver.streamed()?.picture", 30)
+            wait(phone, "the phone is asked a name", bar_has("NameJoin"))
+            phone.keyboard.press("Enter")
+            wait(phone, "its touch controls have the game's place and size, above the bar", """(() => {
+                const [game, touch] = ["game-canvas", "touch-canvas"].map((id) => document.getElementById(id));
+                const [a, b] = [game, touch].map((c) => c.getBoundingClientRect());
+                return !touch.classList.contains("hidden") && a.height < innerHeight - 50
+                    && ["left", "top", "width", "height"].every((k) => Math.abs(a[k] - b[k]) < 1)
+                    && game.width === touch.width && game.height === touch.height;
+            })()""")
+            shot(phone, "phone-touch.png")
             assert not host.errors and not guest.errors, host.errors + guest.errors
+            # The host ends the room: those in it are told, and so is whoever opens the link later.
+            ended = "!document.getElementById('ended-overlay').classList.contains('hidden')"
+            room = host.evaluate("window.__emuserver.room().id")
+            host.evaluate(f"fetch('/api/rooms/{room}', {{ method: 'DELETE' }})")
+            wait(guest, "the guest is told that the room ended", ended)
+            late = browser.new_context(viewport={"width": 1280, "height": 800}).new_page()
+            late.errors = []
+            late.on("pageerror", lambda e: late.errors.append(str(e)))
+            late.goto(link)
+            wait(late, "a guest who comes too late is told", ended + """ &&
+                document.getElementById('ended-reason').textContent.includes('This room has ended')""")
+            shot(late, "late-guest.png")
+            member = stream_check.open_page(browser, url, root)
+            # The server's refusal of the socket is a line in the console, and no failure of the page.
+            member.goto("about:blank")
+            member.goto(link)
+            wait(member, "someone signed in who comes too late is told, over their library",
+                 """(t => !t.classList.contains('hidden') && t.textContent.includes('This room has ended'))(
+                     document.getElementById('game-toast'))""")
+            shot(member, "late-member.png")
+            assert not any("call stack" in e for e in member.errors), member.errors
+            assert not phone.errors and not late.errors, phone.errors + late.errors
             print("ok   nothing failed on either page")
             browser.close()
     finally:

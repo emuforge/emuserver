@@ -223,11 +223,11 @@ function syncClock() {
   if (ui) ui.ef_set_clock(performance.now(), BigInt(Math.floor(Date.now() / 1000)));
 }
 
-function toast(text) {
+function toast(text, ms = 2200) {
   gameToast.textContent = text;
   gameToast.classList.remove("hidden");
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => gameToast.classList.add("hidden"), 2200);
+  toastTimer = setTimeout(() => gameToast.classList.add("hidden"), ms);
 }
 
 // Every address is from the page's own, which may be in a folder of a site. A worker wants it whole.
@@ -1767,11 +1767,11 @@ function drawBar() {
   takeBar();
 }
 
-// The game is fitted above the room's bar.
+// The game and its touch controls are fitted above the room's bar.
 function setBarInset(css) {
   if (css === barInset) return;
   barInset = css;
-  gameCanvas.style.height = css ? `calc(100% - ${css}px)` : "";
+  for (const canvas of [gameCanvas, touchCanvas]) canvas.style.height = css ? `calc(100% - ${css}px)` : "";
 }
 
 function barSay(words) {
@@ -2668,7 +2668,6 @@ function openGameOfRoom(req) {
 function joinRoom(roomId, invite = null, title = "Room") {
   const req = { game_id: "", title, system: "", emulator_id: "" };
   openGameOfRoom(req);
-  stopLoading = () => exitGame("");
   setLoading({
     title,
     system: "",
@@ -2723,6 +2722,8 @@ async function sayDevices() {
   drawBar();
 }
 
+const NO_ROOM = "This room has ended, or the invite link is no longer valid.";
+
 function openRoom(id, { req, invite = null, stream = null, wants = null, asks = false }) {
   const url = new URL(`api/rooms/${encodeURIComponent(id)}/ws`, document.baseURI);
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
@@ -2747,13 +2748,11 @@ function openRoom(id, { req, invite = null, stream = null, wants = null, asks = 
     ui?.ef_room_left();
     if (room.asks) {
       tellRooms({ said: "The room is not there any more, or the connection was lost" });
+    } else if (!room.ticket && signedIn) {
+      exitGame("");
+      toast(NO_ROOM, 6000);
     } else if (activeGame || !signedIn) {
-      const reason = room.ticket
-        ? "You left the room"
-        : signedIn
-          ? "Could not join the room"
-          : "The room is not there, or the link does not let you in";
-      exitGame(reason);
+      exitGame(room.ticket ? "You left the room" : NO_ROOM);
     }
   };
 }
@@ -2835,7 +2834,6 @@ function roomHeard(room, text) {
   }
   if (msg.type === "chat") (room.chat ||= []).push(msg.text);
   if (msg.type === "waiting") {
-    stopLoading = () => exitGame("");
     setLoading({
       title: room.req?.title || "Room",
       system: "",
@@ -2845,7 +2843,6 @@ function roomHeard(room, text) {
       detail: "Press Cancel or close to leave",
     });
   } else if (msg.type === "welcome") {
-    stopLoading = null;
     room.ticket = msg.ticket;
     room.isHost = Boolean(msg.links);
     room.generation = msg.room.game.generation;

@@ -1,5 +1,14 @@
 # Releases
 
+## 0.1.5
+
+### Fixed
+
+- **Touch controls in a co-op room:** in the browser, the buttons and sticks are drawn where they are pressed, above
+  the room's bar. They were stretched over the whole height of the page.
+- **An invite link to a room that has ended:** the page says that the room has ended or the link is no longer valid,
+  in place of loading without end.
+
 ## 0.1.4
 
 Pipelined hardware streaming, PlayStation 2 (`ps2emu`) integration, pre-launch native core settings, and built-in

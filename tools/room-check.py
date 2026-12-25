@@ -112,7 +112,12 @@ async def media_frames(url, room, ticket, seconds=1.0, codecs=None):
 async def check(http_url, root):
     host_http = Http(http_url, root)
     url = http_url.replace("http://", "ws://")
-    games = [g for g in host_http.call("GET", "/api/games") if g.get("game")]
+    # The server is still identifying them when it starts to answer.
+    for _ in range(100):
+        games = [g for g in host_http.call("GET", "/api/games") if g.get("game")]
+        if len(games) >= 2:
+            break
+        await asyncio.sleep(0.1)
     assert len(games) >= 2, "two games are needed"
     opened = host_http.call("POST", "/api/rooms", {"game_id": games[0]["id"]})
     room = opened["room"]
