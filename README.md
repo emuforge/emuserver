@@ -63,7 +63,7 @@ of its own in there. The games are only read, and `:ro` makes sure of it.
 ### Streaming games from the server
 
 **Stream** runs a game on the server and sends its picture and sound, for what a device cannot run itself
-(Xbox and N64 on a phone). It is [Selkies](https://selkies.io/), built in: the server's GPU draws and encodes
+(Xbox, PlayStation 2, Dreamcast, GameCube, Switch 2, and N64 on a phone or browser). It is [Selkies](https://selkies.io/), built in: the server's GPU draws and encodes
 each frame without a copy, and every stream setting follows your screen by itself
 ([how](docs/streaming.md)). Give the container the GPU for it:
 

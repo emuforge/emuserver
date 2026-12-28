@@ -19,7 +19,11 @@ These are some of the names that are known, and spaces, dashes and capitals do n
 | Master System, Game Gear | `mastersystem`, `sms`, `gamegear` | `.sms` `.gg` |
 | SG-1000, SC-3000 | `sg1000` | `.sg` `.sc` |
 | PlayStation | `psx`, `ps1` | discs, `.exe` |
+| PlayStation 2 | `ps2` | `.iso`, `.cue`, `.chd`, `.elf` |
+| Dreamcast | `dc`, `dreamcast` | `.gdi`, `.cdi`, `.chd`, `.cue`, `.iso`, `.elf`, `.bin` |
+| GameCube | `gc`, `gamecube` | `.rvz`, `.wia`, `.iso`, `.gcm`, `.ciso`, `.gcz`, `.dol`, `.elf` |
 | Xbox | `xbox` | `.iso` `.cci` `.xiso` `.xbe` |
+| Switch 2 | `nx2`, `switch2` | `.nx` `.nup` |
 | PC Engine, with CDs | `pcengine`, `tg16`, `pcenginecd` | `.pce` `.sgx`, discs |
 | Neo Geo, with CDs | `neogeo`, `neogeocd` | `.neo`, MAME's ZIPs, discs |
 | Neo Geo Pocket | `ngp`, `ngpc` | `.ngp` `.ngc` |

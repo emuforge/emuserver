@@ -18,10 +18,11 @@ A browser that has a core asks for another one only when there is a newer one, s
 | Folder in `/config` | What | For |
 |---|---|---|
 | `web-cores` | WebAssembly | Browsers: this is what plays there. |
-| `cores` | Native ones, of consoles with discs and of the arcade | The server: they say which game a disc or an arcade set is. |
+| `cores` | Native ones, of consoles with discs, arcade, and server-streamed systems | The server: they identify discs/arcade sets and run streamed sessions (`emuserver-session`). |
 
-The server plays no games itself. It asks the native core, as only that knows how its console tells one disc from another.
-The app has native cores of its own, and gets them the same way.
+The server runs native cores both to identify disc/arcade games and to stream games (including N64, Xbox, PlayStation 2,
+Dreamcast, GameCube, and Switch 2) through `emuserver-session`. The app has native cores of its own, and gets them the
+same way.
 
 ## Without the internet
 

@@ -21,9 +21,10 @@ server behind it. Then [install it](install.md).
 
 **Playing**
 
-- 20 of emuforge's emulators in the browser, with nothing to install, and the N64 and the Xbox streamed to it. All 22 run
-  in the app.
-- **Stream** a game from the server, for what a device cannot run: Xbox and N64 on a phone. The server's GPU draws
+- 20 of emuforge's emulators in the browser, with nothing to install, and 6 3D consoles (N64, Xbox, PlayStation 2,
+  Dreamcast, GameCube, and Switch 2) streamed from the server. All 26 run natively in the app.
+- **Stream** a game from the server, for what a device cannot run: Xbox, PlayStation 2, Dreamcast, GameCube, Switch 2,
+  and N64 on a phone or browser. The server's GPU draws
   and encodes it without a copy, and every setting sets itself to your screen ([how](streaming.md)). Streaming is
   [Selkies](https://selkies.io/).
 - **Play together:** up to four in one game, in browsers and in the app, with webcams, voices and a chat. A friend needs

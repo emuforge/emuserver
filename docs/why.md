@@ -7,7 +7,7 @@ the emulator. emuforge makes every one of them itself:
   the server        your folders, people, saves, emulators          emuserver
   the interface     library, menus, settings, sync                  frontend
   the shared parts  pictures, sound, input, discs, savestates       forge
-  the emulators     22 consoles and the arcade, in Rust             nesemu, ps1emu, xbemu, ...
+  the emulators     25 consoles and the arcade, in Rust             nesemu, ps1emu, ps2emu, dcemu, gcemu, xbemu, nx2emu, ...
 ```
 
 So what one layer needs of another is put where it belongs, once, and all of them have it. These are some examples.
@@ -26,7 +26,8 @@ The page's screens are the app's, from the same source. A theme, a menu or a fix
 
 An emuforge emulator is one core in Rust, and that core is built for Linux, Windows, macOS, Android, iOS and WebAssembly. A
 browser is one of the places that a release is built for, on the same day as the others. There is no port that is months
-behind. N64 and Xbox are not there yet, and play in the app.
+behind. The 6 heavier 3D consoles (N64, Xbox, PlayStation 2, Dreamcast, GameCube, and Switch 2) stream from the server
+to browsers and run natively in the app.
 
 Performance is a top priority, as many people play on small computers. What makes a core faster makes it faster in a
 browser too.
