@@ -17,8 +17,8 @@ curl -k -H "Authorization: Bearer $KEY" https://yourhost:8443/api/games
 
 | Method | Path | Auth | Notes |
 |---|---|---|---|
-| `GET` | `/api/me` | public | Returns active session authentication, profile ID/name, and `is_admin`. |
-| `POST` | `/api/auth/login` | public | Accepts `efr_...`, `efk_...`, or `efk_...@host`; sets `HttpOnly; SameSite=Strict` cookie. |
+| `GET` | `/api/me` | public | Returns active session authentication, profile ID/name, `is_admin`, `role`, `capabilities`, and `permissions`. |
+| `POST` | `/api/auth/login` | public | Accepts server key (`efr_...`) or access key (`efk_...`, `efk_...@host`); sets `HttpOnly; SameSite=Strict` cookie and returns `role` + `permissions`. Refuses `allow_web: false` keys with `403`. |
 | `POST` | `/api/auth/logout` | public | Ends the browser's session. `logout_url` is where a sign-in from elsewhere ends. |
 | `GET` | `/api/auth/config` | public | The ways in that the server offers. |
 | `GET` | `/api/auth/oidc/login`, `/api/auth/oidc/callback` | public | The way to an OpenID Connect provider, and back ([signing in](signin.md)). |
@@ -41,7 +41,7 @@ curl -k -H "Authorization: Bearer $KEY" https://yourhost:8443/api/games
 | `GET/DELETE` | `/api/saves/{id}` | auth | A save's bytes; or deletes it. |
 | `POST` | `/api/saves/{id}/use` | auth | Every device plays on with this save. |
 | `POST` | `/api/library/rescan` | admin | Re-scans read-only folders and computes `frontend::identify` hashes. |
-| `GET` | `/api/server/info` | auth | Live server overview, public URL and active profile. An admin also has the folders, the profiles, the keys and the scraper's status. |
+| `GET` | `/api/server/info` | auth | Live server overview, public URL, active profile, `role`, `permissions`, `kids_passkey_configured`, and `kids_games`. An admin also has the folders, the profiles, the keys and the scraper's status. |
 | `GET/POST` | `/api/server/profiles` | auth/admin | Lists the profiles (only their own for who is no admin), or makes one. |
 | `POST` | `/api/server/profiles/switch` | admin | Switches active browser session profile. |
 | `DELETE` | `/api/server/profiles/{id}` | admin | Deletes a profile, its keys and sign-ins, and ends its games. `admin` and one's own stay. |
@@ -49,19 +49,26 @@ curl -k -H "Authorization: Bearer $KEY" https://yourhost:8443/api/games
 | `GET/PUT` | `/api/server/signin` | root | The [sign-in settings](signin.md#every-setting) and logins, and how this request arrived; or changes those that an admin may write. |
 | `POST` | `/api/server/signin/test` | root | `{"mode":"oidc"}` asks the provider what it publishes, `{"mode":"proxy"}` checks the proxy anew. |
 | `POST/DELETE` | `/api/server/folders` | admin | Adds/removes read-only ROM folders and rescans. |
-| `POST` | `/api/server/keys` | root | Mints scoped/expiring `efk_...` key and returns `pairing_string` + `browser_url`. |
-| `DELETE` | `/api/server/keys/{id}` | root | Revokes an application key. |
+| `GET` | `/api/server/keys` | admin | Lists active access keys with `role` and `permissions`. |
+| `POST` | `/api/server/keys` | root | Mints a scoped/expiring `efk_...` access key (`role`, `client`, `allow_web`, `allow_app`, `allow_stream`, `allow_download`, `allow_multiplayer`, `allowed_systems`, `kiosk`, `kids`) and returns `pairing_string` + `browser_url`. |
+| `PATCH` | `/api/server/keys/{id}` | root | Updates an active key's label, role, permissions, allowed systems, kiosk policy, or expiry in place and cuts stale connections. |
+| `DELETE` | `/api/server/keys/{id}` | root | Revokes an access key. |
+| `GET` | `/api/kids/config` | auth | Returns `passkey_configured`, `kids_mode_enforced`, `can_manage`, and the `games` key list. |
+| `PUT` | `/api/kids/passkey` | admin | Sets or clears (`null`/empty) the server-side kids mode exit passkey. |
+| `POST` | `/api/kids/passkey/verify` | auth | Verifies a candidate passkey (`200` with `valid: true`, or `403` with `valid: false`; rate-limited). |
+| `GET/POST/PUT/DELETE` | `/api/kids/games` | auth/admin | Lists the kids catalog (`games` and `keys`), or (admin) adds, bulk-replaces, or removes a title from the kids list. |
 | `GET/PUT` | `/api/settings` | auth | Per-profile persisted `settings.txt`. |
 | `GET/PUT` | `/api/files` | auth | A person's small files that the app keeps on a disk and a page keeps here: profiles of the cores, controls and layouts, by their names. `PUT` takes those that changed, with `null` for one that is gone. |
 | `GET/PUT` | `/api/hotkeys` | auth | Per-profile persisted `hotkeys.txt` (shared with `Settings -> Controllers -> Hotkeys & Combos` and live in-game tracker). |
 | `GET` | `/api/art/{*key}` | auth | Serves cached artwork with `ETag`, `304`, and `Cache-Control`. |
 
 "Auth" says who may ask: everybody (`public`), who is signed in (`auth`), an admin (`admin`), or an admin who came in
-with the root key or an account, and not with a device's key (`root`). `401` is for somebody whom the server does not
-know, and `403` for one who may not. `server/tests/people.rs` asks every route as each of them.
+with the server key or an account, and not with a device's key (`root`). `401` is for somebody whom the server does not
+know, and `403` for one who may not. `server/tests/people.rs` asks every route as each of them, and
+`server/tests/access.rs` tests every role, channel, system, kiosk, and kids boundary.
 
 What changes something, and every WebSocket, is refused with `403` when a page of another site asks for it with the
-browser's cookie. After five wrong root keys in a minute, an address gets `429` with `Retry-After`.
+browser's cookie. After five wrong server keys in a minute, an address gets `429` with `Retry-After`.
 
 A socket that is open ends when the way in that opened it does: a key that is revoked, a browser that signs out, a login
 that is switched off.
@@ -104,6 +111,7 @@ A room is around a streamed game, and has [a bar](coop.md#the-bar). `{id}` is th
 |---|---|
 | `hello` | This connection's number, to ask the metadata worker with. |
 | `library` | There is a new list of games: get `/api/games`. |
+| `kids` | The kids catalog or passkey settings changed: refresh `/api/kids/config` and `/api/games`. |
 | `rooms` | This person's list of live rooms, as `/api/rooms` gives it: when the connection starts, and each time that it is another one. |
 | `meta` | Something came in about a game: its texts, a picture, or how far a scan is. |
 
