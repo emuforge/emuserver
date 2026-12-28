@@ -14,11 +14,116 @@ const mangoHud = new MangoHud(document.getElementById("mango-hud"));
 const loginOverlay = document.getElementById("login-overlay");
 const loginForm = document.getElementById("login-form");
 const keyInput = document.getElementById("key-input");
+const loginSubmit = document.getElementById("login-submit");
+const loginStatus = document.getElementById("login-status");
+const loginStatusText = document.getElementById("login-status-text");
 const loginError = document.getElementById("login-error");
 const loginWait = document.getElementById("login-wait");
 const oidcSignIn = document.getElementById("oidc-signin");
 const keySignIn = document.getElementById("key-signin");
 const loginAgain = document.getElementById("login-again");
+const keyModalOverlay = document.getElementById("key-modal-overlay");
+const keyModalForm = document.getElementById("key-modal-form");
+const keyModalCancel = document.getElementById("km-cancel");
+const kmName = document.getElementById("km-name");
+const kmRole = document.getElementById("km-role");
+const kmClient = document.getElementById("km-client");
+const kmStream = document.getElementById("km-stream");
+const kmDownload = document.getElementById("km-download");
+const kmMultiplayer = document.getElementById("km-multiplayer");
+const kmSystems = document.getElementById("km-systems");
+const kmKioskBox = document.getElementById("km-kiosk-box");
+const kmKioskTier = document.getElementById("km-kiosk-tier");
+const kmKioskStates = document.getElementById("km-kiosk-states");
+const kmKioskSettings = document.getElementById("km-kiosk-settings");
+const kmKioskGames = document.getElementById("km-kiosk-games");
+const kmExpires = document.getElementById("km-expires");
+
+function setLoginBusy(busy, text = "Signing in...") {
+  if (loginStatusText) loginStatusText.textContent = text;
+  if (loginStatus) loginStatus.classList.toggle("hidden", !busy);
+  if (loginSubmit) loginSubmit.disabled = busy;
+  if (keyInput) keyInput.disabled = busy;
+}
+
+function askCreateKey(defaults = {}) {
+  return new Promise((resolve) => {
+    if (!keyModalOverlay || !keyModalForm) {
+      resolve(null);
+      return;
+    }
+    kmName.value = defaults.name || "";
+    kmRole.value = defaults.role || "user";
+    kmClient.value = defaults.client || "any";
+    kmStream.checked = defaults.allow_stream !== false;
+    kmDownload.checked = defaults.allow_download !== false;
+    kmMultiplayer.checked = defaults.allow_multiplayer !== false;
+    kmSystems.value = Array.isArray(defaults.allowed_systems) ? defaults.allowed_systems.join(", ") : "";
+    kmKioskTier.value = defaults.kiosk?.tier || "curated";
+    kmKioskStates.checked = Boolean(defaults.kiosk?.allow_save_states);
+    kmKioskSettings.checked = Boolean(defaults.kiosk?.allow_settings);
+    kmKioskGames.value = Array.isArray(defaults.kiosk?.allowed_games) ? defaults.kiosk.allowed_games.join(", ") : "";
+    kmExpires.value = defaults.expires_days ? String(defaults.expires_days) : "";
+    const syncRoleUi = () => {
+      kmKioskBox.classList.toggle("hidden", kmRole.value !== "kiosk");
+    };
+    syncRoleUi();
+    keyModalOverlay.classList.remove("hidden");
+    kmName.focus();
+    const finish = (val) => {
+      keyModalOverlay.classList.add("hidden");
+      keyModalForm.removeEventListener("submit", onSubmit);
+      keyModalCancel.removeEventListener("click", onCancel);
+      kmRole.removeEventListener("change", syncRoleUi);
+      window.removeEventListener("keydown", onKey);
+      resolve(val);
+    };
+    const onSubmit = (ev) => {
+      ev.preventDefault();
+      const role = kmRole.value;
+      const client = kmClient.value;
+      const rawSystems = kmSystems.value
+        .split(",")
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean);
+      const exp = kmExpires.value && Number(kmExpires.value) > 0 ? Math.round(Number(kmExpires.value)) : null;
+      const payload = {
+        name: kmName.value.trim() || "Client Key",
+        role,
+        client,
+        allow_web: client !== "app",
+        allow_app: client !== "web",
+        allow_stream: kmStream.checked,
+        allow_download: kmDownload.checked,
+        allow_multiplayer: kmMultiplayer.checked,
+        allowed_systems: rawSystems.length > 0 ? rawSystems : null,
+        expires_days: exp,
+      };
+      if (role === "kiosk") {
+        const games = kmKioskGames.value
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean);
+        payload.kiosk = {
+          tier: kmKioskTier.value,
+          allowed_games: games,
+          allow_save_states: kmKioskStates.checked,
+          allow_settings: kmKioskSettings.checked,
+          auto_launch: kmKioskTier.value === "single_game",
+        };
+      }
+      finish(payload);
+    };
+    const onCancel = () => finish(null);
+    const onKey = (ev) => {
+      if (ev.key === "Escape") finish(null);
+    };
+    keyModalForm.addEventListener("submit", onSubmit);
+    keyModalCancel.addEventListener("click", onCancel);
+    kmRole.addEventListener("change", syncRoleUi);
+    window.addEventListener("keydown", onKey);
+  });
+}
 const endedOverlay = document.getElementById("ended-overlay");
 const endedReason = document.getElementById("ended-reason");
 const endedSignIn = document.getElementById("ended-signin");
@@ -706,6 +811,10 @@ function connectEvents() {
   events.addEventListener("saves", () => {
     if (activeGame) refreshSlots().catch(() => {});
   });
+  events.addEventListener("kids", () => {
+    refreshServerInfo();
+    refreshLibrary().catch(() => {});
+  });
   events.onerror = () => {
     tellRooms({ line: "lost" });
     // The browser connects again by itself, unless the server refused.
@@ -791,33 +900,94 @@ async function dispatchFrontAction(raw) {
     });
     await refreshLibrary();
   } else if (msg.action === "server_create_key") {
-    const name = await askText(
-      "Create Pairing Key",
-      "Label for the device you want to sign in (a QR code will be shown once).",
-      "Steam Deck / Phone",
-      "Device name",
-    );
-    if (name === null) return;
-    const expRaw = await askText(
-      "Key Expiry (Optional)",
-      "Days until this key expires. Leave blank for no expiration.",
-      "",
-      "e.g. 30",
-    );
-    if (expRaw === null) return;
-    const expires_days = expRaw && Number(expRaw) > 0 ? Math.round(Number(expRaw)) : null;
+    let payload;
+    if (msg.role || msg.permissions || msg.kiosk || msg.kids || msg.client) {
+      payload = {
+        name: (msg.name || "Client Key").trim() || "Client Key",
+        profile_id: msg.profile_id || undefined,
+        client: msg.client || undefined,
+        expires_days: msg.expires_days || null,
+        role: msg.role || undefined,
+        allow_web: msg.allow_web,
+        allow_app: msg.allow_app,
+        allow_stream: msg.allow_stream,
+        allow_download: msg.allow_download,
+        allow_multiplayer: msg.allow_multiplayer,
+        allowed_systems: msg.allowed_systems,
+        kiosk: msg.kiosk,
+        kids: msg.kids,
+        permissions: msg.permissions,
+      };
+    } else {
+      payload = await askCreateKey({ name: msg.name || "" });
+      if (!payload) return;
+      if (msg.profile_id) payload.profile_id = msg.profile_id;
+    }
     const res = await apiJson("api/server/keys", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name: name.trim() || "Client Key", expires_days }),
+      body: JSON.stringify(payload),
     });
     lastCreatedKey = res.key;
     lastCreatedQr = res.pairing_string || res.key;
     lastCreatedBrowserUrl = res.browser_url || `${window.location.origin}/#key=${res.key}`;
-    lastCreatedKeyName = res.info?.name || name.trim() || "Client Key";
+    lastCreatedKeyName = res.info?.name || payload.name || "Client Key";
     lastCreatedKeyProfile = res.info?.profile || "Admin";
     await refreshServerInfo();
     if (navigator.clipboard) navigator.clipboard.writeText(lastCreatedQr).catch(() => {});
+  } else if (msg.action === "server_kids_add_game") {
+    await apiJson("api/kids/games", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        key: msg.key || undefined,
+        game_id: msg.game_id || undefined,
+        system: msg.system || undefined,
+        title: msg.title || undefined,
+        profile_id: msg.profile_id || undefined,
+      }),
+    });
+    await refreshServerInfo();
+    toast("Added to kids");
+  } else if (msg.action === "server_kids_remove_game") {
+    await apiJson("api/kids/games", {
+      method: "DELETE",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        key: msg.key || undefined,
+        game_id: msg.game_id || undefined,
+        profile_id: msg.profile_id || undefined,
+      }),
+    });
+    await refreshServerInfo();
+    toast("Removed from kids");
+  } else if (msg.action === "server_kids_set_passkey") {
+    let passkey = msg.passkey;
+    if (passkey === undefined) {
+      const entered = await askText(
+        "Kids Mode Passkey",
+        "Enter a passkey to protect exiting Kids Mode (leave blank to clear).",
+        "",
+        "Passkey or PIN",
+      );
+      if (entered === null) return;
+      passkey = entered.trim() || null;
+    }
+    await apiJson("api/kids/passkey", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ passkey, current_passkey: msg.current_passkey }),
+    });
+    await refreshServerInfo();
+    toast(passkey ? "Kids passkey saved" : "Kids passkey cleared");
+  } else if (msg.action === "server_kids_verify_passkey") {
+    const res = await fetch("api/kids/passkey/verify", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ passkey: msg.passkey || "" }),
+    });
+    if (!res.ok) toast("Incorrect kids passkey");
   } else if (msg.action === "server_dismiss_key") {
     lastCreatedKey = null;
     lastCreatedQr = null;
@@ -922,7 +1092,7 @@ async function dispatchFrontAction(raw) {
     await apiJson(`api/server/keys/${encodeURIComponent(msg.id)}`, { method: "DELETE" });
     await refreshServerInfo();
   } else if (msg.action === "server_refresh_signin") {
-    await refreshSignin().catch(() => toast("Sign in with the root key or your account to see this"));
+    await refreshSignin().catch(() => toast("Sign in with the server key or your account to see this"));
   } else if (msg.action === "server_edit_signin") {
     const setting = (await refreshSignin()).settings[msg.key];
     if (!setting) return;
@@ -3270,22 +3440,34 @@ async function bootFrontend(guest = false) {
 loginForm.addEventListener("submit", async (e) => {
   e.preventDefault();
   loginError.textContent = "";
+  const entered = keyInput.value.trim();
+  if (!entered) {
+    loginError.textContent = "Enter a server key or access key.";
+    return;
+  }
+  setLoginBusy(true, "Signing in...");
   try {
     const res = await fetch("api/auth/login", {
       method: "POST",
       credentials: "same-origin",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ key: keyInput.value.trim() }),
+      body: JSON.stringify({ key: entered }),
     });
     if (!res.ok) {
       const said = await res.json().catch(() => ({}));
       loginError.textContent =
-        res.status === 429 ? "Too many wrong keys. Wait a minute." : said.message || "This key does not sign in here.";
+        res.status === 429
+          ? "Too many wrong keys. Wait a minute."
+          : said.message || said.error || "This key does not sign in here.";
+      setLoginBusy(false);
       return;
     }
     keyInput.value = "";
+    setLoginBusy(true, "Loading library...");
     await bootFrontend();
+    setLoginBusy(false);
   } catch (err) {
+    setLoginBusy(false);
     loginError.textContent = String(err.message || err);
   }
 });
@@ -3335,7 +3517,7 @@ window.__emuserver = {
       signinError = SIGNIN_ERRORS[linked.get("signin-error")] || "The sign-in did not work. Try again.";
       history.replaceState(null, "", window.location.pathname + window.location.search);
     }
-    if (window.location.hash === "#root") {
+    if (window.location.hash === "#root" || window.location.hash === "#server-key") {
       rootAsked = true;
       history.replaceState(null, "", window.location.pathname + window.location.search);
     }
@@ -3346,6 +3528,7 @@ window.__emuserver = {
       if (m) {
         const key = decodeURIComponent(m[1]).trim();
         history.replaceState(null, "", window.location.pathname + window.location.search);
+        setLoginBusy(true, "Signing in with access key...");
         const loginRes = await fetch("api/auth/login", {
           method: "POST",
           credentials: "same-origin",
@@ -3353,10 +3536,14 @@ window.__emuserver = {
           body: JSON.stringify({ key }),
         });
         if (loginRes.ok) {
+          setLoginBusy(true, "Loading library...");
           await bootFrontend();
+          setLoginBusy(false);
           return;
         }
-        loginError.textContent = "Pairing key is invalid or expired.";
+        const said = await loginRes.json().catch(() => ({}));
+        setLoginBusy(false);
+        loginError.textContent = said.message || said.error || "Access key is invalid or expired.";
       }
     }
     const me = await fetch("api/me", { credentials: "same-origin" }).then((r) => r.json());

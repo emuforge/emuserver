@@ -233,6 +233,41 @@
       cursor: pointer;
     }
     .login-card button:hover { background: #4c88ff; }
+    .login-card button:disabled { opacity: 0.65; cursor: progress; }
+    .login-status {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-top: 12px;
+      font-size: 13px;
+      color: #9ec0ff;
+    }
+    .login-spinner {
+      width: 16px;
+      height: 16px;
+      border: 2px solid rgba(158, 192, 255, 0.25);
+      border-top-color: #6ea3ff;
+      border-radius: 50%;
+      animation: ef-spin 0.8s linear infinite;
+      flex: 0 0 auto;
+    }
+    @keyframes ef-spin { to { transform: rotate(360deg); } }
+    .key-modal-grid { display: grid; gap: 10px; }
+    .key-modal-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .key-modal-card label { display: block; font-size: 12px; color: #96a2b8; margin-bottom: 4px; }
+    .key-modal-card select {
+      width: 100%;
+      padding: 9px 11px;
+      border-radius: 10px;
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      background: #0e121a;
+      color: #f3f6fb;
+      font-size: 13px;
+      outline: none;
+    }
+    .key-modal-checks { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 4px; }
+    .key-modal-checks label { display: inline-flex; align-items: center; gap: 6px; margin: 0; color: #d6deeb; font-size: 13px; cursor: pointer; }
+    .key-modal-checks input[type="checkbox"] { width: auto; padding: 0; margin: 0; }
     #login-error { margin-top: 10px; font-size: 13px; color: #ff7a7a; min-height: 18px; }
     /* A guest whose room is over: over everything, as the page has nothing else for them. */
     #ended-overlay { z-index: 70; }
@@ -271,9 +306,13 @@
       <p id="login-wait" class="hidden"></p>
       <button type="button" id="oidc-signin" class="hidden">Sign in</button>
       <div id="key-signin">
-        <p id="key-intro">Enter your root key (<code>efr_...</code>) or a device pairing key (<code>efk_...</code> / <code>efk_...@host</code>).</p>
-        <input id="key-input" type="password" placeholder="efr_... or efk_..." autocomplete="current-password" autofocus>
-        <button type="submit">Sign in</button>
+        <p id="key-intro">Enter your server key (<code>efr_...</code>) or an access key (<code>efk_...</code> / <code>efk_...@host</code>).</p>
+        <input id="key-input" type="password" placeholder="Server key (efr_...) or access key (efk_...)" autocomplete="current-password" autofocus>
+        <button type="submit" id="login-submit">Sign in</button>
+      </div>
+      <div id="login-status" class="login-status hidden" role="status" aria-live="polite">
+        <span class="login-spinner" aria-hidden="true"></span>
+        <span id="login-status-text">Signing in...</span>
       </div>
       <button type="button" id="login-again" class="quiet hidden">Sign out</button>
       <div id="login-error"></div>
@@ -298,6 +337,78 @@
       <div style="display:flex;gap:10px;margin-top:14px;">
         <button type="button" id="prompt-cancel" style="margin-top:0;background:#202736;color:#d6deeb;">Cancel</button>
         <button type="submit" id="prompt-ok" style="margin-top:0;">OK</button>
+      </div>
+    </form>
+  </div>
+
+  <div id="key-modal-overlay" class="hidden" style="position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:rgba(8,11,17,0.78);z-index:62;">
+    <form class="login-card key-modal-card" id="key-modal-form" style="width:min(480px,94vw);max-height:90vh;overflow-y:auto;">
+      <h1 style="font-size:19px;">Create Access Key</h1>
+      <p style="margin-bottom:14px;">Configure permissions for this app or web access key (shown once).</p>
+      <div class="key-modal-grid">
+        <div>
+          <label for="km-name">Key label</label>
+          <input id="km-name" type="text" placeholder="Steam Deck / Kids Tablet" autocomplete="off">
+        </div>
+        <div class="key-modal-row">
+          <div>
+            <label for="km-role">Role</label>
+            <select id="km-role">
+              <option value="user">User</option>
+              <option value="kids">Kids</option>
+              <option value="kiosk">Kiosk</option>
+              <option value="admin">Admin</option>
+            </select>
+          </div>
+          <div>
+            <label for="km-client">Client target</label>
+            <select id="km-client">
+              <option value="any">App and Web</option>
+              <option value="app">App only</option>
+              <option value="web">Web only</option>
+            </select>
+          </div>
+        </div>
+        <div class="key-modal-checks">
+          <label><input id="km-stream" type="checkbox" checked> Allow streaming</label>
+          <label><input id="km-download" type="checkbox" checked> Allow downloads</label>
+          <label><input id="km-multiplayer" type="checkbox" checked> Allow multiplayer</label>
+        </div>
+        <div>
+          <label for="km-systems">Allowed systems (comma-separated folder IDs, blank = all)</label>
+          <input id="km-systems" type="text" placeholder="nes, snes, gba" autocomplete="off">
+        </div>
+        <div id="km-kiosk-box" class="hidden key-modal-grid">
+          <div class="key-modal-row">
+            <div>
+              <label for="km-kiosk-tier">Kiosk tier</label>
+              <select id="km-kiosk-tier">
+                <option value="curated">Curated list</option>
+                <option value="single_game">Single game</option>
+                <option value="systems">Allowed systems</option>
+                <option value="full">Full library</option>
+              </select>
+            </div>
+            <div style="display:flex;align-items:flex-end;padding-bottom:6px;">
+              <div class="key-modal-checks">
+                <label><input id="km-kiosk-states" type="checkbox"> Save states</label>
+                <label><input id="km-kiosk-settings" type="checkbox"> Settings</label>
+              </div>
+            </div>
+          </div>
+          <div>
+            <label for="km-kiosk-games">Allowed games (IDs or system:title, comma-separated)</label>
+            <input id="km-kiosk-games" type="text" placeholder="nes:super mario bros" autocomplete="off">
+          </div>
+        </div>
+        <div>
+          <label for="km-expires">Expiry in days (optional, blank = never)</label>
+          <input id="km-expires" type="number" min="1" placeholder="e.g. 30" autocomplete="off">
+        </div>
+      </div>
+      <div style="display:flex;gap:10px;margin-top:16px;">
+        <button type="button" id="km-cancel" class="quiet" style="margin-top:0;">Cancel</button>
+        <button type="submit" id="km-create" style="margin-top:0;">Create Key</button>
       </div>
     </form>
   </div>
