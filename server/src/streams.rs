@@ -32,7 +32,23 @@ fn may_attach(summary: &StreamSummary, profile_id: &str, is_admin: bool) -> bool
 }
 
 /// Systems that default to server-side streaming in the browser (no WASM build or heavy 3D).
-pub const DEFAULT_STREAM_SYSTEMS: &[&str] = &["xbox", "n64", "ps2"];
+pub const DEFAULT_STREAM_SYSTEMS: &[&str] = &["xbox", "n64", "ps2", "dc", "gc", "nx2"];
+
+/// Systems whose saves live exclusively on console memory cards (`cards/port{1,2}.sav`),
+/// matching `frontend::server_saves`.
+pub fn is_memcard_only_system(folder: &str) -> bool {
+    matches!(folder, "psx" | "ps2" | "dc" | "gc")
+}
+
+/// Systems that attach memory card slots (`cards/port{1,2}.sav`) to streaming sessions.
+pub fn uses_memcards(folder: &str) -> bool {
+    matches!(folder, "psx" | "ps2" | "dc" | "gc" | "n64")
+}
+
+/// Systems that use cartridge/console battery RAM (`battery_in.sav` / `battery_out.sav`).
+pub fn has_battery_save(folder: &str) -> bool {
+    !matches!(folder, "psx" | "ps2" | "dc" | "gc" | "xbox" | "nx2")
+}
 
 /// Public summary of a running stream session.
 #[derive(Clone, Debug, Serialize)]
@@ -72,13 +88,24 @@ pub struct StagedCard {
     pub initial: Option<Vec<u8>>,
 }
 
-/// Staged Xbox title HDD folders (`hdd/Partition1/{UDATA,TDATA}/<title_id>`).
+/// Staged directory-backed saves for a streaming session (`hdd/Partition1/{UDATA,TDATA}/<id>` on
+/// Xbox, or `saves/` on Switch 2).
 #[derive(Clone)]
-pub struct StagedFiles {
-    /// 8-hex-digit title ID (for example `4d530002`).
-    pub title_id: String,
-    /// Existing ustar `tar` archive from SQLite to extract into `<session_dir>/hdd/Partition1/`.
-    pub initial: Option<Vec<u8>>,
+pub enum StagedFiles {
+    /// Xbox title HDD folders (`hdd/Partition1/{UDATA,TDATA}/<title_id>`).
+    XboxTitle {
+        /// 8-hex-digit title ID (for example `4d530002`).
+        title_id: String,
+        /// Existing ustar `tar` archive from SQLite to extract into `<session_dir>/hdd/Partition1/`.
+        initial: Option<Vec<u8>>,
+    },
+    /// Directory tree under `<session_dir>/<subdir>` (for example `saves` for `nx2emu`).
+    Directory {
+        /// Relative subdirectory name inside `<session_dir>`.
+        subdir: String,
+        /// Existing ustar `tar` archive from SQLite to extract into `<session_dir>/<subdir>/`.
+        initial: Option<Vec<u8>>,
+    },
 }
 
 struct CardTrack {
@@ -88,8 +115,13 @@ struct CardTrack {
     last_meta: Option<(u64, SystemTime)>,
 }
 
+enum FilesKind {
+    XboxTitle(String),
+    Directory(String),
+}
+
 struct FilesTrack {
-    title_id: String,
+    kind: FilesKind,
     last_sha: Option<String>,
 }
 
@@ -144,15 +176,27 @@ impl SessionSaves {
             });
         }
 
-        let files = initial_files.map(|staged| {
-            let mut last_sha = None;
-            if let Some(bytes) = staged.initial.as_deref().filter(|b| !b.is_empty()) {
-                let root = session_dir.join("hdd/Partition1");
-                if unpack_title_folders(&root, &staged.title_id, bytes).is_ok() {
-                    last_sha = Some(sha256_hex(bytes));
+        let files = initial_files.map(|staged| match staged {
+            StagedFiles::XboxTitle { title_id, initial } => {
+                let mut last_sha = None;
+                if let Some(bytes) = initial.as_deref().filter(|b| !b.is_empty()) {
+                    let root = session_dir.join("hdd/Partition1");
+                    if unpack_title_folders(&root, title_id, bytes).is_ok() {
+                        last_sha = Some(sha256_hex(bytes));
+                    }
                 }
+                FilesTrack { kind: FilesKind::XboxTitle(title_id.clone()), last_sha }
             }
-            FilesTrack { title_id: staged.title_id.clone(), last_sha }
+            StagedFiles::Directory { subdir, initial } => {
+                let mut last_sha = None;
+                if let Some(bytes) = initial.as_deref().filter(|b| !b.is_empty()) {
+                    let root = session_dir.join(subdir);
+                    if unpack_dir_files(&root, bytes).is_ok() {
+                        last_sha = Some(sha256_hex(bytes));
+                    }
+                }
+                FilesTrack { kind: FilesKind::Directory(subdir.clone()), last_sha }
+            }
         });
 
         Self {
@@ -216,8 +260,17 @@ impl SessionSaves {
         }
 
         if let Some(files) = &mut self.files {
-            let root = self.session_dir.join("hdd/Partition1");
-            if let Ok(Some(bytes)) = pack_title_folders(&root, &files.title_id)
+            let packed = match &files.kind {
+                FilesKind::XboxTitle(title_id) => {
+                    let root = self.session_dir.join("hdd/Partition1");
+                    pack_title_folders(&root, title_id)
+                }
+                FilesKind::Directory(subdir) => {
+                    let root = self.session_dir.join(subdir);
+                    pack_dir_files(&root)
+                }
+            };
+            if let Ok(Some(bytes)) = packed
                 && !bytes.is_empty()
             {
                 let sha = sha256_hex(&bytes);
@@ -372,12 +425,13 @@ impl Streams {
         std::fs::create_dir_all(&session_dir)
             .map_err(|e| format!("create session dir: {e}"))?;
 
-        // Persist core shader/JIT caches (such as n64emu's `shaders/` and `hot/`) across
-        // ephemeral streaming sessions so games do not recompile pipelines on every launch.
+        // Persist core shader/JIT/program caches (such as n64emu's `shaders/` and `hot/`, and
+        // nx2emu's `programs/`) across ephemeral streaming sessions so games do not recompile
+        // pipelines on every launch.
         #[cfg(unix)]
         {
             let cache_dir = self.data_dir.join("cache").join(&params.emulator_id);
-            for sub in ["shaders", "hot"] {
+            for sub in ["shaders", "hot", "programs"] {
                 let target = cache_dir.join(sub);
                 if std::fs::create_dir_all(&target).is_ok() {
                     let _ = std::os::unix::fs::symlink(&target, session_dir.join(sub));
@@ -453,7 +507,7 @@ impl Streams {
             cmd.arg("--rate-control").arg(mapped);
         }
         if let Some(raw) = ss_str("stream_bitrate") {
-            match forge_app::stream::chosen_kbps(&raw) {
+            match forge_app::stream::chosen_kbps(raw) {
                 Some(kbps) => cmd.arg("--bitrate").arg(kbps.to_string()),
                 None => cmd.arg("--bitrate").arg("auto"),
             };
@@ -889,10 +943,11 @@ pub fn list_available_native_cores(data_dir: &Path) -> Vec<String> {
 /// Probes and caches `emuforge_hello` JSON metadata for every available native core on disk.
 ///
 /// Used by `/api/streams/capabilities` so pre-launch Core Settings in the browser UI expose
-/// native-only cores (`n64emu`, `xbemu`, `ps2emu`) and native-only Vulkan settings on dual
-/// WASM+native cores (`ps1emu`).
+/// native-only cores (`n64emu`, `xbemu`, `ps2emu`, `dcemu`, `gcemu`, `nx2emu`) and native-only
+/// Vulkan settings on dual WASM+native cores (`ps1emu`).
 pub fn native_core_hellos(data_dir: &Path) -> BTreeMap<String, Value> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (u64, u128, Value)>>> = OnceLock::new();
+    type HelloCache = Mutex<HashMap<PathBuf, (u64, u128, Value)>>;
+    static CACHE: OnceLock<HelloCache> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let mut out = BTreeMap::new();
     for entry in frontend::cores::CATALOG {
@@ -1180,6 +1235,48 @@ fn walk_title_dir(
     Ok(())
 }
 
+/// Packs all files inside `root` into a deterministic ustar `tar` archive.
+fn pack_dir_files(root: &Path) -> io::Result<Option<Vec<u8>>> {
+    if !root.is_dir() {
+        return Ok(None);
+    }
+    let mut files = Vec::new();
+    walk_title_dir(root, Path::new(""), &mut files)?;
+    if files.is_empty() {
+        return Ok(None);
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut all = Vec::new();
+    for (tar_path, disk_path, at) in files {
+        tar_put(&mut all, &tar_path, at, &std::fs::read(&disk_path)?)?;
+    }
+    all.resize(all.len() + 1024, 0);
+    Ok(Some(all))
+}
+
+/// Extracts a ustar `tar` archive safely into `root`, rejecting absolute or traversal paths.
+fn unpack_dir_files(root: &Path, bytes: &[u8]) -> io::Result<()> {
+    for (path, at, data) in tar_read(bytes)? {
+        let rel = Path::new(&path);
+        let safe = !path.is_empty()
+            && !rel.is_absolute()
+            && rel
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)));
+        if !safe {
+            return Err(io::Error::other("save archive contains an unsafe path"));
+        }
+        let dest = root.join(rel);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&dest, data)?;
+        let when = UNIX_EPOCH + Duration::from_secs(at.max(0) as u64);
+        let _ = std::fs::File::options().write(true).open(&dest).and_then(|f| f.set_modified(when));
+    }
+    Ok(())
+}
+
 /// Extracts a ustar `tar` archive of `UDATA/<title_id>` and `TDATA/<title_id>` into `root`.
 fn unpack_title_folders(root: &Path, title_id: &str, bytes: &[u8]) -> io::Result<()> {
     let prefixes = [format!("UDATA/{title_id}/"), format!("TDATA/{title_id}/")];
@@ -1370,7 +1467,7 @@ mod tests {
             "stream-2".into(),
             None,
             &[],
-            Some(&StagedFiles { title_id: "4d530002".into(), initial: None }),
+            Some(&StagedFiles::XboxTitle { title_id: "4d530002".into(), initial: None }),
         );
         let udata_file = xb_dir.path().join("hdd/Partition1/UDATA/4d530002/0001/save.bin");
         std::fs::create_dir_all(udata_file.parent().unwrap()).unwrap();
@@ -1395,11 +1492,91 @@ mod tests {
             "stream-3".into(),
             None,
             &[],
-            Some(&StagedFiles { title_id: "4d530002".into(), initial: Some(archive) }),
+            Some(&StagedFiles::XboxTitle { title_id: "4d530002".into(), initial: Some(archive) }),
         );
         assert_eq!(
             std::fs::read(xb_dir2.path().join("hdd/Partition1/UDATA/4d530002/0001/save.bin")).unwrap(),
             b"halo-save"
         );
+
+        // Directory-backed saves (nx2emu `saves/`) round-trip cleanly via ustar tar.
+        let nx_dir = tempfile::tempdir().expect("nx tempdir");
+        let nx_saved: SavedLog = Arc::new(Mutex::new(Vec::new()));
+        let nx_sink = Arc::clone(&nx_saved);
+        let nx_cb: SaveCallback = Arc::new(move |_p, game, kind, _e, _s, bytes| {
+            nx_sink.lock().unwrap().push((game.to_owned(), kind, bytes.to_vec()));
+        });
+        let mut nx_tracker = SessionSaves::stage(
+            nx_dir.path().to_path_buf(),
+            nx_dir.path().join("battery_out.sav"),
+            "p1".into(),
+            "nx2-0100000000010000".into(),
+            "nx2emu".into(),
+            "stream-4".into(),
+            None,
+            &[],
+            Some(&StagedFiles::Directory { subdir: "saves".into(), initial: None }),
+        );
+        let nx_file = nx_dir.path().join("saves/0100000000010000/slot0.dat");
+        std::fs::create_dir_all(nx_file.parent().unwrap()).unwrap();
+        std::fs::write(&nx_file, b"nx2-save-data").unwrap();
+        nx_tracker.persist(&nx_cb, true);
+        let nx_archive = {
+            let list = nx_saved.lock().unwrap();
+            assert_eq!(list.len(), 1);
+            assert_eq!(list[0].0, "nx2-0100000000010000");
+            assert_eq!(list[0].1, "files");
+            list[0].2.clone()
+        };
+        let nx_dir2 = tempfile::tempdir().expect("nx tempdir 2");
+        let _nx_tracker2 = SessionSaves::stage(
+            nx_dir2.path().to_path_buf(),
+            nx_dir2.path().join("battery_out.sav"),
+            "p1".into(),
+            "nx2-0100000000010000".into(),
+            "nx2emu".into(),
+            "stream-5".into(),
+            None,
+            &[],
+            Some(&StagedFiles::Directory { subdir: "saves".into(), initial: Some(nx_archive) }),
+        );
+        assert_eq!(
+            std::fs::read(nx_dir2.path().join("saves/0100000000010000/slot0.dat")).unwrap(),
+            b"nx2-save-data"
+        );
+    }
+
+    #[test]
+    fn default_stream_systems_match_all_non_browser_frontend_emulators() {
+        for entry in frontend::cores::CATALOG {
+            let expected_stream = !frontend::cores::plays_in_browsers(entry.emulator_id);
+            assert_eq!(
+                DEFAULT_STREAM_SYSTEMS.contains(&entry.folder),
+                expected_stream,
+                "mismatch for {} ({})",
+                entry.folder,
+                entry.emulator_id
+            );
+        }
+        for folder in ["psx", "ps2", "dc", "gc"] {
+            assert!(is_memcard_only_system(folder));
+            assert!(uses_memcards(folder));
+            assert!(!has_battery_save(folder));
+        }
+        assert!(!is_memcard_only_system("n64"));
+        assert!(uses_memcards("n64"));
+        assert!(has_battery_save("n64"));
+        assert!(!has_battery_save("xbox"));
+        assert!(!has_battery_save("nx2"));
+        assert!(has_battery_save("nes"));
+    }
+
+    #[test]
+    fn unpack_dir_files_rejects_traversal_paths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut bad = Vec::new();
+        tar_put(&mut bad, "../escape.bin", 0, b"nope").unwrap();
+        bad.resize(bad.len() + 1024, 0);
+        assert!(unpack_dir_files(dir.path(), &bad).is_err());
     }
 }

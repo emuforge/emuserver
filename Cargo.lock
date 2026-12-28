@@ -31,7 +31,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if",
- "getrandom 0.3.4",
  "getrandom 0.4.4",
  "once_cell",
  "serde",
@@ -127,6 +126,12 @@ name = "as-raw-xcb-connection"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "175571dd1d178ced59193a6fc02dde1b972eb0bc56c892cde9beeceac5bf0f6b"
+
+[[package]]
+name = "ash"
+version = "0.38.0+1.3.281"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0bb44936d800fea8f016d7f2311c6a4f97aebd5dc86f09906139ec848cf3a46f"
 
 [[package]]
 name = "atomic-waker"
@@ -678,7 +683,7 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
 name = "emuserver"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "axum",
  "axum-server",
@@ -714,7 +719,7 @@ dependencies = [
 
 [[package]]
 name = "emuserver-web"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "forge-app",
  "forge-stream",
@@ -891,6 +896,7 @@ dependencies = [
  "block2 0.6.2",
  "cpal",
  "forge-disc",
+ "forge-gpu-picture",
  "forge-menu",
  "forge-pulse",
  "forge-state",
@@ -902,6 +908,7 @@ dependencies = [
  "jiff",
  "jni 0.21.1",
  "jpeg-encoder",
+ "libc",
  "log",
  "ndk",
  "objc2 0.6.5",
@@ -910,6 +917,7 @@ dependencies = [
  "objc2-core-graphics",
  "objc2-foundation 0.3.2",
  "objc2-game-controller",
+ "objc2-io-surface",
  "objc2-metal 0.3.2",
  "objc2-quartz-core 0.3.2",
  "objc2-ui-kit 0.3.2",
@@ -943,6 +951,13 @@ dependencies = [
  "crc32fast",
  "forge-zip",
  "miniz_oxide 0.9.1",
+]
+
+[[package]]
+name = "forge-gpu-picture"
+version = "0.1.0"
+dependencies = [
+ "ash",
 ]
 
 [[package]]
@@ -2284,6 +2299,7 @@ dependencies = [
  "block2 0.6.2",
  "objc2 0.6.5",
  "objc2-foundation 0.3.2",
+ "objc2-io-surface",
 ]
 
 [[package]]
@@ -3267,7 +3283,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.4",
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",

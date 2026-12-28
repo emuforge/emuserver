@@ -819,7 +819,8 @@ impl SaveQuery {
         let list = state.shelf.list();
         let entry = list.file(file).ok_or_else(|| not_found("game not found"))?;
         let on_card =
-            matches!(frontend::SYSTEMS[entry.system].folder, "psx" | "ps2") && kind == "battery";
+            streams::is_memcard_only_system(frontend::SYSTEMS[entry.system].folder)
+                && kind == "battery";
         if kind == "memcard" || on_card {
             return Ok(("memcard", shelf::card_key(entry, self.slot.unwrap_or(1).clamp(1, 8))));
         }
@@ -1943,12 +1944,12 @@ async fn start_stream(
             saves::in_use(&db, &host.profile_id, save_key, kind)
                 .and_then(|s| saves::bytes(&db, &state.saves_dir, &host.profile_id, s.id))
         };
-        let battery = if matches!(sys.folder, "psx" | "ps2" | "xbox") {
-            None
-        } else {
+        let battery = if streams::has_battery_save(sys.folder) {
             read_in_use(&key, "battery")
+        } else {
+            None
         };
-        let cards = if matches!(sys.folder, "psx" | "ps2" | "n64") {
+        let cards = if streams::uses_memcards(sys.folder) {
             [1u32, 2]
                 .into_iter()
                 .map(|slot| {
@@ -1963,10 +1964,15 @@ async fn start_stream(
         let files = if sys.folder == "xbox" {
             key.strip_prefix("xbox-")
                 .filter(|id| id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit()))
-                .map(|title_id| streams::StagedFiles {
+                .map(|title_id| streams::StagedFiles::XboxTitle {
                     title_id: title_id.to_owned(),
                     initial: read_in_use(&key, "files"),
                 })
+        } else if sys.folder == "nx2" {
+            Some(streams::StagedFiles::Directory {
+                subdir: "saves".into(),
+                initial: read_in_use(&key, "files"),
+            })
         } else {
             None
         };

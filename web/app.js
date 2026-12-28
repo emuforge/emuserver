@@ -174,7 +174,7 @@ let coresById = new Map();
 let wasmCoresById = new Map();
 let gamesById = new Map();
 let lastPadSig = "";
-let streamCaps = { streaming_available: false, native_cores: [], native_core_hellos: {}, default_stream_systems: ["xbox", "n64", "ps2"], gpu_available: false };
+let streamCaps = { streaming_available: false, native_cores: [], native_core_hellos: {}, default_stream_systems: ["xbox", "n64", "ps2", "dc", "gc", "nx2"], gpu_available: false };
 let activeStream = null;
 
 const BTN = {
@@ -2525,7 +2525,7 @@ async function uploadSave(gameId, kind, bytes, note = "auto") {
 
 // The systems with discs. What a disc's core reads is fetched as it is needed (`FileReader`); a disc in
 // a ZIP can only be unpacked from its start, so that is fetched whole.
-const DISC_SYSTEMS = new Set(["psx", "ps2", "md", "pcengine", "neogeo"]);
+const DISC_SYSTEMS = new Set(["psx", "ps2", "dc", "gc", "md", "pcengine", "neogeo"]);
 const isStreamed = (game) => DISC_SYSTEMS.has(game?.system) && /\.(chd|cue|iso|m3u)$/i.test(game.file);
 
 // What the worker opens a game from: its files, with where they are read, or its bytes.
@@ -2608,7 +2608,7 @@ function shouldStreamGame(req) {
   if (req.mode === "stream" || req.mode === "multi") return true;
   if (req.mode === "local") return !wasmCoresById.has(req.emulator_id);
   const hasWasm = wasmCoresById.has(req.emulator_id);
-  const defaultStream = new Set(streamCaps.default_stream_systems || ["xbox", "n64", "ps2"]);
+  const defaultStream = new Set(streamCaps.default_stream_systems || ["xbox", "n64", "ps2", "dc", "gc", "nx2"]);
   return !hasWasm || defaultStream.has(req.system);
 }
 
