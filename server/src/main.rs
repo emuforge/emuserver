@@ -127,6 +127,59 @@ fn check_game_access(
     Ok(entry)
 }
 
+fn save_key_allowed(
+    state: &AppState,
+    ident: &auth::AuthIdentity,
+    save_key: &str,
+    kids_keys: &std::collections::HashSet<String>,
+) -> bool {
+    let system = save_key.split('-').next().unwrap_or_default();
+    if !ident.permissions.allows_system(system) {
+        return false;
+    }
+    if !matches!(ident.role, access::Role::Kids | access::Role::Kiosk) {
+        return true;
+    }
+    let list = state.shelf.list();
+    if save_key.contains("-card") {
+        return list.games.iter().any(|(id, entry)| {
+            frontend::SYSTEMS[entry.system].folder == system
+                && ident.permissions.check_game(id, entry, kids_keys).is_ok()
+        });
+    }
+    list.games.iter().any(|(id, entry)| {
+        shelf::save_key(id, entry) == save_key
+            && ident.permissions.check_game(id, entry, kids_keys).is_ok()
+    })
+}
+
+fn check_save_id_access(
+    state: &AppState,
+    ident: &auth::AuthIdentity,
+    save_id: i64,
+) -> Result<(), Response> {
+    let meta = saves::meta(&state.db(), &ident.profile_id, save_id);
+    let Some((game_key, kind)) = meta else {
+        return Ok(());
+    };
+    if kind == "state" && !ident.permissions.can_use_save_states() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "save states disabled for this key" })),
+        )
+            .into_response());
+    }
+    let kids_keys = kids_keys_for(state, ident);
+    if !save_key_allowed(state, ident, &game_key, &kids_keys) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "save not permitted for this key" })),
+        )
+            .into_response());
+    }
+    Ok(())
+}
+
 fn rooms_for(state: &AppState, who: &auth::AuthIdentity) -> Vec<rooms::Listed> {
     let mut rooms = state.rooms.seen_by(who);
     if who.permissions.allowed_systems.is_none()
@@ -954,15 +1007,20 @@ async fn api_all_saves(State(state): State<Arc<AppState>>, headers: HeaderMap) -
         Err(e) => return failed(e),
     };
     let list = state.shelf.list();
+    let kids_keys = kids_keys_for(&state, &ident);
+    let allow_states = ident.permissions.can_use_save_states();
     let games: std::collections::HashMap<String, (&String, &Entry)> =
         list.games.iter().map(|(id, entry)| (shelf::save_key(id, entry), (id, entry))).collect();
     let mut found: Vec<SavedGame> = all
         .into_iter()
-        .filter(|(key, _)| {
-            let system = key.split('-').next().unwrap_or_default();
-            ident.permissions.allows_system(system)
-        })
-        .map(|(key, saves)| {
+        .filter(|(key, _)| save_key_allowed(&state, &ident, key, &kids_keys))
+        .filter_map(|(key, mut saves)| {
+            if !allow_states {
+                saves.retain(|s| s.kind != "state");
+            }
+            if saves.is_empty() {
+                return None;
+            }
             let system = key.split('-').next().unwrap_or_default().to_owned();
             let label = frontend::system(&system).map_or("", |at| frontend::SYSTEMS[at].label);
             let card = key.split_once("-card").and_then(|(_, slot)| slot.parse::<u32>().ok());
@@ -978,7 +1036,7 @@ async fn api_all_saves(State(state): State<Arc<AppState>>, headers: HeaderMap) -
                 let of = |e: &Entry| frontend::SYSTEMS[e.system].folder == system;
                 list.games.iter().find(|(_, e)| of(e)).map(|(id, _)| id.clone())
             });
-            SavedGame { file, system, name, saves }
+            Some(SavedGame { file, system, name, saves })
         })
         .collect();
     found.sort_by_key(|game| std::cmp::Reverse(game.saves.iter().map(|s| s.at).max()));
@@ -1005,10 +1063,16 @@ async fn api_list_saves(
     let games = state.shelf.list();
     let cards = games.file(&id).map(|entry| [1, 2].map(|slot| shelf::card_key(entry, slot)));
     let db = state.db();
+    let allow_states = ident.permissions.can_use_save_states();
     let mut all = Vec::new();
     for key in std::iter::once(key).chain(cards.into_iter().flatten()) {
         match saves::list(&db, &ident.profile_id, &key) {
-            Ok(list) => all.extend(list),
+            Ok(mut list) => {
+                if !allow_states {
+                    list.retain(|s| s.kind != "state");
+                }
+                all.extend(list);
+            }
             Err(e) => return failed(e),
         }
     }
@@ -1034,6 +1098,13 @@ async fn api_save_latest(
         Ok(found) => found,
         Err(resp) => return resp,
     };
+    if kind == "state" && !ident.permissions.can_use_save_states() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "save states disabled for this key" })),
+        )
+            .into_response();
+    }
     let db = state.db();
     let Some((save, bytes)) = saves::in_use(&db, &ident.profile_id, &key, kind).and_then(|save| {
         let bytes = saves::bytes(&db, &state.saves_dir, &ident.profile_id, save.id)?;
@@ -1073,6 +1144,9 @@ async fn api_save_version(
         Ok(i) => i,
         Err(resp) => return resp,
     };
+    if let Err(resp) = check_save_id_access(&state, &ident, id) {
+        return resp;
+    }
     let found = saves::bytes(&state.db(), &state.saves_dir, &ident.profile_id, id);
     let Some(bytes) = found else { return not_found("there is no such save") };
     let mut resp = (StatusCode::OK, bytes).into_response();
@@ -1155,6 +1229,9 @@ async fn api_save_picture(
         Ok(i) => i,
         Err(resp) => return resp,
     };
+    if let Err(resp) = check_save_id_access(&state, &ident, id) {
+        return resp;
+    }
     let Some(picture) = saves::picture(&state.db(), &state.saves_dir, &ident.profile_id, id) else {
         return not_found("it has no picture");
     };
@@ -1184,6 +1261,9 @@ async fn api_give_save_picture(
         Ok(i) => i,
         Err(resp) => return resp,
     };
+    if let Err(resp) = check_save_id_access(&state, &ident, id) {
+        return resp;
+    }
     if body.len() > MOST_PICTURE || picture_kind(&body).is_none() {
         let error = serde_json::json!({ "error": "this is no picture that is taken" });
         return (StatusCode::BAD_REQUEST, Json(error)).into_response();
@@ -1208,6 +1288,9 @@ async fn api_use_save(
         Ok(i) => i,
         Err(resp) => return resp,
     };
+    if let Err(resp) = check_save_id_access(&state, &ident, id) {
+        return resp;
+    }
     if saves::take_into_use(&state.db(), &ident.profile_id, id) {
         Json(serde_json::json!({ "ok": true })).into_response()
     } else {
@@ -1570,12 +1653,14 @@ async fn api_server_create_key(
         let (perms, explicit_role) = build_key_permissions(&req, &client, prof_is_admin);
         admin::create_key_with_permissions(
             &db,
-            &req.name,
-            &target_profile,
-            &client,
-            req.expires_days,
-            perms,
-            explicit_role,
+            admin::NewKey {
+                name: &req.name,
+                profile_id: &target_profile,
+                client: &client,
+                expires_days: req.expires_days,
+                permissions: perms,
+                explicit_role,
+            },
             now_secs(),
         )
     };
@@ -1665,6 +1750,31 @@ async fn api_server_patch_key(
         Err(resp) => return resp,
     };
     let now = now_secs();
+    let wants_kiosk = req.kiosk.is_some() || req.kiosk_tier.is_some() || req.allowed_games.is_some();
+    let wants_kids = req.kids.is_some();
+    if wants_kiosk && wants_kids {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "cannot combine kiosk and kids policies on one key" })),
+        )
+            .into_response();
+    }
+    if let Some(explicit) = req.role {
+        if wants_kiosk && explicit != access::Role::Kiosk {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "kiosk policy requires role 'kiosk'" })),
+            )
+                .into_response();
+        }
+        if wants_kids && explicit != access::Role::Kids {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "kids policy requires role 'kids'" })),
+            )
+                .into_response();
+        }
+    }
     let updated = {
         let db = state.db();
         let Some(existing) = admin::get_key(&db, &id, now) else {
@@ -1672,12 +1782,15 @@ async fn api_server_patch_key(
         };
         let pin_role = req.role.is_some()
             || req.permissions.is_some()
-            || req.kiosk.is_some()
-            || req.kiosk_tier.is_some()
-            || req.kids.is_some();
+            || wants_kiosk
+            || wants_kids;
         let mut perms = req.permissions.unwrap_or(existing.permissions);
         if let Some(role) = req.role {
             perms.role = role;
+        } else if wants_kiosk {
+            perms.role = access::Role::Kiosk;
+        } else if wants_kids {
+            perms.role = access::Role::Kids;
         }
         if let Some(v) = req.allow_web {
             perms.allow_web = v;
@@ -1718,11 +1831,13 @@ async fn api_server_patch_key(
         admin::update_key(
             &db,
             &id,
-            req.name.as_deref(),
-            req.client.as_deref(),
-            expires_at,
-            perms,
-            pin_role,
+            admin::KeyUpdate {
+                name: req.name.as_deref(),
+                client: req.client.as_deref(),
+                expires_at,
+                permissions: perms,
+                pin_role,
+            },
             now,
         )
     };
@@ -2380,7 +2495,28 @@ async fn api_list_streams(State(state): State<Arc<AppState>>, headers: HeaderMap
         Ok(i) => i,
         Err(resp) => return resp,
     };
-    Json(state.streams.list_visible(&ident.profile_id, ident.is_admin)).into_response()
+    if !ident.capabilities.allow_stream {
+        return Json(Vec::<streams::StreamSummary>::new()).into_response();
+    }
+    let mut visible = state.streams.list_visible(&ident.profile_id, ident.is_admin);
+    let list = state.shelf.list();
+    let kids_keys = kids_keys_for(&state, &ident);
+    visible.retain(|s| {
+        let is_own = s.host_profile_id == ident.profile_id;
+        if !is_own && !ident.capabilities.allow_multiplayer {
+            return false;
+        }
+        if !ident.permissions.allows_system(&s.system) {
+            return false;
+        }
+        if matches!(ident.role, access::Role::Kids | access::Role::Kiosk) {
+            return list
+                .file(&s.game_id)
+                .is_some_and(|e| ident.permissions.check_game(&s.game_id, e, &kids_keys).is_ok());
+        }
+        true
+    });
+    Json(visible).into_response()
 }
 
 async fn api_launch_stream(
@@ -2642,9 +2778,10 @@ async fn api_room_ws(
             return not_found("room not found or access denied");
         }
         Some(rooms::Coming::Host)
-    } else if !ident.capabilities.allow_multiplayer || !ident.capabilities.allow_stream {
-        return not_found("room not found or access denied");
-    } else if check_game_access(&state, &ident, &room.stream().game_id).is_err() {
+    } else if !ident.capabilities.allow_multiplayer
+        || !ident.capabilities.allow_stream
+        || check_game_access(&state, &ident, &room.stream().game_id).is_err()
+    {
         return not_found("room not found or access denied");
     } else {
         match room.door(profile, wants) {
@@ -2928,6 +3065,9 @@ async fn api_stream_load_state(
         return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "save states disabled for this key" })))
             .into_response();
     }
+    if let Err(resp) = check_save_id_access(&state, &ident, req.save_id) {
+        return resp;
+    }
     let path = {
         let db = state.db();
         saves::path_of(&db, &state.saves_dir, &ident.profile_id, req.save_id)
@@ -3201,12 +3341,14 @@ fn run_key_cli(args: &[String]) -> i32 {
             let (perms, explicit_role) = build_key_permissions(&req, &client, prof_is_admin);
             match admin::create_key_with_permissions(
                 &conn,
-                &req.name,
-                &target_profile,
-                &client,
-                req.expires_days,
-                perms,
-                explicit_role,
+                admin::NewKey {
+                    name: &req.name,
+                    profile_id: &target_profile,
+                    client: &client,
+                    expires_days: req.expires_days,
+                    permissions: perms,
+                    explicit_role,
+                },
                 now,
             ) {
                 Ok((info, key)) => {

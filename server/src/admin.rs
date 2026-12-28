@@ -257,19 +257,34 @@ pub fn remove_folder(conn: &Connection, raw: &str) -> bool {
         .map_or(false, |n| n > 0)
 }
 
+/// Parameters for creating a new access key via [`create_key_with_permissions`].
+pub struct NewKey<'a> {
+    pub name: &'a str,
+    pub profile_id: &'a str,
+    pub client: &'a str,
+    pub expires_days: Option<i64>,
+    pub permissions: KeyPermissions,
+    pub explicit_role: bool,
+}
+
+/// Parameters for updating an existing access key via [`update_key`].
+pub struct KeyUpdate<'a> {
+    pub name: Option<&'a str>,
+    pub client: Option<&'a str>,
+    pub expires_at: Option<Option<i64>>,
+    pub permissions: KeyPermissions,
+    pub pin_role: bool,
+}
+
 /// Mints a new pairing/application key (`efk_<id>_<secret>`) with explicit fine-grained
 /// permissions, returning `(info, full_secret_once)`.
 /// When `explicit_role` is `false`, the key inherits its profile's `admin`/`user` role dynamically.
 pub fn create_key_with_permissions(
     conn: &Connection,
-    name: &str,
-    profile_id: &str,
-    client: &str,
-    expires_days: Option<i64>,
-    mut permissions: KeyPermissions,
-    explicit_role: bool,
+    spec: NewKey<'_>,
     now_secs: i64,
 ) -> Result<(ApiKeyInfo, String), String> {
+    let NewKey { name, profile_id, client, expires_days, mut permissions, explicit_role } = spec;
     let clean_name = name.trim();
     let label = if clean_name.is_empty() { "Client Key" } else { clean_name };
     let Some((prof_name, _)) = profile_role(conn, profile_id) else {
@@ -380,13 +395,10 @@ pub fn get_key(conn: &Connection, id: &str, now_secs: i64) -> Option<ApiKeyInfo>
 pub fn update_key(
     conn: &Connection,
     id: &str,
-    name: Option<&str>,
-    client: Option<&str>,
-    expires_at: Option<Option<i64>>,
-    mut permissions: KeyPermissions,
-    pin_role: bool,
+    patch: KeyUpdate<'_>,
     now_secs: i64,
 ) -> Result<ApiKeyInfo, String> {
+    let KeyUpdate { name, client, expires_at, mut permissions, pin_role } = patch;
     let Some(existing) = get_key(conn, id, now_secs) else {
         return Err("key not found".into());
     };

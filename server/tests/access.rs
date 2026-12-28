@@ -506,3 +506,210 @@ fn cli_key_create_list_and_revoke_work_against_data_dir() {
     assert!(rev_out.status.success());
     assert_eq!(server.get(&key, "/api/games").status, 401);
 }
+
+#[test]
+fn saves_and_savestates_enforce_kiosk_and_game_scope_boundaries() {
+    let (server, nes_id, snes_id, _) = multi_system_server();
+
+    // Seed battery + savestate on NES and battery on SNES under the admin profile.
+    let nes_bat = server
+        .ask(&server.root, "POST", &format!("/api/games/{nes_id}/saves?kind=battery"), &json!("nb"))
+        .json()["id"]
+        .as_i64()
+        .expect("nes bat id");
+    let nes_state = server
+        .ask(&server.root, "POST", &format!("/api/games/{nes_id}/saves?kind=state"), &json!("ns"))
+        .json()["id"]
+        .as_i64()
+        .expect("nes state id");
+    let snes_bat = server
+        .ask(&server.root, "POST", &format!("/api/games/{snes_id}/saves?kind=battery"), &json!("sb"))
+        .json()["id"]
+        .as_i64()
+        .expect("snes bat id");
+
+    // Kiosk single_game key on the same profile with allow_save_states=false.
+    let kiosk_res = server.ask(
+        &server.root,
+        "POST",
+        "/api/server/keys",
+        &json!({
+            "name": "NES Cabinet",
+            "profile_id": "admin",
+            "role": "kiosk",
+            "kiosk": {
+                "tier": "single_game",
+                "allowed_games": ["nes:super mario bros"],
+                "allow_save_states": false,
+                "allow_settings": false,
+                "auto_launch": true
+            }
+        }),
+    );
+    assert_eq!(kiosk_res.status, 201, "{}", kiosk_res.body);
+    let kiosk = kiosk_res.json()["key"].as_str().expect("key").to_owned();
+
+    // Savestate reads/writes/uses/pictures are all blocked with 403.
+    assert_eq!(
+        server.get(&kiosk, &format!("/api/games/{nes_id}/saves/latest?kind=state")).status,
+        403
+    );
+    assert_eq!(server.get(&kiosk, &format!("/api/saves/{nes_state}")).status, 403);
+    assert_eq!(
+        server.ask(&kiosk, "POST", &format!("/api/saves/{nes_state}/use"), &Value::Null).status,
+        403
+    );
+    assert_eq!(server.get(&kiosk, &format!("/api/saves/{nes_state}/picture")).status, 403);
+    assert_eq!(
+        server.ask(&kiosk, "PUT", &format!("/api/saves/{nes_state}/picture"), &Value::Null).status,
+        403
+    );
+
+    // Disallowed SNES game's saves are hidden from /api/saves and blocked by ID.
+    assert_eq!(server.get(&kiosk, &format!("/api/saves/{snes_bat}")).status, 403);
+    assert_eq!(
+        server.ask(&kiosk, "POST", &format!("/api/saves/{snes_bat}/use"), &Value::Null).status,
+        403
+    );
+
+    // Allowed NES battery save is readable, and savestates are filtered from listings.
+    assert_eq!(server.get(&kiosk, &format!("/api/saves/{nes_bat}")).status, 200);
+    let nes_saves = server.get(&kiosk, &format!("/api/games/{nes_id}/saves")).json();
+    let nes_saves_arr = nes_saves.as_array().expect("nes saves");
+    assert_eq!(nes_saves_arr.len(), 1);
+    assert_eq!(nes_saves_arr[0]["kind"], "battery");
+
+    let all_saves = server.get(&kiosk, "/api/saves").json();
+    let all_arr = all_saves.as_array().expect("all saves");
+    assert_eq!(all_arr.len(), 1);
+    assert_eq!(all_arr[0]["system"], "nes");
+    assert!(all_arr[0]["saves"].as_array().expect("s").iter().all(|s| s["kind"] != "state"));
+}
+
+#[test]
+fn streams_listing_and_key_patch_role_inference_enforce_boundaries() {
+    let (server, nes_id, _, _) = multi_system_server();
+
+    // Launch a public/multiplayer NES stream as admin.
+    let started = server.ask(
+        &server.root,
+        "POST",
+        "/api/streams",
+        &json!({ "game_id": nes_id, "multiplayer": true }),
+    );
+    assert_eq!(started.status, 201, "{}", started.body);
+
+    let (other_pid, _, _) = server.person("Other");
+
+    // 1. No-stream key sees empty stream list.
+    let no_stream = server
+        .ask(
+            &server.root,
+            "POST",
+            "/api/server/keys",
+            &json!({ "name": "NoStream", "profile_id": other_pid, "role": "user", "allow_stream": false }),
+        )
+        .json()["key"]
+        .as_str()
+        .expect("key")
+        .to_owned();
+    assert_eq!(server.get(&no_stream, "/api/streams").json(), json!([]));
+
+    // 2. No-multiplayer key does not see another user's multiplayer stream.
+    let no_mp = server
+        .ask(
+            &server.root,
+            "POST",
+            "/api/server/keys",
+            &json!({ "name": "NoMP", "profile_id": other_pid, "role": "user", "allow_multiplayer": false }),
+        )
+        .json()["key"]
+        .as_str()
+        .expect("key")
+        .to_owned();
+    assert_eq!(server.get(&no_mp, "/api/streams").json(), json!([]));
+
+    // 3. System-restricted key (`snes` only) does not see NES stream.
+    let snes_only = server
+        .ask(
+            &server.root,
+            "POST",
+            "/api/server/keys",
+            &json!({ "name": "SnesOnly", "profile_id": other_pid, "role": "user", "allowed_systems": ["snes"] }),
+        )
+        .json()["key"]
+        .as_str()
+        .expect("key")
+        .to_owned();
+    assert_eq!(server.get(&snes_only, "/api/streams").json(), json!([]));
+
+    // 4. Kids key hides NES stream until NES is added to kids catalog.
+    let kid_key = server
+        .ask(
+            &server.root,
+            "POST",
+            "/api/server/keys",
+            &json!({ "name": "KidsMP", "profile_id": other_pid, "role": "kids" }),
+        )
+        .json()["key"]
+        .as_str()
+        .expect("key")
+        .to_owned();
+    assert_eq!(server.get(&kid_key, "/api/streams").json(), json!([]));
+    assert_eq!(
+        server.ask(&server.root, "POST", "/api/kids/games", &json!({ "game_id": nes_id })).status,
+        201
+    );
+    assert_eq!(server.get(&kid_key, "/api/streams").json().as_array().map(Vec::len), Some(1));
+
+    // 5. PATCH /api/server/keys/{id} infers kiosk/kids role when omitted and rejects conflicts.
+    let user_key_res = server
+        .ask(
+            &server.root,
+            "POST",
+            "/api/server/keys",
+            &json!({ "name": "PatchTarget", "profile_id": other_pid, "role": "user" }),
+        )
+        .json();
+    let patch_id = user_key_res["info"]["id"].as_str().expect("id");
+
+    let to_kiosk = server.ask(
+        &server.root,
+        "PATCH",
+        &format!("/api/server/keys/{patch_id}"),
+        &json!({ "kiosk_tier": "single_game", "allowed_games": ["nes:super mario bros"] }),
+    );
+    assert_eq!(to_kiosk.status, 200, "{}", to_kiosk.body);
+    assert_eq!(to_kiosk.json()["info"]["role"], "kiosk");
+    assert_eq!(to_kiosk.json()["info"]["permissions"]["kiosk"]["tier"], "single_game");
+    assert_eq!(
+        to_kiosk.json()["info"]["permissions"]["kiosk"]["allowed_games"],
+        json!(["nes:super mario bros"])
+    );
+
+    let to_kids = server.ask(
+        &server.root,
+        "PATCH",
+        &format!("/api/server/keys/{patch_id}"),
+        &json!({ "kids": { "allow_save_delete": true } }),
+    );
+    assert_eq!(to_kids.status, 200, "{}", to_kids.body);
+    assert_eq!(to_kids.json()["info"]["role"], "kids");
+    assert_eq!(to_kids.json()["info"]["permissions"]["kids"]["allow_save_delete"], true);
+
+    let conflict1 = server.ask(
+        &server.root,
+        "PATCH",
+        &format!("/api/server/keys/{patch_id}"),
+        &json!({ "role": "user", "kiosk_tier": "curated" }),
+    );
+    assert_eq!(conflict1.status, 400);
+
+    let conflict2 = server.ask(
+        &server.root,
+        "PATCH",
+        &format!("/api/server/keys/{patch_id}"),
+        &json!({ "kiosk_tier": "curated", "kids": {} }),
+    );
+    assert_eq!(conflict2.status, 400);
+}

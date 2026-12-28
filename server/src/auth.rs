@@ -233,20 +233,22 @@ pub fn delete_session(conn: &Connection, token: &str) {
     let _ = conn.execute("DELETE FROM sessions WHERE token_hash = ?1", params![hash]);
 }
 
+struct SessionRow {
+    profile_id: String,
+    is_admin_col: i64,
+    key_id: Option<String>,
+    via: String,
+    owner: String,
+    key_name: Option<String>,
+    key_role: Option<String>,
+    key_perms: Option<String>,
+}
+
 /// Resolves a valid session cookie into its [`AuthIdentity`].
 pub fn session_identity(conn: &Connection, token: &str, now_secs: i64) -> Option<AuthIdentity> {
     let hash = sha256_hex(token.as_bytes());
     // A session ends with its profile, and with the key that opened it.
-    let (profile_id, is_admin_col, key_id, via, owner, key_name, key_role, key_perms): (
-        String,
-        i64,
-        Option<String>,
-        String,
-        String,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-    ) = conn
+    let row = conn
         .query_row(
             "SELECT s.profile_id, s.is_admin, s.key_id, COALESCE(s.via, ''), s.owner,
                     k.name, k.role, k.permissions
@@ -258,19 +260,29 @@ pub fn session_identity(conn: &Connection, token: &str, now_secs: i64) -> Option
                     OR (k.revoked = 0 AND (k.expires_at IS NULL OR k.expires_at > ?2)))",
             params![hash, now_secs],
             |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                    r.get(7)?,
-                ))
+                Ok(SessionRow {
+                    profile_id: r.get(0)?,
+                    is_admin_col: r.get(1)?,
+                    key_id: r.get(2)?,
+                    via: r.get(3)?,
+                    owner: r.get(4)?,
+                    key_name: r.get(5)?,
+                    key_role: r.get(6)?,
+                    key_perms: r.get(7)?,
+                })
             },
         )
         .ok()?;
+    let SessionRow {
+        profile_id,
+        is_admin_col,
+        key_id,
+        via,
+        owner,
+        key_name,
+        key_role,
+        key_perms,
+    } = row;
     let profile_name = crate::admin::profile_name(conn, &profile_id);
     let via = if via == "oidc" { "oidc" } else { "session" };
     // The server key's session is the admin's. One that a key or a provider opened is what the
