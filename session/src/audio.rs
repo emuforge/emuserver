@@ -93,11 +93,14 @@ pub struct PacedSoundSink {
     stop: AtomicBool,
 }
 
+/// Optional PCM sink callback invoked for each drained chunk (used by `--dump-opus`).
+pub type DumpSink = Arc<dyn Fn(&[i16]) + Send + Sync>;
+
 impl PacedSoundSink {
     /// Create a paced sink and start its 10 ms real-time drain thread.
     pub fn start(
         audio: Arc<PushAudioHost>,
-        dump_sink: Option<Arc<dyn Fn(&[i16]) + Send + Sync>>,
+        dump_sink: Option<DumpSink>,
     ) -> (Arc<Self>, SoundFeed, PacedAudioGuard) {
         let sink = Arc::new(Self {
             ring: Mutex::new(VecDeque::with_capacity(16384 * 2)),

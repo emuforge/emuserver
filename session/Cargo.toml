@@ -3,7 +3,7 @@
 [package]
 name = "emuserver-session"
 description = "Per-session headless emulator runner and Selkies streaming child process for emuserver."
-version = "0.1.3"
+version = "0.1.5"
 edition = "2024"
 rust-version = "1.90"
 license = "MPL-2.0"
@@ -24,9 +24,9 @@ futures = "0.3"
 log = "0.4"
 parking_lot = "0.12"
 # MPL-2.0: Selkies, from its own repository at a pinned commit; nothing of it is kept beside emuserver.
-pcmflux = { git = "https://github.com/selkies-project/selkies", rev = "2d3bdcfff78996e77da77985f0f313ebf49401e2", default-features = false, features = ["pulse"] }
-pixelflux = { git = "https://github.com/selkies-project/selkies", rev = "2d3bdcfff78996e77da77985f0f313ebf49401e2", default-features = false, features = ["gpl"] }
-selkies = { git = "https://github.com/selkies-project/selkies", rev = "2d3bdcfff78996e77da77985f0f313ebf49401e2" }
+pcmflux = { git = "https://github.com/selkies-project/selkies", rev = "ee2d3e7ae06bc518f11f077ddf5c3c5d3d2f0e07", default-features = false, features = ["pulse"] }
+pixelflux = { git = "https://github.com/selkies-project/selkies", rev = "ee2d3e7ae06bc518f11f077ddf5c3c5d3d2f0e07", default-features = false, features = ["gpl"] }
+selkies = { git = "https://github.com/selkies-project/selkies", rev = "ee2d3e7ae06bc518f11f077ddf5c3c5d3d2f0e07" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
@@ -41,8 +41,9 @@ forge-state = { path = "../../forge/crates/forge-state" }
 forge-zip = { path = "../../forge/crates/forge-zip" }
 
 [patch.crates-io]
-rtc-dtls = { git = "https://github.com/selkies-project/selkies", rev = "2d3bdcfff78996e77da77985f0f313ebf49401e2" }
-rtc-ice = { git = "https://github.com/selkies-project/selkies", rev = "2d3bdcfff78996e77da77985f0f313ebf49401e2" }
-rtc-sctp = { git = "https://github.com/selkies-project/selkies", rev = "2d3bdcfff78996e77da77985f0f313ebf49401e2" }
-rtc-srtp = { git = "https://github.com/selkies-project/selkies", rev = "2d3bdcfff78996e77da77985f0f313ebf49401e2" }
-rtc-turn = { git = "https://github.com/selkies-project/selkies", rev = "2d3bdcfff78996e77da77985f0f313ebf49401e2" }
+openh264-sys2 = { git = "https://github.com/selkies-project/selkies", rev = "ee2d3e7ae06bc518f11f077ddf5c3c5d3d2f0e07" }
+rtc-dtls = { git = "https://github.com/selkies-project/selkies", rev = "ee2d3e7ae06bc518f11f077ddf5c3c5d3d2f0e07" }
+rtc-ice = { git = "https://github.com/selkies-project/selkies", rev = "ee2d3e7ae06bc518f11f077ddf5c3c5d3d2f0e07" }
+rtc-sctp = { git = "https://github.com/selkies-project/selkies", rev = "ee2d3e7ae06bc518f11f077ddf5c3c5d3d2f0e07" }
+rtc-srtp = { git = "https://github.com/selkies-project/selkies", rev = "ee2d3e7ae06bc518f11f077ddf5c3c5d3d2f0e07" }
+rtc-turn = { git = "https://github.com/selkies-project/selkies", rev = "ee2d3e7ae06bc518f11f077ddf5c3c5d3d2f0e07" }

@@ -200,11 +200,18 @@ async function connect(msg) {
   media = new WebSocket(msg.media);
   media.binaryType = "arraybuffer";
   media.onopen = () => {
+    // Advertise page-level RTT pings ahead of START_VIDEO so reverse proxies terminating
+    // WebSocket protocol pings do not distort Selkies' congestion control RTT floor.
+    send(media, "_ping,1");
     fs.fs_opened();
     drain();
   };
   media.onmessage = (ev) => {
     counts.messages++;
+    if (typeof ev.data === "string" && ev.data.startsWith("_ping,")) {
+      send(media, `_pong,${ev.data.slice(6)}`);
+      return;
+    }
     if (typeof ev.data !== "string") {
       counts.bytes += ev.data.byteLength;
       const head = new Uint8Array(ev.data, 0, Math.min(2, ev.data.byteLength));

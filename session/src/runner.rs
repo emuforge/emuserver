@@ -26,7 +26,7 @@ use selkies::ws::host::CaptureHandle;
 use serde_json::{Map, Value, json};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
-use crate::audio::{PacedSoundSink, StereoResampler, TARGET_RATE};
+use crate::audio::{DumpSink, PacedSoundSink, StereoResampler, TARGET_RATE};
 
 /// Commands sent from WebSocket handlers to the emulator thread.
 pub enum SessionCommand {
@@ -856,6 +856,7 @@ pub struct RunSummary {
 }
 
 /// Run the emulator session on the current thread (intended for a dedicated OS thread).
+#[allow(clippy::too_many_arguments)]
 pub fn run_session(
     cfg: RunnerConfig,
     capture: Arc<AppCaptureHost>,
@@ -896,10 +897,9 @@ pub fn run_session(
     if let Some(save_in) = &cfg.save_in
         && let Ok(bytes) = std::fs::read(save_in)
         && !bytes.is_empty()
+        && !session.console().load_battery(&bytes)
     {
-        if !session.console().load_battery(&bytes) {
-            log::warn!("core did not load staged battery save {}", save_in.display());
-        }
+        log::warn!("core did not load staged battery save {}", save_in.display());
     }
 
     // Optional raw H.264 dump subscriber (strips Selkies' 12-byte 0x04 wire header to write raw
@@ -930,7 +930,7 @@ pub fn run_session(
         None => None,
     };
 
-    let dump_audio_cb: Option<Arc<dyn Fn(&[i16]) + Send + Sync>> = dump_opus_enc.as_ref().map(|s| {
+    let dump_audio_cb: Option<DumpSink> = dump_opus_enc.as_ref().map(|s| {
         let shared = Arc::clone(s);
         Arc::new(move |pcm: &[i16]| {
             let mut g = shared.lock();
@@ -940,7 +940,7 @@ pub fn run_session(
                 let _ = file.write_all(&len);
                 let _ = file.write_all(frame.as_bytes());
             });
-        }) as Arc<dyn Fn(&[i16]) + Send + Sync>
+        }) as DumpSink
     });
 
     // Attach real-time paced audio sink for `Pace::Own` cores (`xbemu`).
@@ -1315,7 +1315,7 @@ pub fn run_session(
     if pace == Pace::Own {
         session.console().run(false);
     }
-    let _ = session.keep_saves();
+    session.keep_saves();
     if let Some(save_out) = &cfg.save_out
         && let Some(bytes) = session.console_ref().battery()
         && !bytes.is_empty()

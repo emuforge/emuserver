@@ -81,6 +81,10 @@ impl CaptureHandle for KeptCapture {
         self.host.request_idr_frame();
     }
 
+    fn request_still(&self) {
+        self.host.request_still();
+    }
+
     fn invalidate_reference(&self, frame_id: u16, withheld: bool) {
         self.host.invalidate_reference(frame_id, withheld);
     }
@@ -111,6 +115,10 @@ impl CaptureHandle for KeptCapture {
 
     fn update_capture_region(&self, x: i32, y: i32, w: i32, h: i32) -> Result<(), String> {
         self.host.update_capture_region(x, y, w, h)
+    }
+
+    fn video_to_native_scale(&self) -> Option<(f64, f64)> {
+        self.host.video_to_native_scale()
     }
 
     fn active_codec(&self) -> Option<String> {
