@@ -1,4 +1,4 @@
-//! Root-key authentication and hashed session cookies.
+//! Server-key authentication, scoped key permissions, and hashed session cookies.
 
 use std::path::Path;
 
@@ -95,25 +95,29 @@ impl Default for Capabilities {
     }
 }
 
-/// Authenticated caller identity (root key, cookie session, or scoped `efk_` app key).
+/// Authenticated caller identity (server key, cookie session, or scoped `efk_` access key).
 #[derive(Clone, Debug)]
 pub struct AuthIdentity {
     pub profile_id: String,
     pub profile_name: String,
     pub is_admin: bool,
+    pub role: crate::access::Role,
+    pub permissions: crate::access::KeyPermissions,
     /// The device key that they came in with, also for a session that one opened.
     pub key_id: Option<String>,
+    pub key_name: Option<String>,
     pub session_token: Option<String>,
     /// The profile that signed in. An admin's session may look at another one (`profile_id`), and
     /// goes on being judged by this one.
     pub owner: String,
     pub capabilities: Capabilities,
-    /// How they came in: `root`, `key`, `session` (a cookie of the root key or a key), `oidc` (a
+    /// How they came in: `root`, `key`, `session` (a cookie of the server key or a key), `oidc` (a
     /// cookie of a provider's sign-in) or `proxy` (a reverse proxy's header).
     pub via: &'static str,
     /// Why they may do nothing but wait, where they may not: `held` (an admin has not let the login
-    /// in yet), `disabled` (an admin switched it off) or `dormant` (a key whose login's sign-in
-    /// ended; it wakes when they sign in again).
+    /// in yet), `disabled` (an admin switched it off), `dormant` (a key whose login's sign-in
+    /// ended; it wakes when they sign in again), `app_disabled` (web-only key used as bearer), or
+    /// `web_disabled` (app-only key used in a browser session).
     pub shut_out: Option<&'static str>,
 }
 
@@ -192,10 +196,17 @@ pub fn tidy_sessions(conn: &Connection, root_key_hash: &str, now_secs: i64) {
 /// still is one. The time that a sign-in lasts is not looked at: it ends the next request, and not
 /// a game that is being played.
 pub fn still_good(conn: &Connection, who: &AuthIdentity, now_secs: i64) -> bool {
-    if let Some(id) = &who.key_id
-        && !crate::admin::key_works(conn, id, now_secs)
-    {
-        return false;
+    if let Some(id) = &who.key_id {
+        let owner_is_admin = crate::admin::is_admin(conn, &who.owner);
+        let Some(current) = crate::admin::active_key_permissions(conn, id, owner_is_admin, now_secs) else {
+            return false;
+        };
+        if (who.via == "key" && !current.allow_app) || (who.via == "session" && !current.allow_web) {
+            return false;
+        }
+        if !current.same_policy(&who.permissions) {
+            return false;
+        }
     }
     if let Some(token) = &who.session_token {
         let hash = sha256_hex(token.as_bytes());
@@ -226,9 +237,19 @@ pub fn delete_session(conn: &Connection, token: &str) {
 pub fn session_identity(conn: &Connection, token: &str, now_secs: i64) -> Option<AuthIdentity> {
     let hash = sha256_hex(token.as_bytes());
     // A session ends with its profile, and with the key that opened it.
-    let (profile_id, is_admin, key_id, via, owner): (String, i64, Option<String>, String, String) = conn
+    let (profile_id, is_admin_col, key_id, via, owner, key_name, key_role, key_perms): (
+        String,
+        i64,
+        Option<String>,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = conn
         .query_row(
-            "SELECT s.profile_id, s.is_admin, s.key_id, COALESCE(s.via, ''), s.owner
+            "SELECT s.profile_id, s.is_admin, s.key_id, COALESCE(s.via, ''), s.owner,
+                    k.name, k.role, k.permissions
              FROM sessions s JOIN profiles p ON p.id = s.profile_id
              JOIN profiles o ON o.id = s.owner
              LEFT JOIN api_keys k ON k.id = s.key_id
@@ -236,31 +257,66 @@ pub fn session_identity(conn: &Connection, token: &str, now_secs: i64) -> Option
                AND (s.key_id IS NULL
                     OR (k.revoked = 0 AND (k.expires_at IS NULL OR k.expires_at > ?2)))",
             params![hash, now_secs],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ))
+            },
         )
         .ok()?;
     let profile_name = crate::admin::profile_name(conn, &profile_id);
     let via = if via == "oidc" { "oidc" } else { "session" };
-    // The root key's session is the admin's. One that a key or a provider opened is what the profile
-    // that signed in is now, also while it looks at another: a login that is held or switched off
-    // waits, whatever its cookie, and a browser that a login's key signed in sleeps with the key.
+    // The server key's session is the admin's. One that a key or a provider opened is what the
+    // profile that signed in is now, also while it looks at another: a login that is held or
+    // switched off waits, whatever its cookie, and a browser that a login's key signed in sleeps
+    // with the key.
     let root = key_id.is_none() && via == "session";
+    let owner_is_admin = if root { is_admin_col != 0 } else { crate::admin::is_admin(conn, &owner) };
+    let passkey_configured = crate::access::passkey_configured(conn);
+    let permissions = if root {
+        crate::access::KeyPermissions::for_profile(owner_is_admin)
+    } else if key_id.is_some() {
+        crate::access::parse_stored_permissions(
+            key_role.as_deref().unwrap_or(""),
+            key_perms.as_deref().unwrap_or(""),
+            owner_is_admin,
+            passkey_configured,
+        )
+    } else {
+        crate::access::KeyPermissions::for_profile(owner_is_admin)
+    };
     let shut_out = if root {
         None
     } else {
-        crate::signin::shut_out(conn, &owner).or_else(|| {
-            (key_id.is_some() && !crate::signin::keys_awake(conn, &owner, now_secs)).then_some("dormant")
-        })
+        crate::signin::shut_out(conn, &owner)
+            .or_else(|| {
+                (key_id.is_some() && !crate::signin::keys_awake(conn, &owner, now_secs))
+                    .then_some("dormant")
+            })
+            .or_else(|| (key_id.is_some() && !permissions.allow_web).then_some("web_disabled"))
     };
-    let is_admin = if root { is_admin != 0 } else { crate::admin::is_admin(conn, &owner) };
+    let capabilities = permissions.capabilities();
+    let role = permissions.role;
+    let is_admin =
+        shut_out.is_none() && owner_is_admin && (root || role == crate::access::Role::Admin);
     Some(AuthIdentity {
         profile_id,
         profile_name,
-        is_admin: is_admin && shut_out.is_none(),
+        is_admin,
+        role,
+        permissions,
         key_id,
+        key_name,
         session_token: Some(token.to_owned()),
         owner,
-        capabilities: Capabilities::default(),
+        capabilities,
         via,
         shut_out,
     })
@@ -309,14 +365,18 @@ pub fn auth_identity(
         if !root_sign_in {
             return None;
         }
+        let permissions = crate::access::KeyPermissions::full_admin();
         return Some(AuthIdentity {
             profile_id: "admin".into(),
             profile_name: crate::admin::profile_name(conn, "admin"),
             is_admin: true,
+            role: permissions.role,
+            capabilities: permissions.capabilities(),
+            permissions,
             key_id: None,
+            key_name: None,
             session_token: None,
             owner: "admin".into(),
-            capabilities: Capabilities::default(),
             via: "root",
             shut_out: None,
         });

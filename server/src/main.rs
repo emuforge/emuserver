@@ -1,6 +1,7 @@
 //! `emuserver`: self-hosted server for emuforge games, wasm cores, versioned saves, and the
 //! browser-compiled emuforge frontend.
 
+mod access;
 mod accounts;
 mod admin;
 mod auth;
@@ -93,12 +94,63 @@ struct AppState {
 impl AppState {
     /// Tells each front end the live rooms that its person sees, where they changed.
     fn tell_rooms(&self) {
-        self.live.rooms_changed(|who| self.rooms.seen_by(who));
+        self.live.rooms_changed(|who| rooms_for(self, who));
     }
 
     fn db(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+}
+
+fn kids_keys_for(state: &AppState, ident: &auth::AuthIdentity) -> std::collections::HashSet<String> {
+    if ident.role != access::Role::Kids {
+        return std::collections::HashSet::new();
+    }
+    access::kids_key_set(&state.db(), &ident.profile_id)
+}
+
+fn check_game_access(
+    state: &AppState,
+    ident: &auth::AuthIdentity,
+    game_id: &str,
+) -> Result<Entry, Response> {
+    let entry = state
+        .shelf
+        .list()
+        .file(game_id)
+        .cloned()
+        .ok_or_else(|| not_found("game not found"))?;
+    let kids_keys = kids_keys_for(state, ident);
+    if let Err(msg) = ident.permissions.check_game(game_id, &entry, &kids_keys) {
+        return Err((StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": msg }))).into_response());
+    }
+    Ok(entry)
+}
+
+fn rooms_for(state: &AppState, who: &auth::AuthIdentity) -> Vec<rooms::Listed> {
+    let mut rooms = state.rooms.seen_by(who);
+    if who.permissions.allowed_systems.is_none()
+        && !matches!(who.role, access::Role::Kids | access::Role::Kiosk)
+    {
+        return rooms;
+    }
+    let list = state.shelf.list();
+    let kids_keys = kids_keys_for(state, who);
+    rooms.retain(|room| {
+        if room.yours == Some(Role::Host) {
+            return true;
+        }
+        if !who.permissions.allows_system(&room.system) {
+            return false;
+        }
+        if matches!(who.role, access::Role::Kids | access::Role::Kiosk) {
+            return list
+                .file(&room.game_id)
+                .is_some_and(|entry| who.permissions.check_game(&room.game_id, entry, &kids_keys).is_ok());
+        }
+        true
+    });
+    rooms
 }
 
 fn now_secs() -> i64 {
@@ -169,7 +221,7 @@ fn check_key_admin(state: &AppState, headers: &HeaderMap) -> Result<auth::AuthId
     if ident.key_id.is_none() {
         return Ok(ident);
     }
-    let error = "A device's key cannot make or revoke keys: sign in with the root key";
+    let error = "A device's key cannot make or revoke keys: sign in with the server key";
     Err((StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": error }))).into_response())
 }
 
@@ -221,9 +273,14 @@ async fn api_me(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
             "user": i.profile_name,
             "profile_id": i.profile_id,
             "is_admin": i.is_admin,
+            "role": i.role,
+            "key_id": i.key_id,
+            "key_name": i.key_name,
             "capabilities": i.capabilities,
+            "permissions": i.permissions,
             "via": i.via,
             "shut_out": i.shut_out,
+            "message": i.shut_out.map(accounts::shut_out_message),
         }))
         .into_response(),
         None => Json(serde_json::json!({
@@ -231,6 +288,8 @@ async fn api_me(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
             "user": None::<&str>,
             "profile_id": None::<&str>,
             "is_admin": false,
+            "role": None::<&str>,
+            "permissions": None::<&access::KeyPermissions>,
         }))
         .into_response(),
     }
@@ -248,7 +307,7 @@ async fn api_login(
     let shared = net::behind_a_stranger(&state.proxies, &headers);
     let locked = |left: u64| {
         let error = format!("too many wrong keys: try again in {left} seconds");
-        let mut answer = (StatusCode::TOO_MANY_REQUESTS, Json(serde_json::json!({ "error": error }))).into_response();
+        let mut answer = (StatusCode::TOO_MANY_REQUESTS, Json(serde_json::json!({ "error": error, "message": error }))).into_response();
         answer.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(left));
         answer
     };
@@ -259,32 +318,44 @@ async fn api_login(
     let cleaned = raw.split('@').next().unwrap_or(raw).trim();
     let candidate_hash = auth::sha256_hex(cleaned.as_bytes());
     let root_sign_in = state.signin_env.root_sign_in;
-    let (profile_id, profile_name, is_admin, key_id) = if auth::constant_time_eq(
+    let (profile_id, profile_name, is_admin, key_id, permissions) = if auth::constant_time_eq(
         candidate_hash.as_bytes(),
         state.root_key_hash.as_bytes(),
     ) {
         if !root_sign_in {
             return (
                 StatusCode::FORBIDDEN,
-                Json(serde_json::json!({ "error": "the root key does not sign in here (EMUSERVER_ROOT_SIGN_IN=false)" })),
+                Json(serde_json::json!({
+                    "error": "server_key_disabled",
+                    "message": "the server key does not sign in here (EMUSERVER_ROOT_SIGN_IN=false)",
+                })),
             )
                 .into_response();
         }
-        ("admin".to_owned(), admin::profile_name(&state.db(), "admin"), true, None)
+        (
+            "admin".to_owned(),
+            admin::profile_name(&state.db(), "admin"),
+            true,
+            None,
+            access::KeyPermissions::full_admin(),
+        )
     } else if cleaned.starts_with("efk_") {
-        let Some(ident) = admin::verify_api_key(&state.db(), cleaned, now_secs()) else {
+        let Some(ident) = admin::verify_api_key_for_channel(&state.db(), cleaned, now_secs(), true) else {
             log::warn!("A device key that is not known, or ended, was refused from {source}");
             let made_up = admin::made_up(&state.db(), cleaned);
             if made_up {
                 accounts::count_guess(&state, &headers, cleaned);
             }
-            return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "invalid or expired key" })))
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({ "error": "invalid or expired key", "message": "This key is invalid or has expired." })),
+            )
                 .into_response();
         };
         if let Some(why) = ident.shut_out {
             return accounts::shut_out_answer(why);
         }
-        (ident.profile_id, ident.profile_name, ident.is_admin, ident.key_id)
+        (ident.profile_id, ident.profile_name, ident.is_admin, ident.key_id, ident.permissions)
     } else {
         if let Some(left) = state.lockout.left(&source) {
             return locked(left);
@@ -292,13 +363,16 @@ async fn api_login(
         state.lockout.count(&source);
         log::warn!("A wrong key was refused from {source}");
         accounts::count_guess(&state, &headers, cleaned);
-        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "invalid key" })))
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "invalid key", "message": "This key does not sign in here." })),
+        )
             .into_response();
     };
     log::info!(
         "{} signed in from {source} with {}",
         net::printable(&profile_name),
-        key_id.as_deref().map_or_else(|| "the root key".to_owned(), |id| format!("the key {id}")),
+        key_id.as_deref().map_or_else(|| "the server key".to_owned(), |id| format!("the key {id}")),
     );
     let token = {
         let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -313,11 +387,16 @@ async fn api_login(
             }
         }
     };
+    let capabilities = permissions.capabilities();
+    let role = permissions.role;
     let mut resp = Json(serde_json::json!({
         "ok": true,
         "user": profile_name,
         "profile_id": profile_id,
         "is_admin": is_admin,
+        "role": role,
+        "capabilities": capabilities,
+        "permissions": permissions,
     }))
     .into_response();
     let secure = net::is_https(&state.proxies, &headers);
@@ -344,22 +423,28 @@ async fn api_logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
 
 /// `GET /api/cores`: the cores that play in a browser, and are ready.
 async fn api_cores(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if let Err(resp) = check_auth(&state, &headers) {
-        return resp;
-    }
+    let ident = match check_auth(&state, &headers) {
+        Ok(i) => i,
+        Err(resp) => return resp,
+    };
     let (channels, own) = (state.web_cores.channels(), state.web_cores.own());
-    let all = state.web_cores.list().into_iter().map(|core| {
-        let has_own = own.contains(&core.id);
-        let wanted = match channels.get(&core.id) {
-            Some(channel) => channel.as_str(),
-            None if has_own => webcores::OWN,
-            None => "stable",
-        };
-        let mut told = serde_json::to_value(&core).unwrap_or_default();
-        told["wanted"] = wanted.into();
-        told["own"] = has_own.into();
-        told
-    });
+    let all = state
+        .web_cores
+        .list()
+        .into_iter()
+        .filter(|core| ident.permissions.allows_emulator(&core.id))
+        .map(|core| {
+            let has_own = own.contains(&core.id);
+            let wanted = match channels.get(&core.id) {
+                Some(channel) => channel.as_str(),
+                None if has_own => webcores::OWN,
+                None => "stable",
+            };
+            let mut told = serde_json::to_value(&core).unwrap_or_default();
+            told["wanted"] = wanted.into();
+            told["own"] = has_own.into();
+            told
+        });
     Json(all.collect::<Vec<_>>()).into_response()
 }
 
@@ -438,8 +523,16 @@ async fn api_core_wasm(
     AxumPath(id): AxumPath<String>,
     Query(q): Query<VersionQuery>,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers) {
-        return resp;
+    let ident = match check_auth(&state, &headers) {
+        Ok(i) => i,
+        Err(resp) => return resp,
+    };
+    if !ident.permissions.allows_emulator(&id) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "system not permitted for this key" })),
+        )
+            .into_response();
     }
     let Some((core, path)) = state.web_cores.get(&id) else {
         return not_found("there is no such core");
@@ -476,11 +569,21 @@ async fn api_games(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
         Ok(i) => i,
         Err(resp) => return resp,
     };
-    let played = admin::play_history(&state.db(), &ident.profile_id);
+    let (played, kids_keys) = {
+        let db = state.db();
+        let played = admin::play_history(&db, &ident.profile_id);
+        let kids_keys = if ident.role == access::Role::Kids {
+            access::kids_key_set(&db, &ident.profile_id)
+        } else {
+            std::collections::HashSet::new()
+        };
+        (played, kids_keys)
+    };
     let list = state.shelf.list();
     let games: Vec<RemoteGame> = list
         .games
         .iter()
+        .filter(|(id, entry)| ident.permissions.check_game(id, entry, &kids_keys).is_ok())
         .map(|(id, entry)| {
             let (plays, last) = played
                 .get(&shelf::save_key(id, entry))
@@ -522,6 +625,9 @@ async fn api_record_play(
         Ok(i) => i,
         Err(resp) => return resp,
     };
+    if let Err(resp) = check_game_access(&state, &ident, &id) {
+        return resp;
+    }
     let key = match save_key(&state, &id).await {
         Ok(key) => key,
         Err(resp) => return resp,
@@ -645,13 +751,14 @@ async fn api_game_rom(
         Err(resp) => return resp,
     };
     if !ident.capabilities.allow_download {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "ROM download disabled for this profile" })))
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "ROM download disabled for this key" })))
             .into_response();
     }
-    let Some(path) = state.shelf.list().file(&id).map(|entry| entry.path.clone()) else {
-        return not_found("game not found");
+    let entry = match check_game_access(&state, &ident, &id) {
+        Ok(e) => e,
+        Err(resp) => return resp,
     };
-    send_file(&path, &headers).await
+    send_file(&entry.path, &headers).await
 }
 
 /// `GET /api/games/{id}/files`: the files that a game is in, its own first: a disc's tracks, and a
@@ -666,12 +773,14 @@ async fn api_game_files(
         Err(resp) => return resp,
     };
     if !ident.capabilities.allow_download {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "ROM download disabled for this profile" })))
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "ROM download disabled for this key" })))
             .into_response();
     }
-    let Some(path) = state.shelf.list().file(&id).map(|entry| entry.path.clone()) else {
-        return not_found("game not found");
+    let entry = match check_game_access(&state, &ident, &id) {
+        Ok(e) => e,
+        Err(resp) => return resp,
     };
+    let path = entry.path;
     let found = tokio::task::spawn_blocking(move || {
         let folder = path.parent().unwrap_or(Path::new(""));
         (frontend::games::files_of(&path).iter())
@@ -699,11 +808,14 @@ async fn api_game_file(
         Err(resp) => return resp,
     };
     if !ident.capabilities.allow_download {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "ROM download disabled for this profile" })))
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "ROM download disabled for this key" })))
             .into_response();
     }
-    let list = state.shelf.list();
-    let folder = list.file(&id).and_then(|entry| entry.path.parent());
+    let entry = match check_game_access(&state, &ident, &id) {
+        Ok(e) => e,
+        Err(resp) => return resp,
+    };
+    let folder = entry.path.parent();
     let beside = |path: PathBuf| match (path.parent(), path.file_name().and_then(|n| n.to_str())) {
         (Some(folder), Some(name)) => forge_disc::opened::beside(folder, name),
         _ => path,
@@ -846,6 +958,10 @@ async fn api_all_saves(State(state): State<Arc<AppState>>, headers: HeaderMap) -
         list.games.iter().map(|(id, entry)| (shelf::save_key(id, entry), (id, entry))).collect();
     let mut found: Vec<SavedGame> = all
         .into_iter()
+        .filter(|(key, _)| {
+            let system = key.split('-').next().unwrap_or_default();
+            ident.permissions.allows_system(system)
+        })
         .map(|(key, saves)| {
             let system = key.split('-').next().unwrap_or_default().to_owned();
             let label = frontend::system(&system).map_or("", |at| frontend::SYSTEMS[at].label);
@@ -879,6 +995,9 @@ async fn api_list_saves(
         Ok(i) => i,
         Err(resp) => return resp,
     };
+    if let Err(resp) = check_game_access(&state, &ident, &id) {
+        return resp;
+    }
     let key = match save_key(&state, &id).await {
         Ok(key) => key,
         Err(resp) => return resp,
@@ -908,6 +1027,9 @@ async fn api_save_latest(
         Ok(i) => i,
         Err(resp) => return resp,
     };
+    if let Err(resp) = check_game_access(&state, &ident, &id) {
+        return resp;
+    }
     let (kind, key) = match q.kind_and_key(&state, &id).await {
         Ok(found) => found,
         Err(resp) => return resp,
@@ -970,10 +1092,20 @@ async fn api_upload_save(
         Ok(i) => i,
         Err(resp) => return resp,
     };
+    if let Err(resp) = check_game_access(&state, &ident, &id) {
+        return resp;
+    }
     let (kind, key) = match q.kind_and_key(&state, &id).await {
         Ok(found) => found,
         Err(resp) => return resp,
     };
+    if kind == "state" && !ident.permissions.can_use_save_states() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "save states disabled for this key" })),
+        )
+            .into_response();
+    }
     let db = state.db();
     let named = ident.key_id.as_deref().and_then(|key| admin::key_name(&db, key));
     let device: String = q
@@ -1093,6 +1225,13 @@ async fn api_delete_save(
         Ok(i) => i,
         Err(resp) => return resp,
     };
+    if !ident.permissions.can_delete_saves() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "deleting saves is disabled for this key" })),
+        )
+            .into_response();
+    }
     if saves::delete(&state.db(), &state.saves_dir, &ident.profile_id, id) {
         state.live.saves_changed(&ident.profile_id, "");
         Json(serde_json::json!({ "ok": true })).into_response()
@@ -1134,15 +1273,33 @@ async fn api_server_info(State(state): State<Arc<AppState>>, headers: HeaderMap)
         Ok(i) => i,
         Err(resp) => return resp,
     };
-    let cores = state.web_cores.list().len();
+    let cores = state
+        .web_cores
+        .list()
+        .into_iter()
+        .filter(|core| ident.permissions.allows_emulator(&core.id))
+        .count();
     let now = now_secs();
     let list = state.shelf.list();
-    let (folders, keys, profiles) = {
+    let (folders, keys, profiles, kids_passkey_configured, kids_entries, kids_key_set) = {
         let db = state.db();
         let folders = if ident.is_admin { admin::list_folders(&db) } else { Vec::new() };
         let keys = if ident.is_admin { admin::list_keys(&db, now) } else { Vec::new() };
-        (folders, keys, profiles_for(&db, &ident))
+        let passkey_ok = access::passkey_configured(&db);
+        let kids_entries = access::list_kids_games(&db, Some(&ident.profile_id));
+        let kids_set = if ident.role == access::Role::Kids {
+            access::kids_key_set(&db, &ident.profile_id)
+        } else {
+            std::collections::HashSet::new()
+        };
+        (folders, keys, profiles_for(&db, &ident), passkey_ok, kids_entries, kids_set)
     };
+    let visible_games = list
+        .games
+        .iter()
+        .filter(|(id, entry)| ident.permissions.check_game(id, entry, &kids_key_set).is_ok())
+        .count();
+    let kids_games: Vec<String> = kids_entries.into_iter().map(|g| g.key).collect();
     let creds = frontend::meta::creds::Credentials::read(&state.data_dir);
     Json(serde_json::json!({
         "version": VERSION,
@@ -1150,12 +1307,16 @@ async fn api_server_info(State(state): State<Arc<AppState>>, headers: HeaderMap)
         "current_profile": ident.profile_id,
         "current_profile_name": ident.profile_name,
         "is_admin": ident.is_admin,
-        "games": list.games.len(),
+        "role": ident.role,
+        "permissions": ident.permissions,
+        "games": visible_games,
         "identifying": list.working.0 - list.working.1.min(list.working.0),
         "cores": cores,
         "folders": folders.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
         "profiles": profiles,
         "keys": keys,
+        "kids_passkey_configured": kids_passkey_configured,
+        "kids_games": kids_games,
         "has_igdb": !creds.igdb_client_id.is_empty() && !creds.igdb_client_secret.is_empty(),
         "has_sgdb": !creds.steamgriddb_api_key.is_empty(),
     }))
@@ -1281,7 +1442,7 @@ async fn api_server_remove_folder(
     rescan(&state).await
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct CreateKeyReq {
     name: String,
     #[serde(default)]
@@ -1290,6 +1451,106 @@ struct CreateKeyReq {
     client: Option<String>,
     #[serde(default)]
     expires_days: Option<i64>,
+    #[serde(default)]
+    role: Option<access::Role>,
+    #[serde(default)]
+    allow_web: Option<bool>,
+    #[serde(default)]
+    allow_app: Option<bool>,
+    #[serde(default)]
+    allow_stream: Option<bool>,
+    #[serde(default)]
+    allow_download: Option<bool>,
+    #[serde(default)]
+    allow_multiplayer: Option<bool>,
+    #[serde(default)]
+    allowed_systems: Option<Vec<String>>,
+    #[serde(default)]
+    kiosk: Option<access::KioskPolicy>,
+    #[serde(default)]
+    kiosk_tier: Option<access::KioskTier>,
+    #[serde(default)]
+    allowed_games: Option<Vec<String>>,
+    #[serde(default)]
+    kids: Option<access::KidsPolicy>,
+    #[serde(default)]
+    permissions: Option<access::KeyPermissions>,
+}
+
+fn build_key_permissions(
+    req: &CreateKeyReq,
+    client: &str,
+    profile_is_admin: bool,
+) -> (access::KeyPermissions, bool) {
+    let explicit_role = req.role.is_some()
+        || req.permissions.is_some()
+        || req.kiosk.is_some()
+        || req.kiosk_tier.is_some()
+        || req.kids.is_some();
+    let mut perms = if let Some(base) = &req.permissions {
+        base.clone()
+    } else {
+        let mut p = access::KeyPermissions::for_profile(profile_is_admin);
+        if client.eq_ignore_ascii_case("app") {
+            p.allow_web = false;
+            p.allow_app = true;
+        } else if client.eq_ignore_ascii_case("web") {
+            p.allow_web = true;
+            p.allow_app = false;
+        }
+        p
+    };
+    if let Some(role) = req.role {
+        perms.role = role;
+    } else if req.permissions.is_none() {
+        if req.kiosk.is_some() || req.kiosk_tier.is_some() {
+            perms.role = access::Role::Kiosk;
+        } else if req.kids.is_some() {
+            perms.role = access::Role::Kids;
+        }
+    }
+    if let Some(v) = req.allow_web {
+        perms.allow_web = v;
+    }
+    if let Some(v) = req.allow_app {
+        perms.allow_app = v;
+    }
+    if let Some(v) = req.allow_stream {
+        perms.allow_stream = v;
+    }
+    if let Some(v) = req.allow_download {
+        perms.allow_download = v;
+    }
+    if let Some(v) = req.allow_multiplayer {
+        perms.allow_multiplayer = v;
+    }
+    if let Some(systems) = &req.allowed_systems {
+        perms.allowed_systems = Some(systems.clone());
+    }
+    if let Some(kiosk) = &req.kiosk {
+        perms.kiosk = Some(kiosk.clone());
+    }
+    if req.kiosk_tier.is_some() || req.allowed_games.is_some() {
+        let k = perms.kiosk.get_or_insert_with(access::KioskPolicy::default);
+        if let Some(tier) = req.kiosk_tier {
+            k.tier = tier;
+        }
+        if let Some(games) = &req.allowed_games {
+            k.allowed_games = games.clone();
+        }
+    }
+    if let Some(kids) = &req.kids {
+        perms.kids = Some(kids.clone());
+    }
+    (perms, explicit_role)
+}
+
+async fn api_server_list_keys(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(resp) = check_admin(&state, &headers) {
+        return resp;
+    }
+    let keys = admin::list_keys(&state.db(), now_secs());
+    Json(keys).into_response()
 }
 
 async fn api_server_create_key(
@@ -1301,18 +1562,30 @@ async fn api_server_create_key(
         Ok(i) => i,
         Err(resp) => return resp,
     };
-    let target_profile = req.profile_id.unwrap_or_else(|| ident.profile_id.clone());
-    let client = req.client.unwrap_or_default();
+    let target_profile = req.profile_id.clone().unwrap_or_else(|| ident.profile_id.clone());
+    let client = req.client.clone().unwrap_or_default();
     let res = {
         let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        admin::create_key(&db, &req.name, &target_profile, &client, req.expires_days, now_secs())
+        let prof_is_admin = admin::is_admin(&db, &target_profile);
+        let (perms, explicit_role) = build_key_permissions(&req, &client, prof_is_admin);
+        admin::create_key_with_permissions(
+            &db,
+            &req.name,
+            &target_profile,
+            &client,
+            req.expires_days,
+            perms,
+            explicit_role,
+            now_secs(),
+        )
     };
     let public_url = public_url_for(&state, &headers);
     match res {
         Ok((info, key)) => {
             log::info!(
-                "{} made the key {} for {}",
+                "{} made the {} key {} for {}",
                 net::printable(&ident.profile_name),
+                info.role.as_str(),
                 info.id,
                 net::printable(&info.profile),
             );
@@ -1330,7 +1603,142 @@ async fn api_server_create_key(
             )
                 .into_response()
         }
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e }))).into_response(),
+        Err(e) => {
+            let status = if e.contains("no such profile") {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            (status, Json(serde_json::json!({ "error": e }))).into_response()
+        }
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct PatchKeyReq {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    client: Option<String>,
+    #[serde(default)]
+    expires_days: Option<i64>,
+    #[serde(default)]
+    role: Option<access::Role>,
+    #[serde(default)]
+    allow_web: Option<bool>,
+    #[serde(default)]
+    allow_app: Option<bool>,
+    #[serde(default)]
+    allow_stream: Option<bool>,
+    #[serde(default)]
+    allow_download: Option<bool>,
+    #[serde(default)]
+    allow_multiplayer: Option<bool>,
+    #[serde(default, deserialize_with = "some_or_null_vec")]
+    allowed_systems: Option<Option<Vec<String>>>,
+    #[serde(default)]
+    kiosk: Option<access::KioskPolicy>,
+    #[serde(default)]
+    kiosk_tier: Option<access::KioskTier>,
+    #[serde(default)]
+    allowed_games: Option<Vec<String>>,
+    #[serde(default)]
+    kids: Option<access::KidsPolicy>,
+    #[serde(default)]
+    permissions: Option<access::KeyPermissions>,
+}
+
+fn some_or_null_vec<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Option<Vec<String>>>, D::Error> {
+    Ok(Some(Option::<Vec<String>>::deserialize(d)?))
+}
+
+async fn api_server_patch_key(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<PatchKeyReq>,
+) -> Response {
+    let ident = match check_key_admin(&state, &headers) {
+        Ok(i) => i,
+        Err(resp) => return resp,
+    };
+    let now = now_secs();
+    let updated = {
+        let db = state.db();
+        let Some(existing) = admin::get_key(&db, &id, now) else {
+            return not_found("key not found");
+        };
+        let pin_role = req.role.is_some()
+            || req.permissions.is_some()
+            || req.kiosk.is_some()
+            || req.kiosk_tier.is_some()
+            || req.kids.is_some();
+        let mut perms = req.permissions.unwrap_or(existing.permissions);
+        if let Some(role) = req.role {
+            perms.role = role;
+        }
+        if let Some(v) = req.allow_web {
+            perms.allow_web = v;
+        }
+        if let Some(v) = req.allow_app {
+            perms.allow_app = v;
+        }
+        if let Some(v) = req.allow_stream {
+            perms.allow_stream = v;
+        }
+        if let Some(v) = req.allow_download {
+            perms.allow_download = v;
+        }
+        if let Some(v) = req.allow_multiplayer {
+            perms.allow_multiplayer = v;
+        }
+        if let Some(systems) = req.allowed_systems {
+            perms.allowed_systems = systems;
+        }
+        if let Some(kiosk) = req.kiosk {
+            perms.kiosk = Some(kiosk);
+        }
+        if req.kiosk_tier.is_some() || req.allowed_games.is_some() {
+            let k = perms.kiosk.get_or_insert_with(access::KioskPolicy::default);
+            if let Some(tier) = req.kiosk_tier {
+                k.tier = tier;
+            }
+            if let Some(games) = req.allowed_games {
+                k.allowed_games = games;
+            }
+        }
+        if let Some(kids) = req.kids {
+            perms.kids = Some(kids);
+        }
+        let expires_at = req
+            .expires_days
+            .map(|days| (days > 0).then_some(now + days * 86_400));
+        admin::update_key(
+            &db,
+            &id,
+            req.name.as_deref(),
+            req.client.as_deref(),
+            expires_at,
+            perms,
+            pin_role,
+            now,
+        )
+    };
+    match updated {
+        Ok(info) => {
+            log::info!(
+                "{} updated key {} (role={})",
+                net::printable(&ident.profile_name),
+                info.id,
+                info.role.as_str(),
+            );
+            gate::cut(&state);
+            state.live.library_changed();
+            Json(serde_json::json!({ "info": info })).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))).into_response(),
     }
 }
 
@@ -1352,6 +1760,339 @@ async fn api_server_revoke_key(
         gate::cut(&state);
     }
     Json(serde_json::json!({ "ok": ok })).into_response()
+}
+
+// --- Kids mode passkey and catalog ("Add to kids") endpoints ---
+
+#[derive(Deserialize, Default)]
+struct KidsGamesQuery {
+    #[serde(default)]
+    profile_id: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct KidsPasskeySetReq {
+    #[serde(default)]
+    passkey: Option<String>,
+    #[serde(default)]
+    current_passkey: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct KidsPasskeyVerifyReq {
+    #[serde(default)]
+    passkey: String,
+}
+
+#[derive(Deserialize, Default)]
+struct KidsGameMutateReq {
+    #[serde(default)]
+    key: Option<String>,
+    #[serde(default)]
+    game_id: Option<String>,
+    #[serde(default)]
+    system: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    profile_id: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct KidsGamesReplaceReq {
+    #[serde(default)]
+    keys: Vec<String>,
+    #[serde(default)]
+    profile_id: Option<String>,
+}
+
+async fn api_kids_config(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let ident = match check_auth(&state, &headers) {
+        Ok(i) => i,
+        Err(resp) => return resp,
+    };
+    let db = state.db();
+    let passkey_configured = access::passkey_configured(&db);
+    let games: Vec<String> = access::list_kids_games(&db, Some(&ident.profile_id))
+        .into_iter()
+        .map(|g| g.key)
+        .collect();
+    Json(serde_json::json!({
+        "passkey_configured": passkey_configured,
+        "kids_mode_enforced": ident.role == access::Role::Kids,
+        "can_manage": ident.is_admin,
+        "games": games,
+    }))
+    .into_response()
+}
+
+async fn api_kids_set_passkey(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<KidsPasskeySetReq>,
+) -> Response {
+    let ident = match check_admin(&state, &headers) {
+        Ok(i) => i,
+        Err(resp) => return resp,
+    };
+    let res = {
+        let db = state.db();
+        if let Some(current) = req.current_passkey.as_deref()
+            && access::passkey_configured(&db)
+            && !access::verify_passkey(&db, current)
+        {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": "current passkey is incorrect" })),
+            )
+                .into_response();
+        }
+        access::set_passkey(&db, req.passkey.as_deref())
+    };
+    match res {
+        Ok(configured) => {
+            log::info!(
+                "{} {} the kids mode passkey",
+                net::printable(&ident.profile_name),
+                if configured { "updated" } else { "cleared" },
+            );
+            state.live.kids_changed();
+            Json(serde_json::json!({ "ok": true, "passkey_configured": configured })).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_kids_verify_passkey(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<KidsPasskeyVerifyReq>,
+) -> Response {
+    let ident = match check_auth(&state, &headers) {
+        Ok(i) => i,
+        Err(resp) => return resp,
+    };
+    let bucket = format!("kids-passkey:{}:{}", ident.profile_id, net::source(&state.proxies, &headers));
+    if !state.rate_limiter.allow(&bucket, 10, std::time::Duration::from_secs(60)) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({ "ok": false, "valid": false, "error": "too many passkey attempts, try again shortly" })),
+        )
+            .into_response();
+    }
+    let valid = access::verify_passkey(&state.db(), &req.passkey);
+    if valid {
+        Json(serde_json::json!({ "ok": true, "valid": true })).into_response()
+    } else {
+        (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "ok": false, "valid": false, "error": "invalid passkey" })),
+        )
+            .into_response()
+    }
+}
+
+async fn api_kids_list_games(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<KidsGamesQuery>,
+) -> Response {
+    let ident = match check_auth(&state, &headers) {
+        Ok(i) => i,
+        Err(resp) => return resp,
+    };
+    let scope = if ident.is_admin {
+        q.profile_id.as_deref()
+    } else {
+        Some(ident.profile_id.as_str())
+    };
+    let games = access::list_kids_games(&state.db(), scope);
+    let keys: Vec<String> = games.iter().map(|g| g.key.clone()).collect();
+    Json(serde_json::json!({ "games": games, "keys": keys })).into_response()
+}
+
+fn resolve_kids_game_fields(
+    state: &AppState,
+    key: Option<&str>,
+    game_id: Option<&str>,
+    system: Option<&str>,
+    title: Option<&str>,
+) -> Result<(String, String, String, String), String> {
+    let list = state.shelf.list();
+    if let Some(gid) = game_id.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(entry) = list.file(gid)
+    {
+        let canonical = key
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(access::normalize_game_key)
+            .unwrap_or_else(|| access::canonical_game_key(entry));
+        let sys = system
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_else(|| frontend::SYSTEMS[entry.system].folder.to_owned());
+        let name = title
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| entry.name());
+        return Ok((canonical, gid.to_owned(), sys, name));
+    }
+    let raw_key = key
+        .or(game_id)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "key or game_id is required".to_owned())?;
+    let norm = access::normalize_game_key(raw_key);
+    let mut gid = game_id.unwrap_or("").trim().to_owned();
+    let mut sys = system.unwrap_or("").trim().to_ascii_lowercase();
+    let mut name = title.unwrap_or("").trim().to_owned();
+    if let Some((found_id, entry)) = list.games.iter().find(|(id, e)| {
+        id.eq_ignore_ascii_case(&norm)
+            || access::canonical_game_key(e) == norm
+            || shelf::save_key(id, e).eq_ignore_ascii_case(&norm)
+    }) {
+        if gid.is_empty() {
+            gid = found_id.clone();
+        }
+        if sys.is_empty() {
+            sys = frontend::SYSTEMS[entry.system].folder.to_owned();
+        }
+        if name.is_empty() {
+            name = entry.name();
+        }
+    } else if sys.is_empty()
+        && let Some((prefix, rest)) = norm.split_once(':')
+    {
+        sys = prefix.to_owned();
+        if name.is_empty() {
+            name = rest.to_owned();
+        }
+    }
+    Ok((norm, gid, sys, name))
+}
+
+async fn api_kids_add_game(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<KidsGameMutateReq>,
+) -> Response {
+    if let Err(resp) = check_admin(&state, &headers) {
+        return resp;
+    }
+    let scope = req
+        .profile_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(access::SHARED_KIDS_SCOPE);
+    let (key, game_id, system, title) = match resolve_kids_game_fields(
+        &state,
+        req.key.as_deref(),
+        req.game_id.as_deref(),
+        req.system.as_deref(),
+        req.title.as_deref(),
+    ) {
+        Ok(v) => v,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))).into_response(),
+    };
+    let stored = {
+        let db = state.db();
+        match access::add_kids_game(&db, scope, &key, &game_id, &system, &title, now_secs()) {
+            Ok(k) => {
+                let keys: Vec<String> = access::list_kids_games(&db, Some(scope))
+                    .into_iter()
+                    .map(|g| g.key)
+                    .collect();
+                Ok((k, keys))
+            }
+            Err(e) => Err(e),
+        }
+    };
+    match stored {
+        Ok((stored_key, keys)) => {
+            state.live.kids_changed();
+            state.live.library_changed();
+            (
+                StatusCode::CREATED,
+                Json(serde_json::json!({ "ok": true, "key": stored_key, "keys": keys })),
+            )
+                .into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_kids_remove_game(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<KidsGameMutateReq>,
+) -> Response {
+    if let Err(resp) = check_admin(&state, &headers) {
+        return resp;
+    }
+    let scope = req
+        .profile_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(access::SHARED_KIDS_SCOPE);
+    let resolved_key = req.key.clone().or_else(|| {
+        let gid = req.game_id.as_deref()?;
+        state.shelf.list().file(gid).map(access::canonical_game_key)
+    });
+    let (removed, keys) = {
+        let db = state.db();
+        let removed = access::remove_kids_game(&db, scope, resolved_key.as_deref(), req.game_id.as_deref());
+        let keys: Vec<String> = access::list_kids_games(&db, Some(scope))
+            .into_iter()
+            .map(|g| g.key)
+            .collect();
+        (removed, keys)
+    };
+    state.live.kids_changed();
+    state.live.library_changed();
+    Json(serde_json::json!({ "ok": true, "removed": removed, "keys": keys })).into_response()
+}
+
+async fn api_kids_replace_games(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<KidsGamesReplaceReq>,
+) -> Response {
+    if let Err(resp) = check_admin(&state, &headers) {
+        return resp;
+    }
+    let scope = req
+        .profile_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(access::SHARED_KIDS_SCOPE);
+    let mut entries = Vec::with_capacity(req.keys.len());
+    for raw in &req.keys {
+        if let Ok(resolved) = resolve_kids_game_fields(&state, Some(raw), None, None, None) {
+            entries.push(resolved);
+        }
+    }
+    let res = {
+        let db = state.db();
+        access::replace_kids_games(&db, scope, &entries, now_secs()).map(|()| {
+            access::list_kids_games(&db, Some(scope))
+                .into_iter()
+                .map(|g| g.key)
+                .collect::<Vec<_>>()
+        })
+    };
+    match res {
+        Ok(keys) => {
+            state.live.kids_changed();
+            state.live.library_changed();
+            Json(serde_json::json!({ "ok": true, "keys": keys })).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))).into_response(),
+    }
 }
 
 fn hotkeys_kv_key(profile_id: &str) -> String {
@@ -1385,6 +2126,13 @@ async fn api_put_hotkeys(
         Ok(i) => i,
         Err(resp) => return resp,
     };
+    if !ident.permissions.can_edit_settings() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "editing settings is disabled in kiosk mode" })),
+        )
+            .into_response();
+    }
     let kv_key = hotkeys_kv_key(&ident.profile_id);
     let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let _ = db.execute(
@@ -1423,6 +2171,13 @@ async fn api_put_settings(
         Ok(i) => i,
         Err(resp) => return resp,
     };
+    if !ident.permissions.can_edit_settings() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "editing settings is disabled in kiosk mode" })),
+        )
+            .into_response();
+    }
     let kv_key = settings_kv_key(&ident.profile_id);
     let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let _ = db.execute(
@@ -1466,6 +2221,13 @@ async fn api_put_files(
         Ok(i) => i,
         Err(resp) => return resp,
     };
+    if !ident.permissions.can_edit_settings() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "editing settings is disabled in kiosk mode" })),
+        )
+            .into_response();
+    }
     let fits = |(name, text): (&String, &Option<String>)| {
         name.len() <= 300 && text.as_ref().is_none_or(|text| text.len() <= LARGEST_FILE)
     };
@@ -1574,12 +2336,33 @@ struct StreamPatchReq {
 }
 
 async fn api_stream_capabilities(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if let Err(resp) = check_auth(&state, &headers) {
-        return resp;
+    let ident = match check_auth(&state, &headers) {
+        Ok(i) => i,
+        Err(resp) => return resp,
+    };
+    if !ident.capabilities.allow_stream {
+        return Json(serde_json::json!({
+            "streaming_available": false,
+            "session_bin": false,
+            "gpu_available": false,
+            "native_cores": Vec::<String>::new(),
+            "native_core_hellos": serde_json::Map::new(),
+            "default_stream_systems": Vec::<&str>::new(),
+        }))
+        .into_response();
     }
     let session_bin = streams::find_session_bin().is_some();
-    let native_cores = streams::list_available_native_cores(&state.data_dir);
-    let native_core_hellos = streams::native_core_hellos(&state.data_dir);
+    let native_cores: Vec<String> = streams::list_available_native_cores(&state.data_dir)
+        .into_iter()
+        .filter(|emu| ident.permissions.allows_emulator(emu))
+        .collect();
+    let mut native_core_hellos = streams::native_core_hellos(&state.data_dir);
+    native_core_hellos.retain(|emu, _| ident.permissions.allows_emulator(emu));
+    let default_stream_systems: Vec<&str> = streams::DEFAULT_STREAM_SYSTEMS
+        .iter()
+        .copied()
+        .filter(|sys| ident.permissions.allows_system(sys))
+        .collect();
     let gpu = streams::gpu_available();
     Json(serde_json::json!({
         "streaming_available": session_bin && !native_cores.is_empty(),
@@ -1587,7 +2370,7 @@ async fn api_stream_capabilities(State(state): State<Arc<AppState>>, headers: He
         "gpu_available": gpu,
         "native_cores": native_cores,
         "native_core_hellos": native_core_hellos,
-        "default_stream_systems": streams::DEFAULT_STREAM_SYSTEMS,
+        "default_stream_systems": default_stream_systems,
     }))
     .into_response()
 }
@@ -1610,12 +2393,15 @@ async fn api_launch_stream(
         Err(resp) => return resp,
     };
     if !ident.capabilities.allow_stream {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "streaming disabled for this profile" })))
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "streaming disabled for this key" })))
             .into_response();
     }
     if req.multiplayer && !ident.capabilities.allow_multiplayer {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "multiplayer disabled for this profile" })))
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "multiplayer disabled for this key" })))
             .into_response();
+    }
+    if let Err(resp) = check_game_access(&state, &ident, &req.game_id) {
+        return resp;
     }
     if !state.rate_limiter.allow(
         &format!("stream:{}", ident.profile_id),
@@ -1672,12 +2458,15 @@ async fn api_open_room(
         Err(resp) => return resp,
     };
     if !ident.capabilities.allow_stream {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "streaming disabled for this profile" })))
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "streaming disabled for this key" })))
             .into_response();
     }
     if req.listed && !ident.capabilities.allow_multiplayer {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "multiplayer disabled for this profile" })))
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "multiplayer disabled for this key" })))
             .into_response();
+    }
+    if let Err(resp) = check_game_access(&state, &ident, &req.game_id) {
+        return resp;
     }
     if !state.rate_limiter.allow(&format!("stream:{}", ident.profile_id), 10, std::time::Duration::from_secs(60)) {
         return (
@@ -1704,7 +2493,7 @@ async fn api_open_room(
 /// `GET /api/rooms`: the live rooms that the caller sees.
 async fn api_list_rooms(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     match check_auth(&state, &headers) {
-        Ok(ident) => Json(state.rooms.seen_by(&ident)).into_response(),
+        Ok(ident) => Json(rooms_for(&state, &ident)).into_response(),
         Err(resp) => resp,
     }
 }
@@ -1741,6 +2530,14 @@ async fn api_end_room(State(state): State<Arc<AppState>>, headers: HeaderMap, Ax
 
 /// `GET /api/rooms/{id}/state`: the state of the room's game as it is now, for its host, as bytes.
 async fn api_room_state(State(state): State<Arc<AppState>>, headers: HeaderMap, AxumPath(id): AxumPath<String>) -> Response {
+    let ident = match check_auth(&state, &headers) {
+        Ok(i) => i,
+        Err(resp) => return resp,
+    };
+    if !ident.permissions.can_use_save_states() {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "save states disabled for this key" })))
+            .into_response();
+    }
     let room = match hosted_room(&state, &headers, &id) {
         Ok(room) => room,
         Err(resp) => return resp,
@@ -1763,6 +2560,14 @@ async fn api_room_load_state(
     AxumPath(id): AxumPath<String>,
     body: Bytes,
 ) -> Response {
+    let ident = match check_auth(&state, &headers) {
+        Ok(i) => i,
+        Err(resp) => return resp,
+    };
+    if !ident.permissions.can_use_save_states() {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "save states disabled for this key" })))
+            .into_response();
+    }
     let room = match hosted_room(&state, &headers, &id) {
         Ok(room) => room,
         Err(resp) => return resp,
@@ -1833,8 +2638,13 @@ async fn api_room_ws(
         }
         Some(coming)
     } else if *profile == room.host.profile_id {
+        if !ident.capabilities.allow_stream {
+            return not_found("room not found or access denied");
+        }
         Some(rooms::Coming::Host)
-    } else if !ident.capabilities.allow_multiplayer {
+    } else if !ident.capabilities.allow_multiplayer || !ident.capabilities.allow_stream {
+        return not_found("room not found or access denied");
+    } else if check_game_access(&state, &ident, &room.stream().game_id).is_err() {
         return not_found("room not found or access denied");
     } else {
         match room.door(profile, wants) {
@@ -2006,6 +2816,10 @@ async fn api_patch_stream(
         Ok(i) => i,
         Err(resp) => return resp,
     };
+    if req.multiplayer && !ident.capabilities.allow_multiplayer {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "multiplayer disabled for this key" })))
+            .into_response();
+    }
     match state.streams.set_multiplayer(&id, &ident.profile_id, ident.is_admin, req.multiplayer) {
         Ok(summary) => Json(summary).into_response(),
         Err((code, msg)) => (
@@ -2052,6 +2866,10 @@ async fn api_stream_save_state(
         Ok(i) => i,
         Err(resp) => return resp,
     };
+    if !ident.permissions.can_use_save_states() {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "save states disabled for this key" })))
+            .into_response();
+    }
     let (host_profile, save_key, emu, play_session, bytes) =
         match state.streams.save_state_bytes(&id, &ident.profile_id, ident.is_admin, req.slot).await
         {
@@ -2106,6 +2924,10 @@ async fn api_stream_load_state(
         Ok(i) => i,
         Err(resp) => return resp,
     };
+    if !ident.permissions.can_use_save_states() {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "save states disabled for this key" })))
+            .into_response();
+    }
     let path = {
         let db = state.db();
         saves::path_of(&db, &state.saves_dir, &ident.profile_id, req.save_id)
@@ -2149,6 +2971,13 @@ fn resolve_stream_socket(
     id: &str,
 ) -> Result<(auth::AuthIdentity, PathBuf), Response> {
     let ident = check_auth(state, headers)?;
+    if !ident.capabilities.allow_stream {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "streaming disabled for this key" })),
+        )
+            .into_response());
+    }
     let socket = state
         .streams
         .socket_for(id, &ident.profile_id, ident.is_admin)
@@ -2225,8 +3054,214 @@ fn data_dir() -> PathBuf {
         .expect("set EMUSERVER_DATA_DIR to the folder for its data")
 }
 
+fn run_key_cli(args: &[String]) -> i32 {
+    let data_dir = data_dir();
+    let db_path = data_dir.join("emuserver.sqlite");
+    let conn = match init_db(&db_path) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+    let now = now_secs();
+    if let Err(e) = admin::init_tables(&conn, now) {
+        eprintln!("error: {e}");
+        return 1;
+    }
+    let sub = args.first().map(String::as_str).unwrap_or("help");
+    match sub {
+        "list" => {
+            let as_json = args.iter().any(|a| a == "--json");
+            let keys = admin::list_keys(&conn, now);
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&keys).unwrap_or_else(|_| "[]".into()));
+            } else if keys.is_empty() {
+                println!("No active keys.");
+            } else {
+                for k in keys {
+                    let systems = k
+                        .permissions
+                        .allowed_systems
+                        .as_ref()
+                        .map_or_else(|| "all".into(), |s| s.join(","));
+                    let tier = k
+                        .permissions
+                        .kiosk
+                        .as_ref()
+                        .map_or("-", |kiosk| kiosk.tier.as_str());
+                    println!(
+                        "{}\t{}\trole={}\ttier={}\tprofile={}\tweb={}\tapp={}\tstream={}\tdownload={}\tsystems={}\tstate={}",
+                        k.id,
+                        k.name,
+                        k.role.as_str(),
+                        tier,
+                        k.profile_id,
+                        k.permissions.allow_web,
+                        k.permissions.allow_app,
+                        k.permissions.allow_stream,
+                        k.permissions.allow_download,
+                        systems,
+                        k.state
+                    );
+                }
+            }
+            0
+        }
+        "revoke" => {
+            let Some(id) = args.get(1) else {
+                eprintln!("usage: emuserver key revoke <key-id>");
+                return 2;
+            };
+            if admin::revoke_key(&conn, id) {
+                println!("Revoked key {id}");
+                0
+            } else {
+                eprintln!("error: key not found: {id}");
+                1
+            }
+        }
+        "create" => {
+            let mut req = CreateKeyReq::default();
+            let mut as_json = false;
+            let mut i = 1;
+            let parse_bool = |raw: &str| -> Result<bool, String> {
+                match raw.trim().to_ascii_lowercase().as_str() {
+                    "true" | "1" | "yes" | "on" => Ok(true),
+                    "false" | "0" | "no" | "off" => Ok(false),
+                    _ => Err(format!("invalid boolean value: {raw}")),
+                }
+            };
+            while i < args.len() {
+                let flag = args[i].as_str();
+                if flag == "--json" {
+                    as_json = true;
+                    i += 1;
+                    continue;
+                }
+                let next = |idx: usize| -> Result<&str, String> {
+                    args.get(idx + 1).map(String::as_str).ok_or_else(|| format!("missing value for {flag}"))
+                };
+                let parsed: Result<(), String> = match flag {
+                    "--name" => next(i).map(|v| req.name = v.to_owned()),
+                    "--profile" => next(i).map(|v| req.profile_id = Some(v.to_owned())),
+                    "--client" => next(i).map(|v| req.client = Some(v.to_owned())),
+                    "--role" => next(i).and_then(|v| {
+                        access::Role::parse(v)
+                            .map(|r| req.role = Some(r))
+                            .ok_or_else(|| format!("invalid role: {v} (expected admin|user|kids|kiosk)"))
+                    }),
+                    "--web" => next(i).and_then(parse_bool).map(|v| req.allow_web = Some(v)),
+                    "--app" => next(i).and_then(parse_bool).map(|v| req.allow_app = Some(v)),
+                    "--stream" => next(i).and_then(parse_bool).map(|v| req.allow_stream = Some(v)),
+                    "--download" => next(i).and_then(parse_bool).map(|v| req.allow_download = Some(v)),
+                    "--multiplayer" => next(i).and_then(parse_bool).map(|v| req.allow_multiplayer = Some(v)),
+                    "--systems" => next(i).map(|v| {
+                        let list = v
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .collect();
+                        req.allowed_systems = Some(list);
+                    }),
+                    "--kiosk-tier" => next(i).and_then(|v| {
+                        access::KioskTier::parse(v)
+                            .map(|t| req.kiosk_tier = Some(t))
+                            .ok_or_else(|| format!("invalid kiosk tier: {v} (expected single_game|curated|systems|full)"))
+                    }),
+                    "--games" => next(i).map(|v| {
+                        let list = v
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .collect();
+                        req.allowed_games = Some(list);
+                    }),
+                    "--expires-days" => next(i).and_then(|v| {
+                        v.parse::<i64>()
+                            .map(|d| req.expires_days = Some(d))
+                            .map_err(|_| format!("invalid expires-days: {v}"))
+                    }),
+                    other => Err(format!("unknown flag: {other}")),
+                };
+                if let Err(e) = parsed {
+                    eprintln!("error: {e}");
+                    return 2;
+                }
+                i += 2;
+            }
+            if req.name.trim().is_empty() {
+                req.name = "CLI Key".into();
+            }
+            let target_profile = req.profile_id.clone().unwrap_or_else(|| "admin".into());
+            let client = req.client.clone().unwrap_or_default();
+            let prof_is_admin = admin::is_admin(&conn, &target_profile);
+            let (perms, explicit_role) = build_key_permissions(&req, &client, prof_is_admin);
+            match admin::create_key_with_permissions(
+                &conn,
+                &req.name,
+                &target_profile,
+                &client,
+                req.expires_days,
+                perms,
+                explicit_role,
+                now,
+            ) {
+                Ok((info, key)) => {
+                    if as_json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "info": info,
+                                "key": key,
+                            }))
+                            .unwrap_or_default()
+                        );
+                    } else {
+                        println!("id: {}", info.id);
+                        println!("role: {}", info.role.as_str());
+                        println!("profile: {}", info.profile_id);
+                        println!("key: {key}");
+                    }
+                    0
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    1
+                }
+            }
+        }
+        _ => {
+            eprintln!("Usage:");
+            eprintln!("  emuserver key list [--json]");
+            eprintln!("  emuserver key revoke <key-id>");
+            eprintln!("  emuserver key create --name <label> [--profile <id>] [--role admin|user|kids|kiosk]");
+            eprintln!("    [--client app|web|any] [--web true|false] [--app true|false]");
+            eprintln!("    [--stream true|false] [--download true|false] [--multiplayer true|false]");
+            eprintln!("    [--systems nes,snes] [--kiosk-tier single_game|curated|systems|full]");
+            eprintln!("    [--games g1,g2] [--expires-days N] [--json]");
+            0
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() {
+    let cli_args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(cmd) = cli_args.first().map(String::as_str) {
+        match cmd {
+            "key" | "keys" => std::process::exit(run_key_cli(&cli_args[1..])),
+            "-h" | "--help" | "help" => {
+                eprintln!("emuserver {}", VERSION);
+                eprintln!("Run with no arguments to start the server, or use:");
+                eprintln!("  emuserver key <create|list|revoke> [options]");
+                return;
+            }
+            _ => {}
+        }
+    }
     let _ = log::set_logger(&LOGGER);
     log::set_max_level(log::LevelFilter::Info);
     let bind: SocketAddr = std::env::var("EMUSERVER_BIND")
@@ -2318,12 +3353,12 @@ async fn main() {
         active_roms_dirs.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "),
     );
     if created {
-        eprintln!("  root key:  made, and in {}/root_key", data_dir.display());
+        eprintln!("  server key: made, and in {}/root_key", data_dir.display());
     } else {
-        eprintln!("  root key:  loaded from {}/root_key", data_dir.display());
+        eprintln!("  server key: loaded from {}/root_key", data_dir.display());
     }
     if !signin_env.root_sign_in {
-        eprintln!("  root key:  does not sign in (EMUSERVER_ROOT_SIGN_IN=false)");
+        eprintln!("  server key: does not sign in (EMUSERVER_ROOT_SIGN_IN=false)");
     }
     if !proxies.is_empty() {
         eprintln!("  trusted proxies: {}", proxies.text());
@@ -2458,8 +3493,18 @@ async fn main() {
             axum::routing::delete(api_server_delete_profile).patch(accounts::api_profile_patch),
         )
         .route("/api/server/folders", post(api_server_add_folder).delete(api_server_remove_folder))
-        .route("/api/server/keys", post(api_server_create_key))
-        .route("/api/server/keys/{id}", axum::routing::delete(api_server_revoke_key))
+        .route("/api/server/keys", get(api_server_list_keys).post(api_server_create_key))
+        .route("/api/server/keys/{id}", patch(api_server_patch_key).delete(api_server_revoke_key))
+        .route("/api/kids/config", get(api_kids_config))
+        .route("/api/kids/passkey", axum::routing::put(api_kids_set_passkey))
+        .route("/api/kids/passkey/verify", post(api_kids_verify_passkey))
+        .route(
+            "/api/kids/games",
+            get(api_kids_list_games)
+                .post(api_kids_add_game)
+                .put(api_kids_replace_games)
+                .delete(api_kids_remove_game),
+        )
         .route("/api/events", get(api_events))
         .route("/api/meta/ask", post(api_meta_ask))
         .route("/api/streams/capabilities", get(api_stream_capabilities))
