@@ -197,6 +197,11 @@ own saves and settings.
 
 - **A new name gets a new profile, and waits** until an admin lets it in. `EMUSERVER_HOLD_NEW_USERS=false` lets
   everybody in at once whom the provider lets in. `EMUSERVER_CREATE_USERS=false` takes nobody new.
+- **New profiles start with the default policy:** by default they get a standard `user` profile with all systems and
+  capabilities enabled (and `Own Keys` off). Set `EMUSERVER_NEW_USER_POLICY` (or edit **New User Default Policy** in
+  **Settings, Server, Sign-in**) to restrict newly created external users automatically (for example `kids`, specific
+  systems, or disabling downloads / save sync). You can also click **Edit** on any login row in **Sign-in** to adjust
+  that user's profile role, systems, and capabilities directly.
 - **Members of `EMUSERVER_ADMIN_GROUP` are admins,** and wait for nobody. The group is looked at with each sign-in.
 - **A login belongs to the account that signed in with it first.** Somebody renamed at the provider keeps their
   profile, and somebody else who takes the old name is refused. **Unbind** in the list of logins lets the next account
@@ -317,6 +322,7 @@ They are read when the server starts. Those with **yes** can also be written on 
 | `EMUSERVER_ADMIN_GROUP` | none | The group whose members are admins. | yes |
 | `EMUSERVER_CREATE_USERS` | `true` | A new name gets a profile. | yes |
 | `EMUSERVER_HOLD_NEW_USERS` | `true` | A new name waits for an admin. | yes |
+| `EMUSERVER_NEW_USER_POLICY` | standard `user` | Default profile policy (JSON `KeyPermissions`, `user` or `kids`) applied to auto-created logins. | yes |
 | `EMUSERVER_SIGN_IN_HOURS` | `12` | How long a sign-in lasts. | yes |
 | `EMUSERVER_PROXY_AUTH_USER_HEADER` | none | The proxy's header with the name. | yes |
 | `EMUSERVER_PROXY_AUTH_GROUPS_HEADER` | none | The proxy's header with the groups. | yes |

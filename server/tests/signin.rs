@@ -509,3 +509,86 @@ fn a_root_key_that_was_replaced_or_switched_off_takes_its_browsers_with_it() {
         assert_eq!(mode & 0o777, 0o600);
     }
 }
+
+#[test]
+fn new_user_default_policy_applies_to_oidc_logins_and_can_be_edited_per_profile() {
+    let provider = Provider::start();
+    let mut env = oidc_env(&provider);
+    env.push(("EMUSERVER_HOLD_NEW_USERS", "false".into()));
+    let server = Server::start(&env);
+
+    // Setting admin as the default policy for auto-created external users is refused.
+    let bad = server.ask(
+        &server.root,
+        "PUT",
+        "/api/server/signin",
+        &json!({ "new_user_policy": { "role": "admin" } }),
+    );
+    assert_eq!(bad.status, 400);
+
+    // Configure a restricted Kids default policy via PUT /api/server/signin.
+    let put = server.ask(
+        &server.root,
+        "PUT",
+        "/api/server/signin",
+        &json!({
+            "new_user_policy": {
+                "role": "kids",
+                "can_issue_keys": false,
+                "allow_web": true,
+                "allow_app": true,
+                "allow_stream": true,
+                "allow_download": false,
+                "allow_multiplayer": false,
+                "allow_save_sync": false,
+                "allowed_systems": ["nes"],
+                "kids": {
+                    "allow_save_states": true,
+                    "allow_save_delete": false,
+                    "allow_favorites_edit": false,
+                    "allow_settings": false
+                }
+            }
+        }),
+    );
+    assert_eq!(put.status, 200, "{}", put.body);
+    let view = put.json();
+    assert_eq!(view["settings"]["new_user_policy"]["from"], "page");
+    assert_eq!(view["settings"]["new_user_policy"]["value"]["role"], "kids");
+
+    // A newly auto-created OIDC user inherits that policy immediately.
+    let kid_cookie = provider
+        .sign_in(&server, json!({ "sub": "kid-1", "preferred_username": "maya" }))
+        .expect("oidc sign-in");
+    let me = server.get(&kid_cookie, "/api/me").json();
+    assert_eq!(me["authenticated"], true, "{me}");
+    assert_eq!(me["role"], "kids");
+    assert_eq!(me["permissions"]["allow_download"], false);
+    assert_eq!(me["permissions"]["allow_multiplayer"], false);
+    assert_eq!(me["permissions"]["allow_save_sync"], false);
+    assert_eq!(me["permissions"]["allowed_systems"], json!(["nes"]));
+
+    // Admin edits that login's profile via PATCH /api/server/profiles/{id}, lifting restrictions.
+    let pid = me["profile_id"].as_str().expect("profile_id").to_owned();
+    let patch = server.ask(
+        &server.root,
+        "PATCH",
+        &format!("/api/server/profiles/{pid}"),
+        &json!({
+            "role": "user",
+            "can_issue_keys": true,
+            "allow_download": true,
+            "allow_multiplayer": true,
+            "allow_save_sync": true,
+            "allowed_systems": null
+        }),
+    );
+    assert_eq!(patch.status, 200, "{}", patch.body);
+
+    let after = server.get(&kid_cookie, "/api/me").json();
+    assert_eq!(after["role"], "user");
+    assert_eq!(after["permissions"]["can_issue_keys"], true);
+    assert_eq!(after["permissions"]["allow_download"], true);
+    assert_eq!(after["permissions"]["allow_save_sync"], true);
+    assert_eq!(after["permissions"]["allowed_systems"], Value::Null);
+}

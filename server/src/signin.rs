@@ -36,6 +36,7 @@ enum Kind {
     Text,
     Bool,
     Hours,
+    Policy,
 }
 
 /// One setting: its name (and `EMUSERVER_` + its name in capitals in the environment), its kind,
@@ -121,6 +122,12 @@ const DEFS: &[Def] = &[
         default: "true",
     },
     Def {
+        name: "new_user_policy",
+        kind: Kind::Policy,
+        written: true,
+        default: "",
+    },
+    Def {
         name: "sign_in_hours",
         kind: Kind::Hours,
         written: true,
@@ -169,6 +176,44 @@ fn truthy(text: &str) -> bool {
     )
 }
 
+fn parse_policy_strict(value: &Value) -> Result<crate::access::KeyPermissions, String> {
+    let mut policy: crate::access::KeyPermissions = match value {
+        Value::Object(_) => serde_json::from_value(value.clone())
+            .map_err(|e| format!("invalid new_user_policy: {e}"))?,
+        Value::String(s) => serde_json::from_str(s.trim())
+            .map_err(|e| format!("invalid new_user_policy JSON: {e}"))?,
+        _ => return Err("'new_user_policy' must be a policy object or JSON string".into()),
+    };
+    if policy.role == crate::access::Role::Admin {
+        return Err(
+            "new user default policy cannot have role 'admin' (use admin_group instead)".into(),
+        );
+    }
+    policy.normalize(false);
+    Ok(policy)
+}
+
+fn parse_policy_lenient(value: Option<&Value>) -> crate::access::KeyPermissions {
+    let Some(value) = value else {
+        return crate::access::KeyPermissions::default_user();
+    };
+    if value.is_null() || value.as_str().is_some_and(|s| s.trim().is_empty()) {
+        return crate::access::KeyPermissions::default_user();
+    }
+    let parsed: Result<crate::access::KeyPermissions, _> = match value {
+        Value::Object(_) => serde_json::from_value(value.clone()),
+        Value::String(s) => serde_json::from_str(s.trim()),
+        _ => return crate::access::KeyPermissions::default_user(),
+    };
+    match parsed {
+        Ok(mut policy) => {
+            policy.normalize(false);
+            policy
+        }
+        Err(_) => crate::access::KeyPermissions::default_user(),
+    }
+}
+
 /// The sign-in settings in use.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Settings {
@@ -190,6 +235,8 @@ pub struct Settings {
     pub admin_group: String,
     pub create_users: bool,
     pub hold_new_users: bool,
+    /// Baseline access policy applied to newly auto-created external-auth profiles.
+    pub new_user_policy: crate::access::KeyPermissions,
     /// The longest a sign-in from elsewhere lasts, in hours; a proxy's lasts this long unused.
     pub sign_in_hours: i64,
     /// `oidc`: a browser that is not signed in goes to the provider at once.
@@ -247,6 +294,7 @@ impl Settings {
             Some(Value::Number(n)) => n.as_i64().unwrap_or(12),
             _ => text("sign_in_hours").parse::<i64>().unwrap_or(12),
         };
+        let new_user_policy = parse_policy_lenient(values.get("new_user_policy"));
         Self {
             root_sign_in: flag("root_sign_in"),
             oidc_issuer: text("oidc_issuer").trim_end_matches('/').to_owned(),
@@ -260,6 +308,7 @@ impl Settings {
             admin_group: text("admin_group"),
             create_users: flag("create_users"),
             hold_new_users: flag("hold_new_users"),
+            new_user_policy,
             sign_in_hours: hours.clamp(1, 24 * 400),
             auto_sign_in: text("auto_sign_in").to_ascii_lowercase(),
             proxy_auth_user_header: text("proxy_auth_user_header"),
@@ -283,6 +332,7 @@ impl Settings {
             "admin_group" => json!(self.admin_group),
             "create_users" => json!(self.create_users),
             "hold_new_users" => json!(self.hold_new_users),
+            "new_user_policy" => json!(self.new_user_policy),
             "sign_in_hours" => json!(self.sign_in_hours),
             "auto_sign_in" => json!(self.auto_sign_in),
             "proxy_auth_user_header" => json!(self.proxy_auth_user_header),
@@ -463,6 +513,10 @@ pub fn write(conn: &Connection, changes: &Map<String, Value>) -> Result<(), Stri
                     Some(h) if (1..=24 * 400).contains(&h) => json!(h),
                     _ => return Err(format!("'{name}' is a number of hours, from 1")),
                 }
+            }
+            Kind::Policy => {
+                let policy = parse_policy_strict(value)?;
+                json!(policy)
             }
             Kind::Text => {
                 let Some(text) = value.as_str().map(str::trim) else {
@@ -719,7 +773,13 @@ pub fn ensure_login(
                     "There is no login '{name}' on this server. Ask its admin for one."
                 )));
             }
-            let profile = crate::admin::create_profile(conn, name, now).map_err(Refused::Failed)?;
+            let profile = crate::admin::create_profile_with_policy(
+                conn,
+                name,
+                settings.new_user_policy.clone(),
+                now,
+            )
+            .map_err(Refused::Failed)?;
             let held = settings.hold_new_users && !provider_admin;
             conn.execute(
                 "INSERT INTO logins (profile_id, login, via, oidc_subject, groups, provider_admin, held,
@@ -1202,5 +1262,87 @@ mod tests {
         )
         .unwrap();
         assert!(login_of(&conn, "p_kid").is_none());
+    }
+
+    #[test]
+    fn new_user_policy_applies_to_auto_created_logins_and_refuses_admin_role() {
+        let conn = db();
+        let env_policy = r#"{"role":"user","can_issue_keys":true,"allow_download":false,"allow_save_sync":false,"allowed_systems":["nes","snes"]}"#;
+        let environment = env(&[
+            ("EMUSERVER_HOLD_NEW_USERS", "false"),
+            ("EMUSERVER_NEW_USER_POLICY", env_policy),
+            ("EMUSERVER_ADMIN_GROUP", "admins"),
+        ]);
+        assert_eq!(environment.new_user_policy.role, crate::access::Role::User);
+        assert!(environment.new_user_policy.can_issue_keys);
+        assert!(!environment.new_user_policy.allow_download);
+        assert!(!environment.new_user_policy.allow_save_sync);
+        assert_eq!(
+            environment.new_user_policy.allowed_systems,
+            Some(vec!["nes".to_owned(), "snes".to_owned()])
+        );
+
+        // Role 'admin' is refused when written through admin settings.
+        let mut bad = Map::new();
+        bad.insert("new_user_policy".into(), json!({ "role": "admin" }));
+        assert!(write(&conn, &bad).is_err());
+
+        // Overriding via page settings applies to newly auto-created logins.
+        let mut changes = Map::new();
+        changes.insert(
+            "new_user_policy".into(),
+            json!({
+                "role": "kids",
+                "allow_download": false,
+                "allow_multiplayer": false,
+                "allowed_systems": ["nes"],
+                "kids": {
+                    "allow_save_states": true,
+                    "allow_save_delete": false,
+                    "allow_favorites_edit": false,
+                    "allow_settings": false
+                }
+            }),
+        );
+        write(&conn, &changes).unwrap();
+        let current = load(&conn, &environment);
+        assert_eq!(current.new_user_policy.role, crate::access::Role::Kids);
+        assert_eq!(current.new_user_policy.allowed_systems, Some(vec!["nes".to_owned()]));
+
+        let view = admin_view(&conn, &environment);
+        assert_eq!(view["new_user_policy"]["from"], "page");
+        assert_eq!(view["new_user_policy"]["value"]["role"], "kids");
+
+        let kid_login = ensure_login(&conn, &current, "timmy", "proxy", "", &[], 100).unwrap();
+        assert!(kid_login.created && !kid_login.held && !kid_login.is_admin);
+        let stored_policy = crate::admin::profile_policy(&conn, &kid_login.profile_id).unwrap();
+        assert_eq!(stored_policy.role, crate::access::Role::Kids);
+        assert!(!stored_policy.allow_download);
+        assert!(!stored_policy.allow_multiplayer);
+        assert_eq!(stored_policy.allowed_systems, Some(vec!["nes".to_owned()]));
+
+        // A user in admin_group gets admin while in the group, and drops back to the stored
+        // default policy if removed from the group later.
+        let adm = ensure_login(&conn, &current, "dana", "proxy", "", &["admins".into()], 100).unwrap();
+        assert!(adm.is_admin);
+        assert_eq!(
+            crate::admin::profile_policy(&conn, &adm.profile_id).unwrap().role,
+            crate::access::Role::Admin
+        );
+        let demoted = ensure_login(&conn, &current, "dana", "proxy", "", &[], 200).unwrap();
+        assert!(!demoted.is_admin);
+        assert_eq!(
+            crate::admin::profile_policy(&conn, &demoted.profile_id).unwrap().role,
+            crate::access::Role::Kids
+        );
+
+        // Clearing the page override hands control back to EMUSERVER_NEW_USER_POLICY.
+        let mut reset = Map::new();
+        reset.insert("new_user_policy".into(), Value::Null);
+        write(&conn, &reset).unwrap();
+        let reverted = load(&conn, &environment);
+        assert_eq!(reverted.new_user_policy.role, crate::access::Role::User);
+        assert!(reverted.new_user_policy.can_issue_keys);
+        assert!(!reverted.new_user_policy.allow_save_sync);
     }
 }

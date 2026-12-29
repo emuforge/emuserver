@@ -255,15 +255,6 @@ pub fn profile_role(conn: &Connection, id: &str) -> Option<(String, bool)> {
     .ok()
 }
 
-/// Creates a new player profile (virtual user) with default `user` baseline policy.
-pub fn create_profile(
-    conn: &Connection,
-    raw_name: &str,
-    now_secs: i64,
-) -> Result<ProfileInfo, String> {
-    create_profile_with_policy(conn, raw_name, KeyPermissions::default(), now_secs)
-}
-
 /// Creates a new player profile (virtual user) with a baseline access policy.
 pub fn create_profile_with_policy(
     conn: &Connection,
