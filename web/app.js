@@ -1186,7 +1186,7 @@ async function dispatchFrontAction(raw) {
     }
   } else if (msg.action === "server_copy") {
     if (msg.text && navigator.clipboard) {
-      navigator.clipboard.writeText(msg.text).then(() => toast("Copied the pairing key")).catch(() => {});
+      navigator.clipboard.writeText(msg.text).then(() => toast(msg.message || "Copied to clipboard")).catch(() => {});
     }
   } else if (msg.action === "server_create_profile") {
     const { action: _action, ...payload } = msg;
