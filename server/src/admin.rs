@@ -34,6 +34,7 @@ pub struct ApiKeyInfo {
     pub client: String,
     pub role: Role,
     pub can_issue_keys: bool,
+    pub is_profile_key: bool,
     pub permissions: KeyPermissions,
     pub created_at: i64,
     pub last_used: Option<i64>,
@@ -66,6 +67,7 @@ pub fn init_tables(conn: &Connection, now_secs: i64) -> Result<(), String> {
              client TEXT NOT NULL DEFAULT '',
              role TEXT NOT NULL DEFAULT '',
              permissions TEXT NOT NULL DEFAULT '',
+             is_profile_key INTEGER NOT NULL DEFAULT 0,
              expires_at INTEGER,
              created_at INTEGER NOT NULL,
              last_used INTEGER,
@@ -82,6 +84,7 @@ pub fn init_tables(conn: &Connection, now_secs: i64) -> Result<(), String> {
         "ALTER TABLE api_keys ADD COLUMN client TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE api_keys ADD COLUMN role TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE api_keys ADD COLUMN permissions TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE api_keys ADD COLUMN is_profile_key INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE api_keys ADD COLUMN expires_at INTEGER",
         "ALTER TABLE sessions ADD COLUMN profile_id TEXT NOT NULL DEFAULT 'admin'",
         "ALTER TABLE sessions ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 1",
@@ -154,14 +157,12 @@ pub fn profile_policy(conn: &Connection, id: &str) -> Option<KeyPermissions> {
         )
         .ok()?;
     let prof_is_admin = is_admin(conn, id);
-    let passkey_configured = crate::access::passkey_configured(conn);
     Some(crate::access::parse_profile_policy(
         id,
         &role_col,
         &perms_json,
         prof_is_admin,
         can_issue != 0,
-        passkey_configured,
     ))
 }
 
@@ -176,7 +177,6 @@ fn active_key_count(conn: &Connection, profile_id: &str) -> usize {
 
 /// Fetches a single profile summary by ID.
 pub fn get_profile(conn: &Connection, id: &str) -> Option<ProfileInfo> {
-    let passkey_configured = crate::access::passkey_configured(conn);
     let (id, name, is_admin_col, role_col, perms_json, can_issue, created_at): (
         String,
         String,
@@ -211,7 +211,6 @@ pub fn get_profile(conn: &Connection, id: &str) -> Option<ProfileInfo> {
         &perms_json,
         prof_is_admin,
         can_issue != 0,
-        passkey_configured,
     );
     let key_count = active_key_count(conn, &id);
     Some(ProfileInfo {
@@ -277,8 +276,7 @@ pub fn create_profile_with_policy(
         return Err("profile name cannot be empty".into());
     }
     let is_admin_flag = policy.role == Role::Admin;
-    let passkey_configured = crate::access::passkey_configured(conn);
-    policy.normalize(is_admin_flag, passkey_configured);
+    policy.normalize(is_admin_flag);
     let perms_json = serde_json::to_string(&policy)
         .map_err(|e| format!("serialize profile permissions: {e}"))?;
     let id = format!("p_{}", random_hex(4)?);
@@ -317,8 +315,7 @@ pub fn update_profile_policy(
         return get_profile(conn, id).ok_or_else(|| "there is no such profile".into());
     }
     let is_admin_flag = policy.role == Role::Admin;
-    let passkey_configured = crate::access::passkey_configured(conn);
-    policy.normalize(is_admin_flag, passkey_configured);
+    policy.normalize(is_admin_flag);
     let perms_json = serde_json::to_string(&policy)
         .map_err(|e| format!("serialize profile permissions: {e}"))?;
     let next_name = name
@@ -342,13 +339,61 @@ pub fn update_profile_policy(
     get_profile(conn, id).ok_or_else(|| "there is no such profile".into())
 }
 
-/// Revokes all active access keys belonging to `profile_id` and returns how many were revoked.
+/// Revokes all active access keys (both primary Profile Key and child App Keys) under `profile_id`.
 pub fn revoke_profile_keys(conn: &Connection, profile_id: &str) -> usize {
     conn.execute(
         "UPDATE api_keys SET revoked = 1 WHERE profile_id = ?1 AND revoked = 0",
         params![profile_id],
     )
     .unwrap_or(0)
+}
+
+/// Revokes all active Level-2 child App Keys (`is_profile_key = 0`) under `profile_id`, leaving
+/// the profile's primary Profile Key intact.
+pub fn revoke_profile_app_keys(conn: &Connection, profile_id: &str) -> usize {
+    conn.execute(
+        "UPDATE api_keys SET revoked = 1 WHERE profile_id = ?1 AND COALESCE(is_profile_key, 0) = 0 AND revoked = 0",
+        params![profile_id],
+    )
+    .unwrap_or(0)
+}
+
+/// Revokes any existing primary Profile Key for `profile_id` and mints a fresh Level-1 primary
+/// Profile Key (`is_profile_key = 1`) that dynamically inherits the profile's policy.
+pub fn mint_profile_key(
+    conn: &Connection,
+    profile_id: &str,
+    now_secs: i64,
+) -> Result<(ProfileInfo, ApiKeyInfo, String), String> {
+    if profile_id == "admin" {
+        return Err("the root admin profile uses the server key".into());
+    }
+    let Some(prof) = get_profile(conn, profile_id) else {
+        return Err("profile not found".into());
+    };
+    let _ = conn.execute(
+        "UPDATE api_keys SET revoked = 1 WHERE profile_id = ?1 AND COALESCE(is_profile_key, 0) = 1 AND revoked = 0",
+        params![profile_id],
+    );
+    let label = format!("{} Profile Key", prof.name);
+    let mut mask = KeyPermissions::full_admin();
+    mask.can_issue_keys = true;
+    let (key_info, secret) = create_key_with_permissions(
+        conn,
+        NewKey {
+            name: &label,
+            profile_id,
+            client: "",
+            expires_days: None,
+            permissions: mask,
+            explicit_role: false,
+            is_profile_key: true,
+        },
+        now_secs,
+    )?;
+    let updated_profile =
+        get_profile(conn, profile_id).ok_or_else(|| "profile not found".to_owned())?;
+    Ok((updated_profile, key_info, secret))
 }
 
 /// Deletes a profile (never `admin`), with its ways in and what it kept here. Its saves stay in the
@@ -359,8 +404,6 @@ pub fn delete_profile(conn: &Connection, id: &str) -> bool {
     }
     let _ = conn.execute("UPDATE api_keys SET revoked = 1 WHERE profile_id = ?1", params![id]);
     crate::auth::delete_sessions_of(conn, id);
-    // An admin who looks at it is back at their own.
-    let _ = conn.execute("UPDATE sessions SET profile_id = owner WHERE profile_id = ?1", params![id]);
     let _ = conn.execute("DELETE FROM files WHERE profile = ?1", params![id]);
     let _ = conn.execute("DELETE FROM play_history WHERE profile_id = ?1", params![id]);
     let _ = conn.execute(
@@ -435,6 +478,7 @@ pub struct NewKey<'a> {
     pub expires_days: Option<i64>,
     pub permissions: KeyPermissions,
     pub explicit_role: bool,
+    pub is_profile_key: bool,
 }
 
 /// Parameters for updating an existing access key via [`update_key`].
@@ -454,7 +498,15 @@ pub fn create_key_with_permissions(
     spec: NewKey<'_>,
     now_secs: i64,
 ) -> Result<(ApiKeyInfo, String), String> {
-    let NewKey { name, profile_id, client, expires_days, mut permissions, explicit_role } = spec;
+    let NewKey {
+        name,
+        profile_id,
+        client,
+        expires_days,
+        mut permissions,
+        explicit_role,
+        is_profile_key,
+    } = spec;
     let clean_name = name.trim();
     let label = if clean_name.is_empty() { "Client Key" } else { clean_name };
     let Some((prof_name, _)) = profile_role(conn, profile_id) else {
@@ -463,9 +515,8 @@ pub fn create_key_with_permissions(
     let prof_policy = profile_policy(conn, profile_id)
         .ok_or_else(|| "there is no such profile".to_owned())?;
     let prof_is_admin = is_admin(conn, profile_id);
-    let passkey_configured = crate::access::passkey_configured(conn);
-    permissions.normalize(prof_is_admin, passkey_configured);
-    let effective = prof_policy.intersect(&permissions, passkey_configured);
+    permissions.normalize(prof_is_admin);
+    let effective = prof_policy.intersect(&permissions);
     let perms_json = serde_json::to_string(&permissions)
         .map_err(|e| format!("serialize key permissions: {e}"))?;
     let stored_role = if explicit_role { permissions.role.as_str() } else { "" };
@@ -476,8 +527,8 @@ pub fn create_key_with_permissions(
     let hash = sha256_hex(format!("emuserver-key {secret}").as_bytes());
     let prefix = format!("efk_{id}_...");
     conn.execute(
-        "INSERT INTO api_keys (id, name, prefix, secret_hash, profile_id, client, role, permissions, expires_at, created_at, revoked)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0)",
+        "INSERT INTO api_keys (id, name, prefix, secret_hash, profile_id, client, role, permissions, is_profile_key, expires_at, created_at, revoked)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0)",
         params![
             id,
             label,
@@ -487,6 +538,7 @@ pub fn create_key_with_permissions(
             client.trim(),
             stored_role,
             perms_json,
+            i64::from(is_profile_key),
             expires_at,
             now_secs
         ],
@@ -501,6 +553,7 @@ pub fn create_key_with_permissions(
         client: client.trim().to_owned(),
         role: effective.role,
         can_issue_keys: effective.can_issue_keys,
+        is_profile_key,
         permissions: effective,
         created_at: now_secs,
         last_used: None,
@@ -515,26 +568,20 @@ fn effective_key_permissions(
     profile_id: &str,
     role_col: &str,
     perms_json: &str,
-    passkey_configured: bool,
 ) -> Option<KeyPermissions> {
     let prof_policy = profile_policy(conn, profile_id)?;
     let prof_is_admin = prof_policy.role == Role::Admin;
-    let stored = crate::access::parse_stored_permissions(
-        role_col,
-        perms_json,
-        prof_is_admin,
-        passkey_configured,
-    );
-    Some(prof_policy.intersect(&stored, passkey_configured))
+    let stored = crate::access::parse_stored_permissions(role_col, perms_json, prof_is_admin);
+    Some(prof_policy.intersect(&stored))
 }
 
 /// Fetches one unrevoked key summary by ID.
 pub fn get_key(conn: &Connection, id: &str, now_secs: i64) -> Option<ApiKeyInfo> {
-    let passkey_configured = crate::access::passkey_configured(conn);
     let row = conn
         .query_row(
             "SELECT id, name, prefix, COALESCE(profile_id, 'admin'), COALESCE(client, ''),
                     COALESCE(role, ''), COALESCE(permissions, ''),
+                    COALESCE(is_profile_key, 0),
                     created_at, last_used, expires_at
              FROM api_keys WHERE id = ?1 AND revoked = 0",
             params![id],
@@ -547,16 +594,28 @@ pub fn get_key(conn: &Connection, id: &str, now_secs: i64) -> Option<ApiKeyInfo>
                     row.get::<_, String>(4)?,
                     row.get::<_, String>(5)?,
                     row.get::<_, String>(6)?,
-                    row.get::<_, i64>(7)?,
-                    row.get::<_, Option<i64>>(8)?,
+                    row.get::<_, i64>(7)? != 0,
+                    row.get::<_, i64>(8)?,
                     row.get::<_, Option<i64>>(9)?,
+                    row.get::<_, Option<i64>>(10)?,
                 ))
             },
         )
         .ok()?;
-    let (id, name, prefix, profile_id, client, role_col, perms_json, created_at, last_used, expires_at) = row;
-    let permissions =
-        effective_key_permissions(conn, &profile_id, &role_col, &perms_json, passkey_configured)?;
+    let (
+        id,
+        name,
+        prefix,
+        profile_id,
+        client,
+        role_col,
+        perms_json,
+        is_profile_key,
+        created_at,
+        last_used,
+        expires_at,
+    ) = row;
+    let permissions = effective_key_permissions(conn, &profile_id, &role_col, &perms_json)?;
     let state = if expires_at.is_some_and(|e| e <= now_secs) {
         "expired".to_owned()
     } else {
@@ -571,6 +630,7 @@ pub fn get_key(conn: &Connection, id: &str, now_secs: i64) -> Option<ApiKeyInfo>
         client,
         role: permissions.role,
         can_issue_keys: permissions.can_issue_keys,
+        is_profile_key,
         permissions,
         created_at,
         last_used,
@@ -596,9 +656,8 @@ pub fn update_key(
     let prof_policy = profile_policy(conn, &existing.profile_id)
         .ok_or_else(|| "profile not found".to_owned())?;
     let prof_is_admin = is_admin(conn, &existing.profile_id);
-    let passkey_configured = crate::access::passkey_configured(conn);
-    permissions.normalize(prof_is_admin, passkey_configured);
-    let effective = prof_policy.intersect(&permissions, passkey_configured);
+    permissions.normalize(prof_is_admin);
+    let effective = prof_policy.intersect(&permissions);
     let perms_json = serde_json::to_string(&effective)
         .map_err(|e| format!("serialize key permissions: {e}"))?;
     let stored_role = if pin_role || !existing_role_col.trim().is_empty() {
@@ -634,27 +693,38 @@ pub fn update_key(
 
 /// Lists all active (unrevoked) pairing/application keys with profile, role, permissions & expiry state.
 pub fn list_keys(conn: &Connection, now_secs: i64) -> Vec<ApiKeyInfo> {
-    list_keys_filtered(conn, None, now_secs)
+    list_keys_filtered(conn, None, true, now_secs)
 }
 
-/// Lists active (unrevoked) keys belonging to a specific `profile_id`.
-pub fn list_keys_for_profile(conn: &Connection, profile_id: &str, now_secs: i64) -> Vec<ApiKeyInfo> {
-    list_keys_filtered(conn, Some(profile_id), now_secs)
+/// Lists active (unrevoked) Level-2 child App Keys (`is_profile_key = 0`) belonging to `profile_id`.
+pub fn list_app_keys_for_profile(
+    conn: &Connection,
+    profile_id: &str,
+    now_secs: i64,
+) -> Vec<ApiKeyInfo> {
+    list_keys_filtered(conn, Some(profile_id), false, now_secs)
 }
 
 fn list_keys_filtered(
     conn: &Connection,
     only_profile: Option<&str>,
+    include_profile_keys: bool,
     now_secs: i64,
 ) -> Vec<ApiKeyInfo> {
-    let passkey_configured = crate::access::passkey_configured(conn);
     let raw_rows: Vec<_> = if let Some(pid) = only_profile {
-        let Ok(mut stmt) = conn.prepare(
+        let sql = if include_profile_keys {
             "SELECT id, name, prefix, COALESCE(profile_id, 'admin'), COALESCE(client, ''),
-                    COALESCE(role, ''), COALESCE(permissions, ''),
+                    COALESCE(role, ''), COALESCE(permissions, ''), COALESCE(is_profile_key, 0),
                     created_at, last_used, expires_at
-             FROM api_keys WHERE revoked = 0 AND profile_id = ?1 ORDER BY created_at DESC",
-        ) else {
+             FROM api_keys WHERE revoked = 0 AND profile_id = ?1 ORDER BY created_at DESC"
+        } else {
+            "SELECT id, name, prefix, COALESCE(profile_id, 'admin'), COALESCE(client, ''),
+                    COALESCE(role, ''), COALESCE(permissions, ''), COALESCE(is_profile_key, 0),
+                    created_at, last_used, expires_at
+             FROM api_keys WHERE revoked = 0 AND profile_id = ?1 AND COALESCE(is_profile_key, 0) = 0
+             ORDER BY created_at DESC"
+        };
+        let Ok(mut stmt) = conn.prepare(sql) else {
             return Vec::new();
         };
         let Ok(rows) = stmt.query_map(params![pid], |row| {
@@ -666,9 +736,10 @@ fn list_keys_filtered(
                 row.get::<_, String>(4)?,
                 row.get::<_, String>(5)?,
                 row.get::<_, String>(6)?,
-                row.get::<_, i64>(7)?,
-                row.get::<_, Option<i64>>(8)?,
+                row.get::<_, i64>(7)? != 0,
+                row.get::<_, i64>(8)?,
                 row.get::<_, Option<i64>>(9)?,
+                row.get::<_, Option<i64>>(10)?,
             ))
         }) else {
             return Vec::new();
@@ -677,7 +748,7 @@ fn list_keys_filtered(
     } else {
         let Ok(mut stmt) = conn.prepare(
             "SELECT id, name, prefix, COALESCE(profile_id, 'admin'), COALESCE(client, ''),
-                    COALESCE(role, ''), COALESCE(permissions, ''),
+                    COALESCE(role, ''), COALESCE(permissions, ''), COALESCE(is_profile_key, 0),
                     created_at, last_used, expires_at
              FROM api_keys WHERE revoked = 0 ORDER BY created_at DESC",
         ) else {
@@ -692,9 +763,10 @@ fn list_keys_filtered(
                 row.get::<_, String>(4)?,
                 row.get::<_, String>(5)?,
                 row.get::<_, String>(6)?,
-                row.get::<_, i64>(7)?,
-                row.get::<_, Option<i64>>(8)?,
+                row.get::<_, i64>(7)? != 0,
+                row.get::<_, i64>(8)?,
                 row.get::<_, Option<i64>>(9)?,
+                row.get::<_, Option<i64>>(10)?,
             ))
         }) else {
             return Vec::new();
@@ -702,9 +774,22 @@ fn list_keys_filtered(
         rows.flatten().collect()
     };
     let mut out = Vec::with_capacity(raw_rows.len());
-    for (id, name, prefix, profile_id, client, role_col, perms_json, created_at, last_used, expires_at) in raw_rows {
+    for (
+        id,
+        name,
+        prefix,
+        profile_id,
+        client,
+        role_col,
+        perms_json,
+        is_profile_key,
+        created_at,
+        last_used,
+        expires_at,
+    ) in raw_rows
+    {
         let Some(permissions) =
-            effective_key_permissions(conn, &profile_id, &role_col, &perms_json, passkey_configured)
+            effective_key_permissions(conn, &profile_id, &role_col, &perms_json)
         else {
             continue;
         };
@@ -722,6 +807,7 @@ fn list_keys_filtered(
             client,
             role: permissions.role,
             can_issue_keys: permissions.can_issue_keys,
+            is_profile_key,
             permissions,
             created_at,
             last_used,
@@ -754,8 +840,7 @@ pub fn active_key_permissions(
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .ok()?;
-    let passkey_configured = crate::access::passkey_configured(conn);
-    effective_key_permissions(conn, &profile_id, &role_col, &perms_json, passkey_configured)
+    effective_key_permissions(conn, &profile_id, &role_col, &perms_json)
 }
 
 /// The name that a key was given, such as of the device that has it.
@@ -823,9 +908,7 @@ pub fn verify_api_key_for_channel(
     );
     let (prof_name, _) = profile_role(conn, &profile_id)?;
     let prof_is_admin = is_admin(conn, &profile_id);
-    let passkey_configured = crate::access::passkey_configured(conn);
-    let permissions =
-        effective_key_permissions(conn, &profile_id, &role_col, &perms_json, passkey_configured)?;
+    let permissions = effective_key_permissions(conn, &profile_id, &role_col, &perms_json)?;
     // A login's keys sleep while it has no sign-in, and wake at its next one.
     let shut_out = crate::signin::shut_out(conn, &profile_id)
         .or_else(|| (!crate::signin::keys_awake(conn, &profile_id, now_secs)).then_some("dormant"))

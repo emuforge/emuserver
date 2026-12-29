@@ -137,7 +137,7 @@ fn save_key_allowed(
     if !ident.permissions.allows_system(system) {
         return false;
     }
-    if !matches!(ident.role, access::Role::Kids | access::Role::Kiosk) {
+    if ident.role != access::Role::Kids {
         return true;
     }
     let list = state.shelf.list();
@@ -182,9 +182,7 @@ fn check_save_id_access(
 
 fn rooms_for(state: &AppState, who: &auth::AuthIdentity) -> Vec<rooms::Listed> {
     let mut rooms = state.rooms.seen_by(who);
-    if who.permissions.allowed_systems.is_none()
-        && !matches!(who.role, access::Role::Kids | access::Role::Kiosk)
-    {
+    if who.permissions.allowed_systems.is_none() && who.role != access::Role::Kids {
         return rooms;
     }
     let list = state.shelf.list();
@@ -196,7 +194,7 @@ fn rooms_for(state: &AppState, who: &auth::AuthIdentity) -> Vec<rooms::Listed> {
         if !who.permissions.allows_system(&room.system) {
             return false;
         }
-        if matches!(who.role, access::Role::Kids | access::Role::Kiosk) {
+        if who.role == access::Role::Kids {
             return list
                 .file(&room.game_id)
                 .is_some_and(|entry| who.permissions.check_game(&room.game_id, entry, &kids_keys).is_ok());
@@ -1427,24 +1425,23 @@ async fn api_server_info(State(state): State<Arc<AppState>>, headers: HeaderMap)
         .count();
     let now = now_secs();
     let list = state.shelf.list();
-    let (folders, keys, profiles, kids_passkey_configured, kids_entries, kids_key_set) = {
+    let (folders, keys, profiles, kids_entries, kids_key_set) = {
         let db = state.db();
         let folders = if ident.is_admin { admin::list_folders(&db) } else { Vec::new() };
         let keys = if ident.is_admin {
             admin::list_keys(&db, now)
         } else if ident.can_issue_keys {
-            admin::list_keys_for_profile(&db, &ident.profile_id, now)
+            admin::list_app_keys_for_profile(&db, &ident.profile_id, now)
         } else {
             Vec::new()
         };
-        let passkey_ok = access::passkey_configured(&db);
         let kids_entries = access::list_kids_games(&db, Some(&ident.profile_id));
         let kids_set = if ident.role == access::Role::Kids {
             access::kids_key_set(&db, &ident.profile_id)
         } else {
             std::collections::HashSet::new()
         };
-        (folders, keys, profiles_for(&db, &ident), passkey_ok, kids_entries, kids_set)
+        (folders, keys, profiles_for(&db, &ident), kids_entries, kids_set)
     };
     let visible_games = list
         .games
@@ -1468,7 +1465,6 @@ async fn api_server_info(State(state): State<Arc<AppState>>, headers: HeaderMap)
         "folders": folders.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
         "profiles": profiles,
         "keys": keys,
-        "kids_passkey_configured": kids_passkey_configured,
         "kids_games": kids_games,
         "has_igdb": !creds.igdb_client_id.is_empty() && !creds.igdb_client_secret.is_empty(),
         "has_sgdb": !creds.steamgriddb_api_key.is_empty(),
@@ -1498,42 +1494,26 @@ struct ProfileCreateReq {
     #[serde(default)]
     allowed_systems: Option<Vec<String>>,
     #[serde(default)]
-    kiosk: Option<access::KioskPolicy>,
-    #[serde(default)]
-    kiosk_tier: Option<access::KioskTier>,
-    #[serde(default)]
-    allowed_games: Option<Vec<String>>,
-    #[serde(default)]
     kids: Option<access::KidsPolicy>,
     #[serde(default)]
     permissions: Option<access::KeyPermissions>,
 }
 
 fn build_profile_policy(req: &ProfileCreateReq) -> Result<access::KeyPermissions, &'static str> {
-    let wants_kiosk = req.kiosk.is_some() || req.kiosk_tier.is_some() || req.allowed_games.is_some();
     let wants_kids = req.kids.is_some();
-    if wants_kiosk && wants_kids {
-        return Err("cannot combine kiosk and kids policies on one profile");
-    }
-    if let Some(explicit) = req.role {
-        if wants_kiosk && explicit != access::Role::Kiosk {
-            return Err("kiosk policy requires role 'kiosk'");
-        }
-        if wants_kids && explicit != access::Role::Kids {
-            return Err("kids policy requires role 'kids'");
-        }
+    if let Some(explicit) = req.role
+        && wants_kids
+        && explicit != access::Role::Kids
+    {
+        return Err("kids policy requires role 'kids'");
     }
     let mut policy = req.permissions.clone().unwrap_or_default();
     if let Some(role) = req.role {
         policy.role = role;
     } else if req.is_admin == Some(true) {
         policy.role = access::Role::Admin;
-    } else if req.permissions.is_none() {
-        if wants_kiosk {
-            policy.role = access::Role::Kiosk;
-        } else if wants_kids {
-            policy.role = access::Role::Kids;
-        }
+    } else if req.permissions.is_none() && wants_kids {
+        policy.role = access::Role::Kids;
     }
     if let Some(v) = req.can_issue_keys {
         policy.can_issue_keys = v;
@@ -1556,27 +1536,10 @@ fn build_profile_policy(req: &ProfileCreateReq) -> Result<access::KeyPermissions
     if let Some(systems) = &req.allowed_systems {
         policy.allowed_systems = Some(systems.clone());
     }
-    if let Some(kiosk) = &req.kiosk {
-        policy.kiosk = Some(kiosk.clone());
-    }
-    if req.kiosk_tier.is_some() || req.allowed_games.is_some() {
-        let k = policy.kiosk.get_or_insert_with(access::KioskPolicy::default);
-        if let Some(tier) = req.kiosk_tier {
-            k.tier = tier;
-        }
-        if let Some(games) = &req.allowed_games {
-            k.allowed_games = games.clone();
-        }
-    }
     if let Some(kids) = &req.kids {
         policy.kids = Some(kids.clone());
     }
     Ok(policy)
-}
-
-#[derive(Deserialize)]
-struct ProfileSwitchReq {
-    id: String,
 }
 
 /// The profiles that somebody is told of: all of them an admin, and anybody else their own.
@@ -1599,20 +1562,116 @@ async fn api_server_create_profile(
     headers: HeaderMap,
     Json(req): Json<ProfileCreateReq>,
 ) -> Response {
-    if let Err(resp) = check_admin(&state, &headers) {
-        return resp;
-    }
+    let ident = match check_admin(&state, &headers) {
+        Ok(i) => i,
+        Err(resp) => return resp,
+    };
     let policy = match build_profile_policy(&req) {
         Ok(p) => p,
         Err(e) => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))).into_response(),
     };
+    let now = now_secs();
     let res = {
         let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        admin::create_profile_with_policy(&db, &req.name, policy, now_secs())
+        admin::create_profile_with_policy(&db, &req.name, policy, now)
+            .and_then(|created| admin::mint_profile_key(&db, &created.id, now))
     };
+    let public_url = public_url_for(&state, &headers);
     match res {
-        Ok(p) => (StatusCode::CREATED, Json(p)).into_response(),
+        Ok((profile, key_info, key)) => {
+            log::info!(
+                "{} created profile {} ({}) and minted primary profile key {}",
+                net::printable(&ident.profile_name),
+                net::printable(&profile.name),
+                profile.role.as_str(),
+                key_info.id,
+            );
+            let pairing_string = if public_url.is_empty() {
+                key.clone()
+            } else {
+                format!("{key}@{public_url}")
+            };
+            let browser_url = if public_url.is_empty() {
+                format!("/#key={key}")
+            } else {
+                format!("{public_url}/#key={key}")
+            };
+            (
+                StatusCode::CREATED,
+                Json(serde_json::json!({
+                    "id": profile.id,
+                    "name": profile.name,
+                    "is_admin": profile.is_admin,
+                    "role": profile.role,
+                    "can_issue_keys": profile.can_issue_keys,
+                    "permissions": profile.permissions,
+                    "key_count": profile.key_count,
+                    "created_at": profile.created_at,
+                    "profile": profile,
+                    "key": key,
+                    "pairing_string": pairing_string,
+                    "browser_url": browser_url,
+                    "public_url": public_url,
+                    "key_info": key_info,
+                })),
+            )
+                .into_response()
+        }
         Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_server_regenerate_profile_key(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let ident = match check_key_admin(&state, &headers) {
+        Ok(i) => i,
+        Err(resp) => return resp,
+    };
+    let res = {
+        let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        admin::mint_profile_key(&db, &id, now_secs())
+    };
+    let public_url = public_url_for(&state, &headers);
+    match res {
+        Ok((profile, key_info, key)) => {
+            log::info!(
+                "{} regenerated primary profile key for {} (new key {})",
+                net::printable(&ident.profile_name),
+                net::printable(&profile.name),
+                key_info.id,
+            );
+            gate::cut(&state);
+            let pairing_string = if public_url.is_empty() {
+                key.clone()
+            } else {
+                format!("{key}@{public_url}")
+            };
+            let browser_url = if public_url.is_empty() {
+                format!("/#key={key}")
+            } else {
+                format!("{public_url}/#key={key}")
+            };
+            Json(serde_json::json!({
+                "profile": profile,
+                "key": key,
+                "pairing_string": pairing_string,
+                "browser_url": browser_url,
+                "public_url": public_url,
+                "key_info": key_info,
+            }))
+            .into_response()
+        }
+        Err(e) => {
+            let status = if e.contains("not found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (status, Json(serde_json::json!({ "error": e }))).into_response()
+        }
     }
 }
 
@@ -1637,7 +1696,11 @@ async fn api_server_revoke_profile_keys(
         if admin::profile_role(&db, &id).is_none() {
             return not_found("profile not found");
         }
-        admin::revoke_profile_keys(&db, &id)
+        if is_global {
+            admin::revoke_profile_keys(&db, &id)
+        } else {
+            admin::revoke_profile_app_keys(&db, &id)
+        }
     };
     if revoked > 0 {
         log::info!(
@@ -1669,28 +1732,6 @@ async fn api_server_delete_profile(
         gate::end_all_of(&state, &id, "The host is not on this server any more");
     }
     Json(serde_json::json!({ "ok": ok })).into_response()
-}
-
-async fn api_server_switch_profile(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Json(req): Json<ProfileSwitchReq>,
-) -> Response {
-    let ident = match check_admin(&state, &headers) {
-        Ok(i) => i,
-        Err(resp) => return resp,
-    };
-    let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some((name, _)) = admin::profile_role(&db, &req.id) else {
-        return (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "profile not found" })))
-            .into_response();
-    };
-    if let Some(tok) = ident.session_token {
-        let ok = auth::switch_session_profile(&db, &tok, &req.id);
-        return Json(serde_json::json!({ "ok": ok, "profile_id": req.id, "name": name })).into_response();
-    }
-    Json(serde_json::json!({ "ok": false, "error": "profile switching requires a browser session" }))
-        .into_response()
 }
 
 #[derive(Deserialize)]
@@ -1752,12 +1793,6 @@ struct CreateKeyReq {
     #[serde(default)]
     allowed_systems: Option<Vec<String>>,
     #[serde(default)]
-    kiosk: Option<access::KioskPolicy>,
-    #[serde(default)]
-    kiosk_tier: Option<access::KioskTier>,
-    #[serde(default)]
-    allowed_games: Option<Vec<String>>,
-    #[serde(default)]
     kids: Option<access::KidsPolicy>,
     #[serde(default)]
     permissions: Option<access::KeyPermissions>,
@@ -1770,8 +1805,6 @@ fn build_key_permissions(
 ) -> (access::KeyPermissions, bool) {
     let explicit_role = req.role.is_some()
         || req.permissions.is_some()
-        || req.kiosk.is_some()
-        || req.kiosk_tier.is_some()
         || req.kids.is_some();
     let mut perms = if let Some(base) = &req.permissions {
         base.clone()
@@ -1789,12 +1822,8 @@ fn build_key_permissions(
     };
     if let Some(role) = req.role {
         perms.role = role;
-    } else if req.permissions.is_none() {
-        if req.kiosk.is_some() || req.kiosk_tier.is_some() {
-            perms.role = access::Role::Kiosk;
-        } else if req.kids.is_some() {
-            perms.role = access::Role::Kids;
-        }
+    } else if req.permissions.is_none() && req.kids.is_some() {
+        perms.role = access::Role::Kids;
     }
     if let Some(v) = req.can_issue_keys {
         perms.can_issue_keys = v;
@@ -1819,18 +1848,6 @@ fn build_key_permissions(
     if let Some(systems) = &req.allowed_systems {
         perms.allowed_systems = Some(systems.clone());
     }
-    if let Some(kiosk) = &req.kiosk {
-        perms.kiosk = Some(kiosk.clone());
-    }
-    if req.kiosk_tier.is_some() || req.allowed_games.is_some() {
-        let k = perms.kiosk.get_or_insert_with(access::KioskPolicy::default);
-        if let Some(tier) = req.kiosk_tier {
-            k.tier = tier;
-        }
-        if let Some(games) = &req.allowed_games {
-            k.allowed_games = games.clone();
-        }
-    }
     if let Some(kids) = &req.kids {
         perms.kids = Some(kids.clone());
     }
@@ -1848,7 +1865,7 @@ async fn api_server_list_keys(State(state): State<Arc<AppState>>, headers: Heade
         return Json(keys).into_response();
     }
     if ident.can_issue_keys {
-        let keys = admin::list_keys_for_profile(&state.db(), &ident.profile_id, now);
+        let keys = admin::list_app_keys_for_profile(&state.db(), &ident.profile_id, now);
         return Json(keys).into_response();
     }
     (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "admin required" }))).into_response()
@@ -1885,9 +1902,8 @@ async fn api_server_create_key(
             if is_global && target_profile != "admin" { prof_policy.can_issue_keys } else { false };
         let (mut perms, explicit_role) =
             build_key_permissions(&req, &client, default_can_issue);
-        let passkey_configured = access::passkey_configured(&db);
         if !is_global {
-            perms = ident.permissions.intersect(&perms, passkey_configured);
+            perms = ident.permissions.intersect(&perms);
         }
         admin::create_key_with_permissions(
             &db,
@@ -1898,6 +1914,7 @@ async fn api_server_create_key(
                 expires_days: req.expires_days,
                 permissions: perms,
                 explicit_role,
+                is_profile_key: false,
             },
             now_secs(),
         )
@@ -1962,12 +1979,6 @@ struct PatchKeyReq {
     #[serde(default, deserialize_with = "some_or_null_vec")]
     allowed_systems: Option<Option<Vec<String>>>,
     #[serde(default)]
-    kiosk: Option<access::KioskPolicy>,
-    #[serde(default)]
-    kiosk_tier: Option<access::KioskTier>,
-    #[serde(default)]
-    allowed_games: Option<Vec<String>>,
-    #[serde(default)]
     kids: Option<access::KidsPolicy>,
     #[serde(default)]
     permissions: Option<access::KeyPermissions>,
@@ -1990,30 +2001,16 @@ async fn api_server_patch_key(
         Err(resp) => return resp,
     };
     let now = now_secs();
-    let wants_kiosk = req.kiosk.is_some() || req.kiosk_tier.is_some() || req.allowed_games.is_some();
     let wants_kids = req.kids.is_some();
-    if wants_kiosk && wants_kids {
+    if let Some(explicit) = req.role
+        && wants_kids
+        && explicit != access::Role::Kids
+    {
         return (
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "cannot combine kiosk and kids policies on one key" })),
+            Json(serde_json::json!({ "error": "kids policy requires role 'kids'" })),
         )
             .into_response();
-    }
-    if let Some(explicit) = req.role {
-        if wants_kiosk && explicit != access::Role::Kiosk {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": "kiosk policy requires role 'kiosk'" })),
-            )
-                .into_response();
-        }
-        if wants_kids && explicit != access::Role::Kids {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": "kids policy requires role 'kids'" })),
-            )
-                .into_response();
-        }
     }
     let updated = {
         let db = state.db();
@@ -2027,15 +2024,17 @@ async fn api_server_patch_key(
             )
                 .into_response();
         }
-        let pin_role = req.role.is_some()
-            || req.permissions.is_some()
-            || wants_kiosk
-            || wants_kids;
+        if !is_global && existing.is_profile_key {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": "only an admin can regenerate or modify a profile key" })),
+            )
+                .into_response();
+        }
+        let pin_role = req.role.is_some() || req.permissions.is_some() || wants_kids;
         let mut perms = req.permissions.unwrap_or(existing.permissions);
         if let Some(role) = req.role {
             perms.role = role;
-        } else if wants_kiosk {
-            perms.role = access::Role::Kiosk;
         } else if wants_kids {
             perms.role = access::Role::Kids;
         }
@@ -2060,24 +2059,11 @@ async fn api_server_patch_key(
         if let Some(systems) = req.allowed_systems {
             perms.allowed_systems = systems;
         }
-        if let Some(kiosk) = req.kiosk {
-            perms.kiosk = Some(kiosk);
-        }
-        if req.kiosk_tier.is_some() || req.allowed_games.is_some() {
-            let k = perms.kiosk.get_or_insert_with(access::KioskPolicy::default);
-            if let Some(tier) = req.kiosk_tier {
-                k.tier = tier;
-            }
-            if let Some(games) = req.allowed_games {
-                k.allowed_games = games;
-            }
-        }
         if let Some(kids) = req.kids {
             perms.kids = Some(kids);
         }
         if !is_global {
-            let passkey_configured = access::passkey_configured(&db);
-            perms = ident.permissions.intersect(&perms, passkey_configured);
+            perms = ident.permissions.intersect(&perms);
         }
         let expires_at = req
             .expires_days
@@ -2133,6 +2119,13 @@ async fn api_server_revoke_key(
                 )
                     .into_response();
             }
+            if existing.is_profile_key {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({ "error": "only an admin can regenerate or revoke a profile key" })),
+                )
+                    .into_response();
+            }
         }
         admin::revoke_key(&db, &id)
     };
@@ -2143,26 +2136,12 @@ async fn api_server_revoke_key(
     Json(serde_json::json!({ "ok": ok })).into_response()
 }
 
-// --- Kids mode passkey and catalog ("Add to kids") endpoints ---
+// --- Kids catalog ("Add to kids") endpoints ---
 
 #[derive(Deserialize, Default)]
 struct KidsGamesQuery {
     #[serde(default)]
     profile_id: Option<String>,
-}
-
-#[derive(Deserialize, Default)]
-struct KidsPasskeySetReq {
-    #[serde(default)]
-    passkey: Option<String>,
-    #[serde(default)]
-    current_passkey: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct KidsPasskeyVerifyReq {
-    #[serde(default)]
-    passkey: String,
 }
 
 #[derive(Deserialize, Default)]
@@ -2193,84 +2172,16 @@ async fn api_kids_config(State(state): State<Arc<AppState>>, headers: HeaderMap)
         Err(resp) => return resp,
     };
     let db = state.db();
-    let passkey_configured = access::passkey_configured(&db);
     let games: Vec<String> = access::list_kids_games(&db, Some(&ident.profile_id))
         .into_iter()
         .map(|g| g.key)
         .collect();
     Json(serde_json::json!({
-        "passkey_configured": passkey_configured,
         "kids_mode_enforced": ident.role == access::Role::Kids,
         "can_manage": ident.is_admin,
         "games": games,
     }))
     .into_response()
-}
-
-async fn api_kids_set_passkey(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Json(req): Json<KidsPasskeySetReq>,
-) -> Response {
-    let ident = match check_admin(&state, &headers) {
-        Ok(i) => i,
-        Err(resp) => return resp,
-    };
-    let res = {
-        let db = state.db();
-        if let Some(current) = req.current_passkey.as_deref()
-            && access::passkey_configured(&db)
-            && !access::verify_passkey(&db, current)
-        {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(serde_json::json!({ "error": "current passkey is incorrect" })),
-            )
-                .into_response();
-        }
-        access::set_passkey(&db, req.passkey.as_deref())
-    };
-    match res {
-        Ok(configured) => {
-            log::info!(
-                "{} {} the kids mode passkey",
-                net::printable(&ident.profile_name),
-                if configured { "updated" } else { "cleared" },
-            );
-            state.live.kids_changed();
-            Json(serde_json::json!({ "ok": true, "passkey_configured": configured })).into_response()
-        }
-        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))).into_response(),
-    }
-}
-
-async fn api_kids_verify_passkey(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Json(req): Json<KidsPasskeyVerifyReq>,
-) -> Response {
-    let ident = match check_auth(&state, &headers) {
-        Ok(i) => i,
-        Err(resp) => return resp,
-    };
-    let bucket = format!("kids-passkey:{}:{}", ident.profile_id, net::source(&state.proxies, &headers));
-    if !state.rate_limiter.allow(&bucket, 10, std::time::Duration::from_secs(60)) {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(serde_json::json!({ "ok": false, "valid": false, "error": "too many passkey attempts, try again shortly" })),
-        )
-            .into_response();
-    }
-    let valid = access::verify_passkey(&state.db(), &req.passkey);
-    if valid {
-        Json(serde_json::json!({ "ok": true, "valid": true })).into_response()
-    } else {
-        (
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!({ "ok": false, "valid": false, "error": "invalid passkey" })),
-        )
-            .into_response()
-    }
 }
 
 async fn api_kids_list_games(
@@ -2945,7 +2856,7 @@ async fn api_list_streams(State(state): State<Arc<AppState>>, headers: HeaderMap
         if !ident.permissions.allows_system(&s.system) {
             return false;
         }
-        if matches!(ident.role, access::Role::Kids | access::Role::Kiosk) {
+        if ident.role == access::Role::Kids {
             return list
                 .file(&s.game_id)
                 .is_some_and(|e| ident.permissions.check_game(&s.game_id, e, &kids_keys).is_ok());
@@ -3672,17 +3583,13 @@ fn run_key_cli(args: &[String]) -> i32 {
                         .allowed_systems
                         .as_ref()
                         .map_or_else(|| "all".into(), |s| s.join(","));
-                    let tier = k
-                        .permissions
-                        .kiosk
-                        .as_ref()
-                        .map_or("-", |kiosk| kiosk.tier.as_str());
+                    let kind = if k.is_profile_key { "profile" } else { "app" };
                     println!(
-                        "{}\t{}\trole={}\ttier={}\tprofile={}\tweb={}\tapp={}\tstream={}\tdownload={}\tsystems={}\tstate={}",
+                        "{}\t{}\tkind={}\trole={}\tprofile={}\tweb={}\tapp={}\tstream={}\tdownload={}\tsystems={}\tstate={}",
                         k.id,
                         k.name,
+                        kind,
                         k.role.as_str(),
-                        tier,
                         k.profile_id,
                         k.permissions.allow_web,
                         k.permissions.allow_app,
@@ -3736,7 +3643,7 @@ fn run_key_cli(args: &[String]) -> i32 {
                     "--role" => next(i).and_then(|v| {
                         access::Role::parse(v)
                             .map(|r| req.role = Some(r))
-                            .ok_or_else(|| format!("invalid role: {v} (expected admin|user|kids|kiosk)"))
+                            .ok_or_else(|| format!("invalid role: {v} (expected admin|user|kids)"))
                     }),
                     "--can-issue-keys" => next(i).and_then(parse_bool).map(|v| req.can_issue_keys = Some(v)),
                     "--web" => next(i).and_then(parse_bool).map(|v| req.allow_web = Some(v)),
@@ -3752,20 +3659,6 @@ fn run_key_cli(args: &[String]) -> i32 {
                             .map(str::to_owned)
                             .collect();
                         req.allowed_systems = Some(list);
-                    }),
-                    "--kiosk-tier" => next(i).and_then(|v| {
-                        access::KioskTier::parse(v)
-                            .map(|t| req.kiosk_tier = Some(t))
-                            .ok_or_else(|| format!("invalid kiosk tier: {v} (expected single_game|curated|systems|full)"))
-                    }),
-                    "--games" => next(i).map(|v| {
-                        let list = v
-                            .split(',')
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                            .collect();
-                        req.allowed_games = Some(list);
                     }),
                     "--expires-days" => next(i).and_then(|v| {
                         v.parse::<i64>()
@@ -3802,6 +3695,7 @@ fn run_key_cli(args: &[String]) -> i32 {
                     expires_days: req.expires_days,
                     permissions: perms,
                     explicit_role,
+                    is_profile_key: false,
                 },
                 now,
             ) {
@@ -3833,11 +3727,10 @@ fn run_key_cli(args: &[String]) -> i32 {
             eprintln!("Usage:");
             eprintln!("  emuserver key list [--json]");
             eprintln!("  emuserver key revoke <key-id>");
-            eprintln!("  emuserver key create --name <label> [--profile <id>] [--role admin|user|kids|kiosk]");
-            eprintln!("    [--client app|web|any] [--web true|false] [--app true|false]");
+            eprintln!("  emuserver key create --name <label> [--profile <id>] [--role admin|user|kids]");
+            eprintln!("    [--can-issue-keys true|false] [--client app|web|any] [--web true|false] [--app true|false]");
             eprintln!("    [--stream true|false] [--download true|false] [--multiplayer true|false]");
-            eprintln!("    [--systems nes,snes] [--kiosk-tier single_game|curated|systems|full]");
-            eprintln!("    [--games g1,g2] [--expires-days N] [--json]");
+            eprintln!("    [--systems nes,snes] [--expires-days N] [--json]");
             0
         }
     }
@@ -4084,18 +3977,19 @@ async fn main() {
         .route("/api/server/rescan", post(api_rescan))
         .route("/api/server/info", get(api_server_info))
         .route("/api/server/profiles", get(api_server_list_profiles).post(api_server_create_profile))
-        .route("/api/server/profiles/switch", post(api_server_switch_profile))
         .route(
             "/api/server/profiles/{id}",
             axum::routing::delete(api_server_delete_profile).patch(accounts::api_profile_patch),
         )
         .route("/api/server/profiles/{id}/keys", axum::routing::delete(api_server_revoke_profile_keys))
+        .route(
+            "/api/server/profiles/{id}/regenerate-key",
+            post(api_server_regenerate_profile_key),
+        )
         .route("/api/server/folders", post(api_server_add_folder).delete(api_server_remove_folder))
         .route("/api/server/keys", get(api_server_list_keys).post(api_server_create_key))
         .route("/api/server/keys/{id}", patch(api_server_patch_key).delete(api_server_revoke_key))
         .route("/api/kids/config", get(api_kids_config))
-        .route("/api/kids/passkey", axum::routing::put(api_kids_set_passkey))
-        .route("/api/kids/passkey/verify", post(api_kids_verify_passkey))
         .route(
             "/api/kids/games",
             get(api_kids_list_games)

@@ -565,12 +565,6 @@ pub struct ProfilePatch {
     #[serde(default, deserialize_with = "some_or_null_vec")]
     allowed_systems: Option<Option<Vec<String>>>,
     #[serde(default)]
-    kiosk: Option<crate::access::KioskPolicy>,
-    #[serde(default)]
-    kiosk_tier: Option<crate::access::KioskTier>,
-    #[serde(default)]
-    allowed_games: Option<Vec<String>>,
-    #[serde(default)]
     kids: Option<crate::access::KidsPolicy>,
     #[serde(default)]
     permissions: Option<crate::access::KeyPermissions>,
@@ -591,7 +585,8 @@ fn some_or_null_vec<'de, D: serde::Deserializer<'de>>(
 
 /// `PATCH /api/server/profiles/{id}`: an admin updates a profile's login state, admin status,
 /// display name, or virtual-user access policy (`role`, `can_issue_keys`, capabilities, systems,
-/// kiosk, kids). Narrowing a profile immediately applies to every child key and live socket.
+/// kids). Narrowing a profile immediately applies to its primary Profile Key, every child App Key,
+/// and live sockets.
 pub async fn api_profile_patch(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -611,21 +606,12 @@ pub async fn api_profile_patch(
             "an admin does not shut themself out",
         );
     }
-    let wants_kiosk = req.kiosk.is_some() || req.kiosk_tier.is_some() || req.allowed_games.is_some();
     let wants_kids = req.kids.is_some();
-    if wants_kiosk && wants_kids {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "cannot combine kiosk and kids policies on one profile",
-        );
-    }
-    if let Some(explicit) = req.role {
-        if wants_kiosk && explicit != crate::access::Role::Kiosk {
-            return error(StatusCode::BAD_REQUEST, "kiosk policy requires role 'kiosk'");
-        }
-        if wants_kids && explicit != crate::access::Role::Kids {
-            return error(StatusCode::BAD_REQUEST, "kids policy requires role 'kids'");
-        }
+    if let Some(explicit) = req.role
+        && wants_kids
+        && explicit != crate::access::Role::Kids
+    {
+        return error(StatusCode::BAD_REQUEST, "kids policy requires role 'kids'");
     }
     let touches_policy = req.name.is_some()
         || req.role.is_some()
@@ -636,7 +622,6 @@ pub async fn api_profile_patch(
         || req.allow_download.is_some()
         || req.allow_multiplayer.is_some()
         || req.allowed_systems.is_some()
-        || wants_kiosk
         || wants_kids
         || req.permissions.is_some();
     if id == "admin" && (req.role.is_some_and(|r| r != crate::access::Role::Admin) || req.is_admin == Some(false)) {
@@ -683,8 +668,6 @@ pub async fn api_profile_patch(
                     } else {
                         policy.role
                     };
-                } else if wants_kiosk {
-                    policy.role = crate::access::Role::Kiosk;
                 } else if wants_kids {
                     policy.role = crate::access::Role::Kids;
                 }
@@ -708,18 +691,6 @@ pub async fn api_profile_patch(
                 }
                 if let Some(systems) = req.allowed_systems.clone() {
                     policy.allowed_systems = systems;
-                }
-                if let Some(kiosk) = req.kiosk.clone() {
-                    policy.kiosk = Some(kiosk);
-                }
-                if req.kiosk_tier.is_some() || req.allowed_games.is_some() {
-                    let k = policy.kiosk.get_or_insert_with(crate::access::KioskPolicy::default);
-                    if let Some(tier) = req.kiosk_tier {
-                        k.tier = tier;
-                    }
-                    if let Some(games) = req.allowed_games.clone() {
-                        k.allowed_games = games;
-                    }
                 }
                 if let Some(kids) = req.kids.clone() {
                     policy.kids = Some(kids);

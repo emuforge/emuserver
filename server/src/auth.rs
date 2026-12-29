@@ -163,13 +163,6 @@ pub fn delete_sessions_of(conn: &Connection, profile_id: &str) {
     let _ = conn.execute("DELETE FROM sessions WHERE owner = ?1", params![profile_id]);
 }
 
-/// Shows an admin's browser session another profile. Whose session it is stays.
-pub fn switch_session_profile(conn: &Connection, token: &str, profile_id: &str) -> bool {
-    let hash = sha256_hex(token.as_bytes());
-    conn.execute("UPDATE sessions SET profile_id = ?1 WHERE token_hash = ?2", params![profile_id, hash])
-        .map_or(false, |n| n > 0)
-}
-
 /// The `kv` key of a fingerprint of the root key that the sessions were opened with.
 const ROOT_MARK: &str = "root_key_mark";
 
@@ -299,7 +292,6 @@ pub fn session_identity(conn: &Connection, token: &str, now_secs: i64) -> Option
     // with the key.
     let root = key_id.is_none() && via == "session";
     let owner_is_admin = if root { is_admin_col != 0 } else { crate::admin::is_admin(conn, &owner) };
-    let passkey_configured = crate::access::passkey_configured(conn);
     let permissions = if root {
         crate::access::KeyPermissions::for_profile(owner_is_admin)
     } else if key_id.is_some() {
@@ -308,9 +300,8 @@ pub fn session_identity(conn: &Connection, token: &str, now_secs: i64) -> Option
             key_role.as_deref().unwrap_or(""),
             key_perms.as_deref().unwrap_or(""),
             owner_is_admin,
-            passkey_configured,
         );
-        prof_policy.intersect(&stored, passkey_configured)
+        prof_policy.intersect(&stored)
     } else {
         crate::admin::profile_policy(conn, &owner)?
     };

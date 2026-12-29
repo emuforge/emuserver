@@ -78,7 +78,7 @@ impl Live {
         self.send(Event::default().event("library").data(count.to_string()), |_, _| true);
     }
 
-    /// Tells connected front ends that the kids catalog or passkey settings changed.
+    /// Tells connected front ends that the kids catalog changed.
     pub fn kids_changed(&self) {
         let count = self.kids.fetch_add(1, Ordering::Relaxed) + 1;
         self.send(Event::default().event("kids").data(count.to_string()), |_, _| true);
