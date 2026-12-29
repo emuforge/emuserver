@@ -1,2 +1,2 @@
-forge 02985da927bf12bf4029156b32b950dd5ca5b5ad https://github.com/emuforge/forge
-frontend 7f586bb0ffa6a5f3c268298ae323c5b79facd3c7 https://github.com/emuforge/frontend
+forge 996fa3f9736e77e44cd6d6e064254eb1e9112ece https://github.com/emuforge/forge
+frontend c4f3d9517be243d34bac168de80580aa45c63d1c https://github.com/emuforge/frontend
