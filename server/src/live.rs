@@ -32,6 +32,7 @@ pub struct Live {
     clients: Mutex<HashMap<u64, Client>>,
     last: AtomicU64,
     lists: AtomicU64,
+    kids: AtomicU64,
     /// Counts up whenever a way in may be gone, for the sockets that are open ([`Live::gone`]).
     cuts: tokio::sync::watch::Sender<u64>,
 }
@@ -75,6 +76,12 @@ impl Live {
     pub fn library_changed(&self) {
         let count = self.lists.fetch_add(1, Ordering::Relaxed) + 1;
         self.send(Event::default().event("library").data(count.to_string()), |_, _| true);
+    }
+
+    /// Tells connected front ends that the kids catalog or passkey settings changed.
+    pub fn kids_changed(&self) {
+        let count = self.kids.fetch_add(1, Ordering::Relaxed) + 1;
+        self.send(Event::default().event("kids").data(count.to_string()), |_, _| true);
     }
 
     /// Tells each person's front ends the live rooms that they see (`list`), where those are

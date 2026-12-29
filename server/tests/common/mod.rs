@@ -125,6 +125,10 @@ impl Server {
         Self::start_in(tempfile::tempdir().expect("a folder"), port, env)
     }
 
+    pub fn start_in_dir(home: tempfile::TempDir, env: &[(&str, String)]) -> Self {
+        Self::start_in(home, free_port(), env)
+    }
+
     /// A server that streams a made-up game, `Game`, with [`fake_session`].
     pub fn start_streaming(env: &[(&'static str, String)]) -> Self {
         let home = tempfile::tempdir().expect("a folder");

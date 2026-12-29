@@ -244,6 +244,17 @@ pub fn all(conn: &Connection, profile: &str) -> Result<BTreeMap<String, Vec<Save
     Ok(all)
 }
 
+/// The game save key and kind (`battery`, `memcard`, `files`, or `state`) of a save owned by
+/// `profile`.
+pub fn meta(conn: &Connection, profile: &str, id: i64) -> Option<(String, String)> {
+    conn.query_row(
+        "SELECT game_id, kind FROM saves WHERE profile_id = ?1 AND id = ?2",
+        params![profile, id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .ok()
+}
+
 /// The save of a kind that is in use.
 pub fn in_use(conn: &Connection, profile: &str, game: &str, kind: &str) -> Option<Save> {
     let sql = format!(

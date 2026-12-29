@@ -457,54 +457,58 @@ pub extern "C" fn ef_set_server_info(ptr: *const u8, len: usize) {
         return;
     };
     with_state(|st| {
-        st.front.set_server_info(ServerInfo {
-            version: raw.version,
-            public_url: raw.public_url,
-            current_profile: raw.current_profile,
-            current_profile_name: raw.current_profile_name,
-            is_admin: raw.is_admin,
-            games: raw.games,
-            cores: raw.cores,
-            folders: raw.folders,
-            profiles: raw
-                .profiles
-                .into_iter()
-                .map(|p| ServerProfileSummary {
-                    id: p.id,
-                    name: p.name,
-                    is_admin: p.is_admin,
-                })
-                .collect(),
-            keys: raw
-                .keys
-                .into_iter()
-                .map(|k| ServerKeyInfo {
-                    id: k.id,
-                    name: k.name,
-                    prefix: k.prefix,
-                    profile: k.profile,
-                    client: k.client,
-                    created_at: k.created_at,
-                    last_used: k.last_used,
-                    expires_at: k.expires_at,
-                    state: if k.state.is_empty() { "active".into() } else { k.state },
-                })
-                .collect(),
-            last_created_key: raw.last_created_key,
-            last_created_qr: raw.last_created_qr,
-            last_created_browser_url: raw.last_created_browser_url,
-            last_created_key_name: raw.last_created_key_name,
-            last_created_key_profile: raw.last_created_key_profile,
-            scrape_status: None,
-            has_igdb: raw.has_igdb,
-            has_sgdb: raw.has_sgdb,
-            cache_entries: raw.cache_entries,
-            cache_bytes: raw.cache_bytes,
-            cache_cores_bytes: raw.cache_cores_bytes,
-            cache_roms_bytes: raw.cache_roms_bytes,
-            cache_art_bytes: raw.cache_art_bytes,
-            signin: None,
-        });
+        let profiles = raw
+            .profiles
+            .into_iter()
+            .map(|p| {
+                let mut item = ServerProfileSummary::default();
+                item.id = p.id;
+                item.name = p.name;
+                item.is_admin = p.is_admin;
+                item
+            })
+            .collect();
+        let keys = raw
+            .keys
+            .into_iter()
+            .map(|k| {
+                let mut item = ServerKeyInfo::default();
+                item.id = k.id;
+                item.name = k.name;
+                item.prefix = k.prefix;
+                item.profile = k.profile;
+                item.client = k.client;
+                item.created_at = k.created_at;
+                item.last_used = k.last_used;
+                item.expires_at = k.expires_at;
+                item.state = if k.state.is_empty() { "active".into() } else { k.state };
+                item
+            })
+            .collect();
+        let mut info = ServerInfo::default();
+        info.version = raw.version;
+        info.public_url = raw.public_url;
+        info.current_profile = raw.current_profile;
+        info.current_profile_name = raw.current_profile_name;
+        info.is_admin = raw.is_admin;
+        info.games = raw.games;
+        info.cores = raw.cores;
+        info.folders = raw.folders;
+        info.profiles = profiles;
+        info.keys = keys;
+        info.last_created_key = raw.last_created_key;
+        info.last_created_qr = raw.last_created_qr;
+        info.last_created_browser_url = raw.last_created_browser_url;
+        info.last_created_key_name = raw.last_created_key_name;
+        info.last_created_key_profile = raw.last_created_key_profile;
+        info.has_igdb = raw.has_igdb;
+        info.has_sgdb = raw.has_sgdb;
+        info.cache_entries = raw.cache_entries;
+        info.cache_bytes = raw.cache_bytes;
+        info.cache_cores_bytes = raw.cache_cores_bytes;
+        info.cache_roms_bytes = raw.cache_roms_bytes;
+        info.cache_art_bytes = raw.cache_art_bytes;
+        st.front.set_server_info(info);
     });
 }
 

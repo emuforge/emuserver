@@ -88,17 +88,25 @@ pub fn identify_any(state: &AppState, headers: &HeaderMap) -> Option<AuthIdentit
     }
     let (name, groups) = proxy_auth::named(&settings, headers)?;
     match signin::ensure_login(&db, &settings, &name, "proxy", "", &groups, now) {
-        Ok(admitted) => Some(AuthIdentity {
-            owner: admitted.profile_id.clone(),
-            profile_id: admitted.profile_id,
-            profile_name: admitted.profile_name,
-            is_admin: admitted.is_admin && !admitted.held,
-            key_id: None,
-            session_token: None,
-            capabilities: auth::Capabilities::default(),
-            via: "proxy",
-            shut_out: admitted.held.then_some("held"),
-        }),
+        Ok(admitted) => {
+            let permissions = crate::access::KeyPermissions::for_profile(admitted.is_admin);
+            let capabilities = permissions.capabilities();
+            let role = permissions.role;
+            Some(AuthIdentity {
+                owner: admitted.profile_id.clone(),
+                profile_id: admitted.profile_id,
+                profile_name: admitted.profile_name,
+                is_admin: admitted.is_admin && !admitted.held,
+                role,
+                permissions,
+                key_id: None,
+                key_name: None,
+                session_token: None,
+                capabilities,
+                via: "proxy",
+                shut_out: admitted.held.then_some("held"),
+            })
+        }
         Err(refused) => {
             log::debug!(
                 "The proxy's sign-in of '{}' is refused: {}",
@@ -115,22 +123,24 @@ pub fn identify(state: &AppState, headers: &HeaderMap) -> Option<AuthIdentity> {
     identify_any(state, headers).filter(|ident| ident.shut_out.is_none())
 }
 
+/// Human-readable message for a [`AuthIdentity::shut_out`] reason.
+pub fn shut_out_message(why: &str) -> &'static str {
+    match why {
+        "held" => "An admin of this server has to let you in first.",
+        "disabled" => "An admin of this server switched your login off.",
+        "app_disabled" => "This key is restricted to web access only.",
+        "web_disabled" => "This key is restricted to native app access only.",
+        _ => "Sign in on the web again, and this device's key works again.",
+    }
+}
+
 /// The answer to somebody who may only wait.
 pub fn shut_out_answer(why: &str) -> Response {
-    let (status, message) = match why {
-        "held" => (
-            StatusCode::FORBIDDEN,
-            "An admin of this server has to let you in first.",
-        ),
-        "disabled" => (
-            StatusCode::FORBIDDEN,
-            "An admin of this server switched your login off.",
-        ),
-        _ => (
-            StatusCode::UNAUTHORIZED,
-            "Sign in on the web again, and this device's key works again.",
-        ),
+    let status = match why {
+        "held" | "disabled" | "app_disabled" | "web_disabled" => StatusCode::FORBIDDEN,
+        _ => StatusCode::UNAUTHORIZED,
     };
+    let message = shut_out_message(why);
     (status, Json(json!({ "error": why, "message": message }))).into_response()
 }
 

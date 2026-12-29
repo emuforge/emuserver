@@ -7,7 +7,7 @@ is the setup for a server with several people. The ways to sign in can be used t
 |---|---|
 | **OpenID Connect** | Everybody with an account at Authelia, Authentik, Keycloak, Pocket ID or another provider. Guests with an invite link and the app get in beside it. |
 | **A proxy that signs people in** (forward-auth) | A site where everything is behind such a proxy already. It keeps out guests and the app. |
-| **The root key and device keys** ([people and devices](people.md)) | The first admin, the app, and a server without a provider. |
+| **The server key and access keys** ([people and devices](people.md)) | The first admin, native apps, scoped user/kids/kiosk keys, and a server without a provider. |
 
 emuserver has no passwords of its own. The provider asks for them, on its own page. Without a provider yet, [A stack with
 user names and passwords](stack.md) sets one up that has a page for its users.
@@ -186,7 +186,7 @@ what is wrong. What is written there takes the place of the environment's. The s
 as the server keeps what is written on the page in its database as it is.
 
 - **Straight to the provider:** with `EMUSERVER_AUTO_SIGN_IN=oidc`, a browser that is not signed in goes there at once.
-  `https://games.example.com/#root` shows the field for the root key anyway.
+  `https://games.example.com/#server-key` (or `#root`) shows the field for the server key anyway.
 - **A provider with a certificate of its own:** `EMUSERVER_OIDC_CA_FILE` is a file with the certificate, or that of
   who signed it.
 
@@ -208,11 +208,11 @@ own saves and settings.
 - **Disable** ends everything of theirs at once: browsers, keys, and games that run. Do it here as well as at the
   provider, as emuserver asks the provider only when somebody signs in.
 
-## The root key stays
+## The server key stays
 
-The root key is the way in when the provider is away: `https://games.example.com/#root`. Once your own account is an
-admin's, you can switch it off with `EMUSERVER_ROOT_SIGN_IN=false`. This is in the environment alone, so that you can
-always switch it on again from the computer itself.
+The server key is the way in when the provider is away: `https://games.example.com/#server-key` (or `#root`). Once your
+own account is an admin's, you can switch it off with `EMUSERVER_ROOT_SIGN_IN=false`. This is in the environment alone,
+so that you can always switch it on again from the computer itself.
 
 ## A proxy that signs people in
 
@@ -302,9 +302,9 @@ They are read when the server starts. Those with **yes** can also be written on 
 |---|---|---|---|
 | `EMUSERVER_PUBLIC_URL` | the request's | The address that people open. Needed for a proxy that signs people in. | |
 | `EMUSERVER_TRUSTED_PROXIES` | none | The proxies: names, addresses or networks (`172.20.0.0/16`), with commas. | |
-| `EMUSERVER_LOCKOUT_SECONDS` | `60` | After five wrong root keys from an address within this time, it waits this long. | |
+| `EMUSERVER_LOCKOUT_SECONDS` | `60` | After five wrong server keys from an address within this time, it waits this long. | |
 | `EMUSERVER_BAN_SECONDS` | `3600` | After ten different wrong keys from an address on the internet within an hour, it is refused this long ([bans](internet.md#bans)). `0`: never. | |
-| `EMUSERVER_ROOT_SIGN_IN` | `true` | `false`: the root key signs nobody in. | |
+| `EMUSERVER_ROOT_SIGN_IN` | `true` | `false`: the server key signs nobody in. | |
 | `EMUSERVER_OIDC_ISSUER` | none | The provider's address, exactly as it says it itself. | yes |
 | `EMUSERVER_OIDC_CLIENT_ID` | none | emuserver's name at the provider. | yes |
 | `EMUSERVER_OIDC_CLIENT_SECRET` | none | Its secret. It is never shown again. | yes |

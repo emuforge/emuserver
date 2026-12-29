@@ -10,20 +10,46 @@ server is the same for all: the games, their pictures and texts, and the emulato
 Make one in **Settings → Server → New Profile**. The admin can switch to another profile there, to see what that person
 sees.
 
-## Keys
+## Keys and permissions
 
-A key signs in one device of one profile. Choose the person with **Switch** first. Then **Create Key** asks for the
-device's name and for how many days it is good, and shows the key once, as a QR code and as text:
+An access key (`efk_...`) signs in one device or browser for one profile, with configurable role and permissions. Choose
+the person with **Switch** first, or pass `profile_id` via the API or CLI. Then **Create Key** asks for the label,
+role, client target, permissions, allowed systems, and optional expiry, and shows the key once as a QR code and as text:
 
 ![A key for a phone](pictures/pairing-dark.webp)
 
-- **A browser** opens the link in the QR code, and is signed in.
+- **A browser** opens the link in the QR code (when `allow_web` is enabled), and is signed in.
 - **The app on Android** scans the code, with the camera or from a picture. The code can be saved as a picture to send it
   to somebody.
-- **The app on a computer** takes the text ([how](app.md#pairing)).
+- **The app on a computer** takes the text ([how](app.md#pairing)), or manual key entry.
 
-The list says when each key was last used. **Revoke** ends one at once, also for a browser that is signed in with it. The
-server keeps only a fingerprint of a key, so one that is lost is made again and not looked up.
+Each key carries a `role` and `permissions` object:
+
+- **Roles:**
+  - `admin`: full admin permissions (only available on admin profiles; device keys still cannot mint/revoke other keys).
+  - `user`: standard player profile, subject to any capability or system restrictions on the key.
+  - `kids`: sees and launches only games in the Kids catalog, intersected with `allowed_systems` if set, and cannot delete saves by default.
+  - `kiosk`: locked-down arcade/living-room mode with configurable launch tier (`single_game`, `curated`, `systems`, `full`), optional `allowed_games`, disabled settings writes (unless `allow_settings`), disabled save deletion, and optional savestates (`allow_save_states`).
+- **Capabilities:** `allow_web`, `allow_app` (or `client: "web"` / `"app"` presets), `allow_stream`, `allow_download`, and `allow_multiplayer`.
+- **Per-system access:** `allowed_systems` (list of canonical system folder IDs such as `["nes", "snes", "gba"]`, or `null` for all systems). Restricted keys only see permitted systems across `/api/games`, `/api/cores`, `/api/streams/capabilities`, downloads, streams, and rooms.
+
+Keys can also be created, listed, and revoked from the server CLI:
+
+```bash
+emuserver key create --name "Kids Tablet" --role kids --client app --systems nes,snes --download false --stream true
+emuserver key list
+emuserver key revoke <key-id>
+```
+
+The list says when each key was last used. **Revoke** ends one at once, also for a browser that is signed in with it.
+`PATCH /api/server/keys/{id}` updates permissions in place and immediately cuts active connections whose scope changed.
+The server keeps only a fingerprint of a key, so one that is lost is made again and not looked up.
+
+## Kids mode and passkey
+
+Admins curate the Kids catalog from the library (**Add to kids**) or via `POST/DELETE/PUT /api/kids/games`, and can set
+a server-side passkey via `PUT /api/kids/passkey`. Front ends verify the passkey with `POST /api/kids/passkey/verify`
+before leaving Kids Mode, while devices signed in with a `role: "kids"` key remain server-enforced in Kids Mode.
 
 ## Logins
 
@@ -37,7 +63,7 @@ lets it in: **Settings → Server → Sign-in** lists them, with a button for ea
 - **Unbind** lets another account of the provider with the same name have the profile.
 
 To give somebody who has a profile already an account as well, tie the name to it before they first sign in. This is
-done with the root key, and `ID` is the profile's in `GET /api/server/profiles`:
+done with the server key, and `ID` is the profile's in `GET /api/server/profiles`:
 
 ```bash
 curl -X PATCH https://games.example.com/api/server/profiles/ID \
@@ -66,13 +92,13 @@ A phone that is lost can so make no new keys for whoever finds it: revoke its ke
   are gone. Its save files stay in the folder `saves` of `/config`, where you can delete them.
 - **An admin who is one no more:** look through the keys for others that they made.
 
-## The root key
+## The server key
 
-It signs in as the admin from anywhere, and is in `/config/root_key`, which only the server's user can read. To change it,
-delete that file and start the container again: it makes a new one, and whoever signed in with the old one is out. Keys of
-devices stay.
+The server key (`efr_...`) signs in as the admin from anywhere, and is stored in `/config/root_key`, which only the
+server's user can read. To rotate it, delete that file and start the container again: it generates a new one, and
+whoever signed in with the old one is out. Scoped access keys (`efk_...`) stay.
 
-Whoever sends five wrong root keys within a minute has to wait for a minute. Others are not held up by that.
+Whoever sends five wrong server keys within a minute has to wait for a minute. Others are not held up by that.
 
 ## Letting people in from outside
 
