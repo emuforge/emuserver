@@ -81,6 +81,7 @@ pub struct Capabilities {
     pub allow_download: bool,
     pub allow_stream: bool,
     pub allow_multiplayer: bool,
+    pub allow_save_sync: bool,
 }
 
 impl Default for Capabilities {
@@ -91,6 +92,7 @@ impl Default for Capabilities {
             allow_download: true,
             allow_stream: true,
             allow_multiplayer: true,
+            allow_save_sync: true,
         }
     }
 }

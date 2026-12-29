@@ -562,6 +562,8 @@ pub struct ProfilePatch {
     allow_download: Option<bool>,
     #[serde(default)]
     allow_multiplayer: Option<bool>,
+    #[serde(default)]
+    allow_save_sync: Option<bool>,
     #[serde(default, deserialize_with = "some_or_null_vec")]
     allowed_systems: Option<Option<Vec<String>>>,
     #[serde(default)]
@@ -621,6 +623,7 @@ pub async fn api_profile_patch(
         || req.allow_stream.is_some()
         || req.allow_download.is_some()
         || req.allow_multiplayer.is_some()
+        || req.allow_save_sync.is_some()
         || req.allowed_systems.is_some()
         || wants_kids
         || req.permissions.is_some();
@@ -688,6 +691,9 @@ pub async fn api_profile_patch(
                 }
                 if let Some(v) = req.allow_multiplayer {
                     policy.allow_multiplayer = v;
+                }
+                if let Some(v) = req.allow_save_sync {
+                    policy.allow_save_sync = v;
                 }
                 if let Some(systems) = req.allowed_systems.clone() {
                     policy.allowed_systems = systems;

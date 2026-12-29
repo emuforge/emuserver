@@ -133,6 +133,7 @@ struct SessionSaves {
     save_key: String,
     emulator_id: String,
     play_session: String,
+    persist_saves: bool,
     last_battery_sha: Option<String>,
     cards: Vec<CardTrack>,
     files: Option<FilesTrack>,
@@ -140,6 +141,8 @@ struct SessionSaves {
 
 impl SessionSaves {
     /// Stages initial saves into `session_dir` before spawning `emuserver-session`.
+    /// When `persist_saves` is `false`, nothing is staged from the DB and `persist()` is a no-op
+    /// (ephemeral session-only storage).
     #[allow(clippy::too_many_arguments)]
     fn stage(
         session_dir: PathBuf,
@@ -148,10 +151,25 @@ impl SessionSaves {
         save_key: String,
         emulator_id: String,
         play_session: String,
+        persist_saves: bool,
         initial_save: Option<&[u8]>,
         initial_cards: &[StagedCard],
         initial_files: Option<&StagedFiles>,
     ) -> Self {
+        if !persist_saves {
+            return Self {
+                session_dir,
+                save_out,
+                profile_id,
+                save_key,
+                emulator_id,
+                play_session,
+                persist_saves: false,
+                last_battery_sha: None,
+                cards: Vec::new(),
+                files: None,
+            };
+        }
         let last_battery_sha = initial_save.filter(|b| !b.is_empty()).map(sha256_hex);
 
         let mut cards = Vec::with_capacity(initial_cards.len());
@@ -206,6 +224,7 @@ impl SessionSaves {
             save_key,
             emulator_id,
             play_session,
+            persist_saves: true,
             last_battery_sha,
             cards,
             files,
@@ -216,6 +235,9 @@ impl SessionSaves {
     /// and invokes `on_save` for each changed save. When `force_check` is false (periodic tick),
     /// large memory cards are only hashed when their file size or mtime changed.
     fn persist(&mut self, on_save: &SaveCallback, force_check: bool) {
+        if !self.persist_saves {
+            return;
+        }
         if let Ok(bytes) = std::fs::read(&self.save_out)
             && !bytes.is_empty()
         {
@@ -329,6 +351,7 @@ pub struct LaunchParams {
     pub use_cpu: Option<bool>,
     pub settings: Map<String, Value>,
     pub stream_settings: Map<String, Value>,
+    pub persist_saves: bool,
     pub initial_save: Option<Vec<u8>>,
     pub initial_cards: Vec<StagedCard>,
     pub initial_files: Option<StagedFiles>,
@@ -441,7 +464,8 @@ impl Streams {
 
         let save_in = session_dir.join("battery_in.sav");
         let save_out = session_dir.join("battery_out.sav");
-        if let Some(bytes) = &params.initial_save
+        if params.persist_saves
+            && let Some(bytes) = &params.initial_save
             && !bytes.is_empty()
         {
             let _ = std::fs::write(&save_in, bytes);
@@ -453,6 +477,7 @@ impl Streams {
             params.save_key.clone(),
             params.emulator_id.clone(),
             play_session.clone(),
+            params.persist_saves,
             params.initial_save.as_deref(),
             &params.initial_cards,
             params.initial_files.as_ref(),
@@ -1419,6 +1444,7 @@ mod tests {
             "ps2-sc2".into(),
             "ps2emu".into(),
             "stream-1".into(),
+            true,
             None,
             &[
                 StagedCard { slot: 1, save_key: "ps2-card1".into(), initial: Some(card1_init.clone()) },
@@ -1465,6 +1491,7 @@ mod tests {
             "xbox-4d530002".into(),
             "xbemu".into(),
             "stream-2".into(),
+            true,
             None,
             &[],
             Some(&StagedFiles::XboxTitle { title_id: "4d530002".into(), initial: None }),
@@ -1490,6 +1517,7 @@ mod tests {
             "xbox-4d530002".into(),
             "xbemu".into(),
             "stream-3".into(),
+            true,
             None,
             &[],
             Some(&StagedFiles::XboxTitle { title_id: "4d530002".into(), initial: Some(archive) }),
@@ -1513,6 +1541,7 @@ mod tests {
             "nx2-0100000000010000".into(),
             "nx2emu".into(),
             "stream-4".into(),
+            true,
             None,
             &[],
             Some(&StagedFiles::Directory { subdir: "saves".into(), initial: None }),
@@ -1536,6 +1565,7 @@ mod tests {
             "nx2-0100000000010000".into(),
             "nx2emu".into(),
             "stream-5".into(),
+            true,
             None,
             &[],
             Some(&StagedFiles::Directory { subdir: "saves".into(), initial: Some(nx_archive) }),
@@ -1578,5 +1608,35 @@ mod tests {
         tar_put(&mut bad, "../escape.bin", 0, b"nope").unwrap();
         bad.resize(bad.len() + 1024, 0);
         assert!(unpack_dir_files(dir.path(), &bad).is_err());
+    }
+
+    #[test]
+    fn ephemeral_session_saves_never_stage_or_persist_when_disabled() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let saved = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&saved);
+        let on_save: SaveCallback = Arc::new(move |_profile, game, _kind, _emu, _sess, _bytes| {
+            sink.lock().unwrap().push(game.to_owned());
+        });
+
+        let mut tracker = SessionSaves::stage(
+            dir.path().to_path_buf(),
+            dir.path().join("battery_out.sav"),
+            "p1".into(),
+            "ps2-sc2".into(),
+            "ps2emu".into(),
+            "stream-ephemeral".into(),
+            false,
+            Some(b"untrusted"),
+            &[StagedCard { slot: 1, save_key: "ps2-card1".into(), initial: Some(vec![0xAA; 64]) }],
+            None,
+        );
+        assert!(!dir.path().join("cards/port1.sav").exists());
+
+        std::fs::write(dir.path().join("battery_out.sav"), b"local-only").unwrap();
+        std::fs::create_dir_all(dir.path().join("cards")).unwrap();
+        std::fs::write(dir.path().join("cards/port1.sav"), vec![0xBB; 64]).unwrap();
+        tracker.persist(&on_save, true);
+        assert!(saved.lock().unwrap().is_empty());
     }
 }

@@ -82,6 +82,8 @@ pub struct KeyPermissions {
     pub allow_stream: bool,
     pub allow_download: bool,
     pub allow_multiplayer: bool,
+    #[serde(default = "default_true")]
+    pub allow_save_sync: bool,
     /// `None` allows all systems. `Some(list)` restricts access to those canonical system folder IDs.
     pub allowed_systems: Option<Vec<String>>,
     pub kids: Option<KidsPolicy>,
@@ -97,6 +99,7 @@ impl Default for KeyPermissions {
             allow_stream: true,
             allow_download: true,
             allow_multiplayer: true,
+            allow_save_sync: true,
             allowed_systems: None,
             kids: None,
         }
@@ -127,6 +130,7 @@ impl KeyPermissions {
             allow_download: self.allow_download,
             allow_stream: self.allow_stream,
             allow_multiplayer: self.allow_multiplayer,
+            allow_save_sync: self.allow_save_sync,
         }
     }
 
@@ -241,6 +245,7 @@ impl KeyPermissions {
             allow_stream: self.allow_stream && child.allow_stream,
             allow_download: self.allow_download && child.allow_download,
             allow_multiplayer: self.allow_multiplayer && child.allow_multiplayer,
+            allow_save_sync: self.allow_save_sync && child.allow_save_sync,
             allowed_systems,
             kids,
         };
@@ -651,6 +656,7 @@ mod tests {
             allow_stream: true,
             allow_download: false,
             allow_multiplayer: false,
+            allow_save_sync: false,
             allowed_systems: Some(vec!["nes".into(), "snes".into()]),
             kids: None,
         };
@@ -662,6 +668,7 @@ mod tests {
             allow_stream: true,
             allow_download: true,
             allow_multiplayer: true,
+            allow_save_sync: true,
             allowed_systems: Some(vec!["snes".into(), "gba".into()]),
             kids: None,
         };
@@ -673,6 +680,7 @@ mod tests {
         assert!(eff.allow_stream);
         assert!(!eff.allow_download);
         assert!(!eff.allow_multiplayer);
+        assert!(!eff.allow_save_sync);
         assert_eq!(eff.allowed_systems, Some(vec!["snes".into()]));
 
         // Kids profile always stays kids and ANDs capabilities.

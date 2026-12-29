@@ -512,9 +512,15 @@ async fn api_cores(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
                 None if has_own => webcores::OWN,
                 None => "stable",
             };
+            let systems: Vec<&str> = frontend::SYSTEMS
+                .iter()
+                .filter(|s| s.emulator_id() == Some(core.id.as_str()))
+                .map(|s| s.folder)
+                .collect();
             let mut told = serde_json::to_value(&core).unwrap_or_default();
             told["wanted"] = wanted.into();
             told["own"] = has_own.into();
+            told["systems"] = serde_json::json!(systems);
             told
         });
     Json(all.collect::<Vec<_>>()).into_response()
@@ -636,6 +642,48 @@ struct VersionQuery {
     v: Option<String>,
 }
 
+fn save_sync_disabled() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(serde_json::json!({ "error": "Save sync disabled for this account" })),
+    )
+        .into_response()
+}
+
+/// For strictly web-only non-streaming accounts, returns the set of installed `.wasm` core IDs so
+/// `/api/games` and `/api/server/info` never advertise unplayable native-only systems.
+fn web_only_core_filter(
+    state: &AppState,
+    ident: &auth::AuthIdentity,
+) -> Option<std::collections::HashSet<String>> {
+    if ident.permissions.allow_web
+        && !ident.permissions.allow_app
+        && !ident.permissions.allow_stream
+    {
+        Some(state.web_cores.list().into_iter().map(|c| c.id).collect())
+    } else {
+        None
+    }
+}
+
+fn game_visible_to(
+    ident: &auth::AuthIdentity,
+    id: &str,
+    entry: &Entry,
+    kids_keys: &std::collections::HashSet<String>,
+    web_only_cores: Option<&std::collections::HashSet<String>>,
+) -> bool {
+    if ident.permissions.check_game(id, entry, kids_keys).is_err() {
+        return false;
+    }
+    if let Some(cores) = web_only_cores {
+        return frontend::SYSTEMS[entry.system]
+            .emulator_id()
+            .is_some_and(|emu| cores.contains(emu));
+    }
+    true
+}
+
 async fn api_games(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let ident = match check_auth(&state, &headers) {
         Ok(i) => i,
@@ -651,11 +699,14 @@ async fn api_games(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
         };
         (played, kids_keys)
     };
+    let web_only_cores = web_only_core_filter(&state, &ident);
     let list = state.shelf.list();
     let games: Vec<RemoteGame> = list
         .games
         .iter()
-        .filter(|(id, entry)| ident.permissions.check_game(id, entry, &kids_keys).is_ok())
+        .filter(|(id, entry)| {
+            game_visible_to(&ident, id, entry, &kids_keys, web_only_cores.as_ref())
+        })
         .map(|(id, entry)| {
             let (plays, last) = played
                 .get(&shelf::save_key(id, entry))
@@ -863,10 +914,6 @@ async fn api_game_rom(
         Ok(i) => i,
         Err(resp) => return resp,
     };
-    if !ident.capabilities.allow_download {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "ROM download disabled for this key" })))
-            .into_response();
-    }
     let entry = match check_game_access(&state, &ident, &id) {
         Ok(e) => e,
         Err(resp) => return resp,
@@ -885,10 +932,6 @@ async fn api_game_files(
         Ok(i) => i,
         Err(resp) => return resp,
     };
-    if !ident.capabilities.allow_download {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "ROM download disabled for this key" })))
-            .into_response();
-    }
     let entry = match check_game_access(&state, &ident, &id) {
         Ok(e) => e,
         Err(resp) => return resp,
@@ -920,10 +963,6 @@ async fn api_game_file(
         Ok(i) => i,
         Err(resp) => return resp,
     };
-    if !ident.capabilities.allow_download {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "ROM download disabled for this key" })))
-            .into_response();
-    }
     let entry = match check_game_access(&state, &ident, &id) {
         Ok(e) => e,
         Err(resp) => return resp,
@@ -1063,6 +1102,9 @@ async fn api_all_saves(State(state): State<Arc<AppState>>, headers: HeaderMap) -
         Ok(i) => i,
         Err(resp) => return resp,
     };
+    if !ident.permissions.allow_save_sync {
+        return Json(Vec::<SavedGame>::new()).into_response();
+    }
     let all = match saves::all(&state.db(), &ident.profile_id) {
         Ok(all) => all,
         Err(e) => return failed(e),
@@ -1117,6 +1159,9 @@ async fn api_list_saves(
     if let Err(resp) = check_game_access(&state, &ident, &id) {
         return resp;
     }
+    if !ident.permissions.allow_save_sync {
+        return Json(Vec::<serde_json::Value>::new()).into_response();
+    }
     let key = match save_key(&state, &id).await {
         Ok(key) => key,
         Err(resp) => return resp,
@@ -1154,6 +1199,9 @@ async fn api_save_latest(
     };
     if let Err(resp) = check_game_access(&state, &ident, &id) {
         return resp;
+    }
+    if !ident.permissions.allow_save_sync {
+        return not_found("save not found");
     }
     let (kind, key) = match q.kind_and_key(&state, &id).await {
         Ok(found) => found,
@@ -1205,6 +1253,9 @@ async fn api_save_version(
         Ok(i) => i,
         Err(resp) => return resp,
     };
+    if !ident.permissions.allow_save_sync {
+        return not_found("save not found");
+    }
     if let Err(resp) = check_save_id_access(&state, &ident, id) {
         return resp;
     }
@@ -1227,6 +1278,9 @@ async fn api_upload_save(
         Ok(i) => i,
         Err(resp) => return resp,
     };
+    if !ident.permissions.allow_save_sync {
+        return save_sync_disabled();
+    }
     if let Err(resp) = check_game_access(&state, &ident, &id) {
         return resp;
     }
@@ -1290,6 +1344,9 @@ async fn api_save_picture(
         Ok(i) => i,
         Err(resp) => return resp,
     };
+    if !ident.permissions.allow_save_sync {
+        return not_found("picture not found");
+    }
     if let Err(resp) = check_save_id_access(&state, &ident, id) {
         return resp;
     }
@@ -1322,6 +1379,9 @@ async fn api_give_save_picture(
         Ok(i) => i,
         Err(resp) => return resp,
     };
+    if !ident.permissions.allow_save_sync {
+        return save_sync_disabled();
+    }
     if let Err(resp) = check_save_id_access(&state, &ident, id) {
         return resp;
     }
@@ -1349,6 +1409,9 @@ async fn api_use_save(
         Ok(i) => i,
         Err(resp) => return resp,
     };
+    if !ident.permissions.allow_save_sync {
+        return save_sync_disabled();
+    }
     if let Err(resp) = check_save_id_access(&state, &ident, id) {
         return resp;
     }
@@ -1369,6 +1432,9 @@ async fn api_delete_save(
         Ok(i) => i,
         Err(resp) => return resp,
     };
+    if !ident.permissions.allow_save_sync {
+        return save_sync_disabled();
+    }
     if !ident.permissions.can_delete_saves() {
         return (
             StatusCode::FORBIDDEN,
@@ -1443,10 +1509,13 @@ async fn api_server_info(State(state): State<Arc<AppState>>, headers: HeaderMap)
         };
         (folders, keys, profiles_for(&db, &ident), kids_entries, kids_set)
     };
+    let web_only_cores = web_only_core_filter(&state, &ident);
     let visible_games = list
         .games
         .iter()
-        .filter(|(id, entry)| ident.permissions.check_game(id, entry, &kids_key_set).is_ok())
+        .filter(|(id, entry)| {
+            game_visible_to(&ident, id, entry, &kids_key_set, web_only_cores.as_ref())
+        })
         .count();
     let kids_games: Vec<String> = kids_entries.into_iter().map(|g| g.key).collect();
     let creds = frontend::meta::creds::Credentials::read(&state.data_dir);
@@ -1492,6 +1561,8 @@ struct ProfileCreateReq {
     #[serde(default)]
     allow_multiplayer: Option<bool>,
     #[serde(default)]
+    allow_save_sync: Option<bool>,
+    #[serde(default)]
     allowed_systems: Option<Vec<String>>,
     #[serde(default)]
     kids: Option<access::KidsPolicy>,
@@ -1532,6 +1603,9 @@ fn build_profile_policy(req: &ProfileCreateReq) -> Result<access::KeyPermissions
     }
     if let Some(v) = req.allow_multiplayer {
         policy.allow_multiplayer = v;
+    }
+    if let Some(v) = req.allow_save_sync {
+        policy.allow_save_sync = v;
     }
     if let Some(systems) = &req.allowed_systems {
         policy.allowed_systems = Some(systems.clone());
@@ -1791,6 +1865,8 @@ struct CreateKeyReq {
     #[serde(default)]
     allow_multiplayer: Option<bool>,
     #[serde(default)]
+    allow_save_sync: Option<bool>,
+    #[serde(default)]
     allowed_systems: Option<Vec<String>>,
     #[serde(default)]
     kids: Option<access::KidsPolicy>,
@@ -1844,6 +1920,9 @@ fn build_key_permissions(
     }
     if let Some(v) = req.allow_multiplayer {
         perms.allow_multiplayer = v;
+    }
+    if let Some(v) = req.allow_save_sync {
+        perms.allow_save_sync = v;
     }
     if let Some(systems) = &req.allowed_systems {
         perms.allowed_systems = Some(systems.clone());
@@ -1976,6 +2055,8 @@ struct PatchKeyReq {
     allow_download: Option<bool>,
     #[serde(default)]
     allow_multiplayer: Option<bool>,
+    #[serde(default)]
+    allow_save_sync: Option<bool>,
     #[serde(default, deserialize_with = "some_or_null_vec")]
     allowed_systems: Option<Option<Vec<String>>>,
     #[serde(default)]
@@ -2055,6 +2136,9 @@ async fn api_server_patch_key(
         }
         if let Some(v) = req.allow_multiplayer {
             perms.allow_multiplayer = v;
+        }
+        if let Some(v) = req.allow_save_sync {
+            perms.allow_save_sync = v;
         }
         if let Some(systems) = req.allowed_systems {
             perms.allowed_systems = systems;
@@ -2808,6 +2892,7 @@ async fn api_stream_capabilities(State(state): State<Arc<AppState>>, headers: He
             "session_bin": false,
             "gpu_available": false,
             "native_cores": Vec::<String>::new(),
+            "native_systems": Vec::<&str>::new(),
             "native_core_hellos": serde_json::Map::new(),
             "default_stream_systems": Vec::<&str>::new(),
         }))
@@ -2817,6 +2902,15 @@ async fn api_stream_capabilities(State(state): State<Arc<AppState>>, headers: He
     let native_cores: Vec<String> = streams::list_available_native_cores(&state.data_dir)
         .into_iter()
         .filter(|emu| ident.permissions.allows_emulator(emu))
+        .collect();
+    let native_systems: Vec<&str> = frontend::SYSTEMS
+        .iter()
+        .filter(|s| {
+            ident.permissions.allows_system(s.folder)
+                && s.emulator_id()
+                    .is_some_and(|emu| native_cores.iter().any(|c| c == emu))
+        })
+        .map(|s| s.folder)
         .collect();
     let mut native_core_hellos = streams::native_core_hellos(&state.data_dir);
     native_core_hellos.retain(|emu, _| ident.permissions.allows_emulator(emu));
@@ -2831,6 +2925,7 @@ async fn api_stream_capabilities(State(state): State<Arc<AppState>>, headers: He
         "session_bin": session_bin,
         "gpu_available": gpu,
         "native_cores": native_cores,
+        "native_systems": native_systems,
         "native_core_hellos": native_core_hellos,
         "default_stream_systems": default_stream_systems,
     }))
@@ -2901,6 +2996,7 @@ async fn api_launch_stream(
         profile_id: ident.profile_id,
         name: ident.profile_name,
         stream_settings: req.stream_settings,
+        persist_saves: ident.permissions.allow_save_sync,
     };
     match start_stream(&state, &host, &req.game_id, req.settings, req.use_cpu, req.multiplayer, false).await {
         Ok(summary) => (StatusCode::CREATED, Json(summary)).into_response(),
@@ -2968,6 +3064,7 @@ async fn api_open_room(
         profile_id: ident.profile_id,
         name: ident.profile_name,
         stream_settings: req.stream_settings,
+        persist_saves: ident.permissions.allow_save_sync,
     };
     let stream = match start_stream(&state, &host, &req.game_id, req.settings, req.use_cpu, req.listed, true).await {
         Ok(summary) => summary,
@@ -3023,6 +3120,9 @@ async fn api_room_state(State(state): State<Arc<AppState>>, headers: HeaderMap, 
         Ok(i) => i,
         Err(resp) => return resp,
     };
+    if !ident.permissions.allow_save_sync {
+        return save_sync_disabled();
+    }
     if !ident.permissions.can_use_save_states() {
         return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "save states disabled for this key" })))
             .into_response();
@@ -3053,6 +3153,9 @@ async fn api_room_load_state(
         Ok(i) => i,
         Err(resp) => return resp,
     };
+    if !ident.permissions.allow_save_sync {
+        return save_sync_disabled();
+    }
     if !ident.permissions.can_use_save_states() {
         return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "save states disabled for this key" })))
             .into_response();
@@ -3237,7 +3340,9 @@ async fn start_stream(
             .into_response());
     };
     let key = save_key(state, game_id).await?;
-    let (initial_save, initial_cards, initial_files) = {
+    let (initial_save, initial_cards, initial_files) = if !host.persist_saves {
+        (None, Vec::new(), None)
+    } else {
         let db = state.db();
         let read_in_use = |save_key: &str, kind: &str| {
             saves::in_use(&db, &host.profile_id, save_key, kind)
@@ -3291,6 +3396,7 @@ async fn start_stream(
         use_cpu,
         settings,
         stream_settings: host.stream_settings.clone(),
+        persist_saves: host.persist_saves,
         initial_save,
         initial_cards,
         initial_files,
@@ -3334,6 +3440,9 @@ async fn api_stream_flush_save(
         Ok(i) => i,
         Err(resp) => return resp,
     };
+    if !ident.permissions.allow_save_sync {
+        return save_sync_disabled();
+    }
     match state.streams.flush_save(&id, &ident.profile_id, ident.is_admin).await {
         Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
         Err((code, msg)) => (
@@ -3361,6 +3470,9 @@ async fn api_stream_save_state(
         Ok(i) => i,
         Err(resp) => return resp,
     };
+    if !ident.permissions.allow_save_sync {
+        return save_sync_disabled();
+    }
     if !ident.permissions.can_use_save_states() {
         return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "save states disabled for this key" })))
             .into_response();
@@ -3419,6 +3531,9 @@ async fn api_stream_load_state(
         Ok(i) => i,
         Err(resp) => return resp,
     };
+    if !ident.permissions.allow_save_sync {
+        return save_sync_disabled();
+    }
     if !ident.permissions.can_use_save_states() {
         return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "save states disabled for this key" })))
             .into_response();
@@ -3585,7 +3700,7 @@ fn run_key_cli(args: &[String]) -> i32 {
                         .map_or_else(|| "all".into(), |s| s.join(","));
                     let kind = if k.is_profile_key { "profile" } else { "app" };
                     println!(
-                        "{}\t{}\tkind={}\trole={}\tprofile={}\tweb={}\tapp={}\tstream={}\tdownload={}\tsystems={}\tstate={}",
+                        "{}\t{}\tkind={}\trole={}\tprofile={}\tweb={}\tapp={}\tstream={}\tdownload={}\tsave_sync={}\tsystems={}\tstate={}",
                         k.id,
                         k.name,
                         kind,
@@ -3595,6 +3710,7 @@ fn run_key_cli(args: &[String]) -> i32 {
                         k.permissions.allow_app,
                         k.permissions.allow_stream,
                         k.permissions.allow_download,
+                        k.permissions.allow_save_sync,
                         systems,
                         k.state
                     );
@@ -3651,6 +3767,7 @@ fn run_key_cli(args: &[String]) -> i32 {
                     "--stream" => next(i).and_then(parse_bool).map(|v| req.allow_stream = Some(v)),
                     "--download" => next(i).and_then(parse_bool).map(|v| req.allow_download = Some(v)),
                     "--multiplayer" => next(i).and_then(parse_bool).map(|v| req.allow_multiplayer = Some(v)),
+                    "--save-sync" => next(i).and_then(parse_bool).map(|v| req.allow_save_sync = Some(v)),
                     "--systems" => next(i).map(|v| {
                         let list = v
                             .split(',')
@@ -3729,7 +3846,7 @@ fn run_key_cli(args: &[String]) -> i32 {
             eprintln!("  emuserver key revoke <key-id>");
             eprintln!("  emuserver key create --name <label> [--profile <id>] [--role admin|user|kids]");
             eprintln!("    [--can-issue-keys true|false] [--client app|web|any] [--web true|false] [--app true|false]");
-            eprintln!("    [--stream true|false] [--download true|false] [--multiplayer true|false]");
+            eprintln!("    [--stream true|false] [--download true|false] [--multiplayer true|false] [--save-sync true|false]");
             eprintln!("    [--systems nes,snes] [--expires-days N] [--json]");
             0
         }

@@ -153,6 +153,8 @@ pub struct Host {
     pub name: String,
     /// The stream settings that they started the room with.
     pub stream_settings: serde_json::Map<String, serde_json::Value>,
+    /// Whether this host's session may stage/persist server-side saves (`allow_save_sync`).
+    pub persist_saves: bool,
 }
 
 impl Host {
@@ -1808,7 +1810,12 @@ mod tests {
 
     /// A room as [`Rooms::open`] makes it, without a game that runs.
     fn open(rooms: &Arc<Rooms>, listed: bool) -> Arc<Room> {
-        let host = Host { profile_id: "host".into(), name: "Host".into(), stream_settings: Default::default() };
+        let host = Host {
+            profile_id: "host".into(),
+            name: "Host".into(),
+            stream_settings: Default::default(),
+            persist_saves: true,
+        };
         let stream = StreamSummary {
             id: "s1".into(),
             game_id: "g1".into(),
