@@ -234,6 +234,55 @@
     }
     .login-card button:hover { background: #4c88ff; }
     .login-card button:disabled { opacity: 0.65; cursor: progress; }
+    .login-boot {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      text-align: center;
+      padding: 14px 4px 6px;
+      gap: 12px;
+    }
+    .login-boot-spinner {
+      width: 38px;
+      height: 38px;
+      border: 3px solid rgba(110, 163, 255, 0.22);
+      border-top-color: #4f8cff;
+      border-radius: 50%;
+      animation: ef-spin 0.85s linear infinite;
+    }
+    .login-boot-stage {
+      font-size: 15px;
+      font-weight: 600;
+      color: #e8edf5;
+    }
+    .login-boot-detail {
+      font-size: 12px;
+      color: #96a2b8;
+      min-height: 16px;
+      font-variant-numeric: tabular-nums;
+    }
+    .login-progress-track {
+      width: 100%;
+      height: 6px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.1);
+      overflow: hidden;
+    }
+    .login-progress-bar {
+      height: 100%;
+      width: 0%;
+      border-radius: 999px;
+      background: linear-gradient(90deg, #3b7bff, #6aa6ff);
+      transition: width 120ms ease-out;
+    }
+    .login-progress-bar.indeterminate {
+      width: 38%;
+      animation: ef-indeterminate 1.2s ease-in-out infinite;
+    }
+    @keyframes ef-indeterminate {
+      0% { transform: translateX(-110%); }
+      100% { transform: translateX(280%); }
+    }
     .login-status {
       display: flex;
       align-items: center;
@@ -303,11 +352,17 @@
   <div id="login-overlay">
     <form class="login-card" id="login-form">
       <h1><img src="icons/emuserver-192.png" alt="" width="40" height="40">emuserver</h1>
+      <div id="login-boot" class="login-boot" role="status" aria-live="polite">
+        <div class="login-boot-spinner" aria-hidden="true"></div>
+        <div id="login-boot-stage" class="login-boot-stage">Checking session...</div>
+        <div class="login-progress-track"><div id="login-progress-bar" class="login-progress-bar indeterminate"></div></div>
+        <div id="login-boot-detail" class="login-boot-detail"></div>
+      </div>
       <p id="login-wait" class="hidden"></p>
       <button type="button" id="oidc-signin" class="hidden">Sign in</button>
-      <div id="key-signin">
+      <div id="key-signin" class="hidden">
         <p id="key-intro">Enter your server key (<code>efr_...</code>) or an access key (<code>efk_...</code> / <code>efk_...@host</code>).</p>
-        <input id="key-input" type="password" placeholder="Server key (efr_...) or access key (efk_...)" autocomplete="current-password" autofocus>
+        <input id="key-input" type="password" placeholder="Server key (efr_...) or access key (efk_...)" autocomplete="current-password">
         <button type="submit" id="login-submit">Sign in</button>
       </div>
       <div id="login-status" class="login-status hidden" role="status" aria-live="polite">
@@ -350,6 +405,10 @@
           <label for="km-name">Key label</label>
           <input id="km-name" type="text" placeholder="Steam Deck / Kids Tablet" autocomplete="off">
         </div>
+        <div id="km-profile-wrap">
+          <label for="km-profile">Profile (virtual user)</label>
+          <select id="km-profile"></select>
+        </div>
         <div class="key-modal-row">
           <div>
             <label for="km-role">Role</label>
@@ -372,11 +431,21 @@
         <div class="key-modal-checks">
           <label><input id="km-stream" type="checkbox" checked> Allow streaming</label>
           <label><input id="km-download" type="checkbox" checked> Allow downloads</label>
-          <label><input id="km-multiplayer" type="checkbox" checked> Allow multiplayer</label>
+          <label><input id="km-multiplayer" type="checkbox" checked> Co-op / Multiplayer</label>
+          <label><input id="km-can-issue" type="checkbox"> Can create own keys</label>
         </div>
         <div>
           <label for="km-systems">Allowed systems (comma-separated folder IDs, blank = all)</label>
           <input id="km-systems" type="text" placeholder="nes, snes, gba" autocomplete="off">
+        </div>
+        <div id="km-kids-box" class="hidden key-modal-grid">
+          <label style="margin-bottom:0;">Kids capabilities</label>
+          <div class="key-modal-checks">
+            <label><input id="km-kids-states" type="checkbox" checked> Save states</label>
+            <label><input id="km-kids-delete" type="checkbox"> Save delete</label>
+            <label><input id="km-kids-favs" type="checkbox"> Edit kids list</label>
+            <label><input id="km-kids-settings" type="checkbox"> Settings</label>
+          </div>
         </div>
         <div id="km-kiosk-box" class="hidden key-modal-grid">
           <div class="key-modal-row">

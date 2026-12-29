@@ -13,6 +13,10 @@ const mangoHud = new MangoHud(document.getElementById("mango-hud"));
 
 const loginOverlay = document.getElementById("login-overlay");
 const loginForm = document.getElementById("login-form");
+const loginBoot = document.getElementById("login-boot");
+const loginBootStage = document.getElementById("login-boot-stage");
+const loginBootDetail = document.getElementById("login-boot-detail");
+const loginProgressBar = document.getElementById("login-progress-bar");
 const keyInput = document.getElementById("key-input");
 const loginSubmit = document.getElementById("login-submit");
 const loginStatus = document.getElementById("login-status");
@@ -26,22 +30,57 @@ const keyModalOverlay = document.getElementById("key-modal-overlay");
 const keyModalForm = document.getElementById("key-modal-form");
 const keyModalCancel = document.getElementById("km-cancel");
 const kmName = document.getElementById("km-name");
+const kmProfileWrap = document.getElementById("km-profile-wrap");
+const kmProfile = document.getElementById("km-profile");
 const kmRole = document.getElementById("km-role");
 const kmClient = document.getElementById("km-client");
 const kmStream = document.getElementById("km-stream");
 const kmDownload = document.getElementById("km-download");
 const kmMultiplayer = document.getElementById("km-multiplayer");
+const kmCanIssue = document.getElementById("km-can-issue");
 const kmSystems = document.getElementById("km-systems");
+const kmKidsBox = document.getElementById("km-kids-box");
+const kmKidsStates = document.getElementById("km-kids-states");
+const kmKidsDelete = document.getElementById("km-kids-delete");
+const kmKidsFavs = document.getElementById("km-kids-favs");
+const kmKidsSettings = document.getElementById("km-kids-settings");
 const kmKioskBox = document.getElementById("km-kiosk-box");
 const kmKioskTier = document.getElementById("km-kiosk-tier");
 const kmKioskStates = document.getElementById("km-kiosk-states");
 const kmKioskSettings = document.getElementById("km-kiosk-settings");
 const kmKioskGames = document.getElementById("km-kiosk-games");
 const kmExpires = document.getElementById("km-expires");
+let latestServerInfo = null;
+
+function showBootProgress(stage, percent = null, detail = "") {
+  loginOverlay.classList.remove("hidden");
+  loginBoot?.classList.remove("hidden");
+  keySignIn?.classList.add("hidden");
+  oidcSignIn?.classList.add("hidden");
+  loginWait?.classList.add("hidden");
+  loginAgain?.classList.add("hidden");
+  loginStatus?.classList.add("hidden");
+  if (loginBootStage) loginBootStage.textContent = stage;
+  if (loginBootDetail) loginBootDetail.textContent = detail;
+  if (loginProgressBar) {
+    if (typeof percent === "number" && Number.isFinite(percent)) {
+      const clamped = Math.max(0, Math.min(100, Math.round(percent)));
+      loginProgressBar.classList.remove("indeterminate");
+      loginProgressBar.style.width = `${clamped}%`;
+    } else {
+      loginProgressBar.classList.add("indeterminate");
+      loginProgressBar.style.width = "";
+    }
+  }
+}
 
 function setLoginBusy(busy, text = "Signing in...") {
-  if (loginStatusText) loginStatusText.textContent = text;
-  if (loginStatus) loginStatus.classList.toggle("hidden", !busy);
+  if (busy) {
+    showBootProgress(text, null, "");
+  } else {
+    loginBoot?.classList.add("hidden");
+    if (loginStatus) loginStatus.classList.add("hidden");
+  }
   if (loginSubmit) loginSubmit.disabled = busy;
   if (keyInput) keyInput.disabled = busy;
 }
@@ -52,13 +91,32 @@ function askCreateKey(defaults = {}) {
       resolve(null);
       return;
     }
+    const profiles = Array.isArray(latestServerInfo?.profiles) ? latestServerInfo.profiles : [];
+    if (kmProfile) {
+      kmProfile.innerHTML = "";
+      for (const p of profiles) {
+        const opt = document.createElement("option");
+        opt.value = p.id;
+        opt.textContent = `${p.name} (${p.role || (p.is_admin ? "admin" : "user")})`;
+        kmProfile.appendChild(opt);
+      }
+      const wantedProfile = defaults.profile_id || latestServerInfo?.current_profile || profiles[0]?.id || "";
+      if (wantedProfile) kmProfile.value = wantedProfile;
+      if (kmProfileWrap) kmProfileWrap.classList.toggle("hidden", profiles.length <= 1);
+    }
     kmName.value = defaults.name || "";
-    kmRole.value = defaults.role || "user";
+    const selectedProfile = profiles.find((p) => p.id === (kmProfile?.value || defaults.profile_id));
+    kmRole.value = defaults.role || selectedProfile?.role || "user";
     kmClient.value = defaults.client || "any";
     kmStream.checked = defaults.allow_stream !== false;
     kmDownload.checked = defaults.allow_download !== false;
     kmMultiplayer.checked = defaults.allow_multiplayer !== false;
+    if (kmCanIssue) kmCanIssue.checked = Boolean(defaults.can_issue_keys);
     kmSystems.value = Array.isArray(defaults.allowed_systems) ? defaults.allowed_systems.join(", ") : "";
+    if (kmKidsStates) kmKidsStates.checked = defaults.kids?.allow_save_states !== false;
+    if (kmKidsDelete) kmKidsDelete.checked = Boolean(defaults.kids?.allow_save_delete);
+    if (kmKidsFavs) kmKidsFavs.checked = Boolean(defaults.kids?.allow_favorites_edit);
+    if (kmKidsSettings) kmKidsSettings.checked = Boolean(defaults.kids?.allow_settings);
     kmKioskTier.value = defaults.kiosk?.tier || "curated";
     kmKioskStates.checked = Boolean(defaults.kiosk?.allow_save_states);
     kmKioskSettings.checked = Boolean(defaults.kiosk?.allow_settings);
@@ -66,6 +124,7 @@ function askCreateKey(defaults = {}) {
     kmExpires.value = defaults.expires_days ? String(defaults.expires_days) : "";
     const syncRoleUi = () => {
       kmKioskBox.classList.toggle("hidden", kmRole.value !== "kiosk");
+      kmKidsBox?.classList.toggle("hidden", kmRole.value !== "kids");
     };
     syncRoleUi();
     keyModalOverlay.classList.remove("hidden");
@@ -89,8 +148,10 @@ function askCreateKey(defaults = {}) {
       const exp = kmExpires.value && Number(kmExpires.value) > 0 ? Math.round(Number(kmExpires.value)) : null;
       const payload = {
         name: kmName.value.trim() || "Client Key",
+        profile_id: kmProfile?.value || defaults.profile_id || undefined,
         role,
         client,
+        can_issue_keys: Boolean(kmCanIssue?.checked),
         allow_web: client !== "app",
         allow_app: client !== "web",
         allow_stream: kmStream.checked,
@@ -110,6 +171,13 @@ function askCreateKey(defaults = {}) {
           allow_save_states: kmKioskStates.checked,
           allow_settings: kmKioskSettings.checked,
           auto_launch: kmKioskTier.value === "single_game",
+        };
+      } else if (role === "kids") {
+        payload.kids = {
+          allow_save_states: Boolean(kmKidsStates?.checked),
+          allow_save_delete: Boolean(kmKidsDelete?.checked),
+          allow_favorites_edit: Boolean(kmKidsFavs?.checked),
+          allow_settings: Boolean(kmKidsSettings?.checked),
         };
       }
       finish(payload);
@@ -386,6 +454,9 @@ function showLogin(wait = "") {
     return;
   }
   loginOverlay.classList.remove("hidden");
+  loginBoot?.classList.add("hidden");
+  if (loginSubmit) loginSubmit.disabled = false;
+  if (keyInput) keyInput.disabled = false;
   loginWait.textContent = wait;
   loginWait.classList.toggle("hidden", !wait);
   loginAgain.classList.toggle("hidden", !wait);
@@ -649,6 +720,7 @@ function fmtBytes(n) {
 async function refreshServerInfo() {
   try {
     const [info, cs] = await Promise.all([apiJson("api/server/info"), getCacheStats()]);
+    latestServerInfo = info;
     info.cache_entries = cs.entries || 0;
     info.cache_bytes = cs.bytes || 0;
     info.cache_roms_bytes = cs.roms_bytes || 0;
@@ -815,6 +887,19 @@ function connectEvents() {
     refreshServerInfo();
     refreshLibrary().catch(() => {});
   });
+  events.addEventListener("rescan", (ev) => {
+    try {
+      const data = JSON.parse(ev.data);
+      tellRescanStatus(data);
+      if (data.status === "complete" || data.status === "error") {
+        if (data.message) toast(data.message);
+        refreshLibrary().catch(() => {});
+        refreshServerInfo();
+      }
+    } catch {
+      // ignore malformed rescan event
+    }
+  });
   events.onerror = () => {
     tellRooms({ line: "lost" });
     // The browser connects again by itself, unless the server refused.
@@ -867,6 +952,37 @@ function pickOwnArt() {
   input.click();
 }
 
+function tellRescanStatus(data) {
+  if (ui && typeof ui.ef_server_rescan_status === "function") {
+    const payload = writeUtf8(JSON.stringify(data));
+    ui.ef_server_rescan_status(payload.ptr, payload.len);
+    payload.free();
+    requestDraw();
+  }
+}
+
+async function runServerRescan() {
+  tellRescanStatus({ status: "scanning", message: "Rescanning server folders..." });
+  toast("Rescanning server folders...");
+  try {
+    const res = await apiJson("api/server/rescan", { method: "POST" });
+    tellRescanStatus({
+      status: "complete",
+      total: res.total ?? res.games ?? 0,
+      added: res.added ?? 0,
+      removed: res.removed ?? 0,
+      message: res.message || `Rescan complete: ${res.total ?? res.games ?? 0} games`,
+    });
+    await refreshLibrary();
+    await refreshServerInfo();
+    if (res.message) toast(res.message);
+  } catch (err) {
+    const message = `Rescan failed: ${err.message || err}`;
+    tellRescanStatus({ status: "error", message });
+    toast(message);
+  }
+}
+
 async function dispatchFrontAction(raw) {
   let msg;
   try {
@@ -875,8 +991,7 @@ async function dispatchFrontAction(raw) {
     return;
   }
   if (msg.action === "server_rescan") {
-    await apiJson("api/library/rescan", { method: "POST" });
-    await refreshLibrary();
+    await runServerRescan();
   } else if (msg.action === "server_add_folder") {
     const path = await askText(
       "Add ROM Folder",
@@ -901,13 +1016,14 @@ async function dispatchFrontAction(raw) {
     await refreshLibrary();
   } else if (msg.action === "server_create_key") {
     let payload;
-    if (msg.role || msg.permissions || msg.kiosk || msg.kids || msg.client) {
+    if (msg.role || msg.permissions || msg.kiosk || msg.kids || msg.client || msg.can_issue_keys !== undefined) {
       payload = {
         name: (msg.name || "Client Key").trim() || "Client Key",
         profile_id: msg.profile_id || undefined,
         client: msg.client || undefined,
         expires_days: msg.expires_days || null,
         role: msg.role || undefined,
+        can_issue_keys: msg.can_issue_keys,
         allow_web: msg.allow_web,
         allow_app: msg.allow_app,
         allow_stream: msg.allow_stream,
@@ -919,9 +1035,9 @@ async function dispatchFrontAction(raw) {
         permissions: msg.permissions,
       };
     } else {
-      payload = await askCreateKey({ name: msg.name || "" });
+      payload = await askCreateKey({ name: msg.name || "", profile_id: msg.profile_id || undefined });
       if (!payload) return;
-      if (msg.profile_id) payload.profile_id = msg.profile_id;
+      if (msg.profile_id && !payload.profile_id) payload.profile_id = msg.profile_id;
     }
     const res = await apiJson("api/server/keys", {
       method: "POST",
@@ -1036,24 +1152,89 @@ async function dispatchFrontAction(raw) {
     if (!res.ok) throw new Error("The server does not look for cores");
   } else if (msg.action === "open") {
     window.open(msg.url, "_blank", "noopener");
+  } else if (msg.action === "docs_fetch") {
+    const repo = String(msg.repo || "").trim();
+    const docPath = String(msg.path || "").trim();
+    const isSummary = Boolean(msg.is_summary);
+    const refresh = Boolean(msg.refresh);
+    const encodedPath = docPath
+      .split("/")
+      .filter((seg) => seg.length > 0)
+      .map((seg) => encodeURIComponent(seg))
+      .join("/");
+    const url = `api/docs/${encodeURIComponent(repo)}/${encodedPath}${refresh ? "?refresh=1" : ""}`;
+    let resultPayload;
+    try {
+      const res = await fetch(url, { credentials: "same-origin" });
+      const cache = res.headers.get("X-Docs-Cache") || "";
+      if (res.ok) {
+        const markdown = await res.text();
+        resultPayload = { repo, path: docPath, is_summary: isSummary, ok: true, markdown, cache };
+      } else {
+        const errJson = await res.json().catch(() => ({}));
+        const error = errJson.error || `HTTP ${res.status}`;
+        resultPayload = { repo, path: docPath, is_summary: isSummary, ok: false, error, cache };
+      }
+    } catch (err) {
+      resultPayload = {
+        repo,
+        path: docPath,
+        is_summary: isSummary,
+        ok: false,
+        error: err?.message || "Failed to load documentation",
+        cache: "",
+      };
+    }
+    if (ui && typeof ui.ef_docs_result === "function") {
+      const payload = writeUtf8(JSON.stringify(resultPayload));
+      ui.ef_docs_result(payload.ptr, payload.len);
+      payload.free();
+      requestDraw();
+    }
   } else if (msg.action === "server_copy") {
     if (msg.text && navigator.clipboard) {
       navigator.clipboard.writeText(msg.text).then(() => toast("Copied the pairing key")).catch(() => {});
     }
   } else if (msg.action === "server_create_profile") {
-    const name = await askText(
-      "New Profile",
-      "A profile has its own saves and settings.",
-      "",
-      "e.g. Kids, Player 2",
-    );
-    if (!name || !name.trim()) return;
+    let payload;
+    if (msg.name && (msg.role || msg.permissions || msg.can_issue_keys !== undefined || msg.kiosk || msg.kids)) {
+      payload = {
+        name: msg.name.trim(),
+        is_admin: msg.is_admin,
+        role: msg.role,
+        can_issue_keys: msg.can_issue_keys,
+        allow_web: msg.allow_web,
+        allow_app: msg.allow_app,
+        allow_stream: msg.allow_stream,
+        allow_download: msg.allow_download,
+        allow_multiplayer: msg.allow_multiplayer,
+        allowed_systems: msg.allowed_systems,
+        kiosk: msg.kiosk,
+        kids: msg.kids,
+        permissions: msg.permissions,
+      };
+    } else {
+      const name = await askText(
+        "New Profile",
+        "A profile has its own saves, settings, and access policy.",
+        msg.name || "",
+        "e.g. Kids, Player 2",
+      );
+      if (!name || !name.trim()) return;
+      payload = { name: name.trim() };
+    }
     await apiJson("api/server/profiles", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name: name.trim() }),
+      body: JSON.stringify(payload),
     }).catch((e) => toast(e.message));
     await refreshServerInfo();
+  } else if (msg.action === "server_revoke_profile_keys") {
+    const res = await apiJson(`api/server/profiles/${encodeURIComponent(msg.id)}/keys`, {
+      method: "DELETE",
+    });
+    await refreshServerInfo();
+    toast(`Revoked ${res.revoked ?? 0} key(s)`);
   } else if (msg.action === "server_delete_profile") {
     await apiJson(`api/server/profiles/${encodeURIComponent(msg.id)}`, { method: "DELETE" });
     await refreshServerInfo();
@@ -1515,7 +1696,7 @@ async function syncDirtyState() {
     }, 250);
   }
   if (ui.ef_take_rescan()) {
-    apiJson("api/library/rescan", { method: "POST" }).then(refreshLibrary).catch(() => {});
+    runServerRescan();
   }
   sendAsks();
   const savesLen = ui.ef_take_save_asks();
@@ -3394,6 +3575,47 @@ let linkedRoom = null;
 // Whether the page has a profile of the server, and not only a room's link.
 let signedIn = false;
 
+async function fetchWasmWithProgress(url) {
+  showBootProgress("Downloading interface (0%)...", 0, "Connecting...");
+  const res = await fetch(url, { credentials: "same-origin" });
+  if (!res.ok) throw new Error(`Failed to load ${url} (HTTP ${res.status})`);
+  const total = Number(res.headers.get("content-length")) || 0;
+  if (!res.body || typeof res.body.getReader !== "function") {
+    showBootProgress("Downloading interface...", null, total ? fmtBytes(total) : "");
+    return new Uint8Array(await res.arrayBuffer());
+  }
+  const reader = res.body.getReader();
+  const chunks = [];
+  let received = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value && value.byteLength) {
+      chunks.push(value);
+      received += value.byteLength;
+      if (total > 0) {
+        const pct = Math.min(100, Math.round((received / total) * 100));
+        showBootProgress(
+          `Downloading interface (${pct}%)...`,
+          pct,
+          `${fmtBytes(received)} / ${fmtBytes(total)}`,
+        );
+      } else {
+        showBootProgress("Downloading interface...", null, fmtBytes(received));
+      }
+    }
+  }
+  const bytes = new Uint8Array(received);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return bytes;
+}
+
+const nextPaint = () => new Promise((resolve) => requestAnimationFrame(() => resolve()));
+
 // Starts the page. A guest who came by a room's link and has no profile here sees only the room.
 async function bootFrontend(guest = false) {
   if (started) {
@@ -3402,47 +3624,56 @@ async function bootFrontend(guest = false) {
       window.location.replace(window.location.pathname);
       return;
     }
+    showBootProgress("Syncing library...", null, "Refreshing games and permissions");
     await refreshLibrary();
     connectEvents();
     hideLogin();
     return;
   }
   started = true;
-  // It is made ready while it comes, and the browser keeps what it made.
-  const res = await fetch("emuserver_web.wasm", { credentials: "same-origin" });
-  if (!res.ok) throw new Error("Failed to load emuserver_web.wasm");
-  const whole = async () => WebAssembly.instantiate(await (await fetch("emuserver_web.wasm")).arrayBuffer(), {});
-  const { instance } = await WebAssembly.instantiateStreaming(res, {}).catch(whole);
-  ui = instance.exports;
-  uiMemory = ui.memory;
+  try {
+    const wasmBytes = await fetchWasmWithProgress("emuserver_web.wasm");
+    showBootProgress("Compiling interface...", null, "Preparing WebAssembly module");
+    await nextPaint();
+    const { instance } = await WebAssembly.instantiate(wasmBytes, {});
+    ui = instance.exports;
+    uiMemory = ui.memory;
 
-  syncClock();
-  const { w, h, dpr, touch } = viewport();
-  ui.ef_init(w, h, dpr, touch ? 1 : 0);
-  probeDecodes();
-  const gpu = chooseDrawing();
-  resizeCanvas();
+    showBootProgress("Initializing graphics...", null, "Setting up canvas and shaders");
+    await nextPaint();
+    syncClock();
+    const { w, h, dpr, touch } = viewport();
+    ui.ef_init(w, h, dpr, touch ? 1 : 0);
+    probeDecodes();
+    const gpu = chooseDrawing();
+    resizeCanvas();
 
-  const shaders = [0, 1].map((which) => decoder.decode(readOutBytes(ui.ef_picture_shader(which))));
-  gamePicture = new GamePicture(gameCanvas, gpu && shaders, ([width, height], [dots, lines]) => {
-    const square = squareAspect || dots / lines;
-    const length = ui.ef_game_place(width, height, dots, lines, coreAspect || 4 / 3, square);
-    return length ? new Int32Array(readOutBytes(length).buffer) : [0, 0, width, height];
-  });
-  attachInputListeners();
-  signedIn = !guest;
-  if (!guest) {
-    await bringPersonsFiles();
-    await refreshLibrary();
-    connectEvents();
-  }
-  hideLogin();
-  requestDraw();
-  loop();
-  if (linkedRoom) {
-    const { room, invite } = linkedRoom;
-    linkedRoom = null;
-    joinRoom(room, invite);
+    const shaders = [0, 1].map((which) => decoder.decode(readOutBytes(ui.ef_picture_shader(which))));
+    gamePicture = new GamePicture(gameCanvas, gpu && shaders, ([width, height], [dots, lines]) => {
+      const square = squareAspect || dots / lines;
+      const length = ui.ef_game_place(width, height, dots, lines, coreAspect || 4 / 3, square);
+      return length ? new Int32Array(readOutBytes(length).buffer) : [0, 0, width, height];
+    });
+    attachInputListeners();
+    signedIn = !guest;
+    if (!guest) {
+      showBootProgress("Loading profile files...", null, "Restoring settings and controls");
+      await bringPersonsFiles();
+      showBootProgress("Syncing library...", null, "Loading games, cores, and permissions");
+      await refreshLibrary();
+      connectEvents();
+    }
+    hideLogin();
+    requestDraw();
+    loop();
+    if (linkedRoom) {
+      const { room, invite } = linkedRoom;
+      linkedRoom = null;
+      joinRoom(room, invite);
+    }
+  } catch (err) {
+    started = false;
+    throw err;
   }
 }
 
@@ -3454,7 +3685,7 @@ loginForm.addEventListener("submit", async (e) => {
     loginError.textContent = "Enter a server key or access key.";
     return;
   }
-  setLoginBusy(true, "Signing in...");
+  showBootProgress("Verifying server key...", null, "Authenticating with server");
   try {
     const res = await fetch("api/auth/login", {
       method: "POST",
@@ -3464,19 +3695,17 @@ loginForm.addEventListener("submit", async (e) => {
     });
     if (!res.ok) {
       const said = await res.json().catch(() => ({}));
+      showLogin();
       loginError.textContent =
         res.status === 429
           ? "Too many wrong keys. Wait a minute."
           : said.message || said.error || "This key does not sign in here.";
-      setLoginBusy(false);
       return;
     }
     keyInput.value = "";
-    setLoginBusy(true, "Loading library...");
     await bootFrontend();
-    setLoginBusy(false);
   } catch (err) {
-    setLoginBusy(false);
+    showLogin();
     loginError.textContent = String(err.message || err);
   }
 });
@@ -3530,6 +3759,7 @@ window.__emuserver = {
       rootAsked = true;
       history.replaceState(null, "", window.location.pathname + window.location.search);
     }
+    showBootProgress("Checking session...", null, "");
     await loadSigninConfig();
     // Support QR auto-sign-in via URL fragment (#key=efk_...) without sending the secret in HTTP logs.
     if (window.location.hash && window.location.hash.includes("key=")) {
@@ -3537,7 +3767,7 @@ window.__emuserver = {
       if (m) {
         const key = decodeURIComponent(m[1]).trim();
         history.replaceState(null, "", window.location.pathname + window.location.search);
-        setLoginBusy(true, "Signing in with access key...");
+        showBootProgress("Verifying access key...", null, "Authenticating pairing link");
         const loginRes = await fetch("api/auth/login", {
           method: "POST",
           credentials: "same-origin",
@@ -3545,14 +3775,13 @@ window.__emuserver = {
           body: JSON.stringify({ key }),
         });
         if (loginRes.ok) {
-          setLoginBusy(true, "Loading library...");
           await bootFrontend();
-          setLoginBusy(false);
           return;
         }
         const said = await loginRes.json().catch(() => ({}));
-        setLoginBusy(false);
+        showLogin();
         loginError.textContent = said.message || said.error || "Access key is invalid or expired.";
+        return;
       }
     }
     const me = await fetch("api/me", { credentials: "same-origin" }).then((r) => r.json());
@@ -3560,7 +3789,8 @@ window.__emuserver = {
     if (me.authenticated) await bootFrontend();
     else if (linkedRoom) await bootFrontend(true);
     else showLogin(waitingText(me));
-  } catch {
+  } catch (err) {
     showLogin();
+    if (err && err.message) loginError.textContent = String(err.message);
   }
 })();

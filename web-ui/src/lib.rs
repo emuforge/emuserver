@@ -486,19 +486,19 @@ pub extern "C" fn ef_set_server_info(ptr: *const u8, len: usize) {
             .map(|k| {
                 let perms = k.permissions.unwrap_or_default();
                 let role = k.role.unwrap_or(perms.role);
-                ServerKeyInfo {
-                    id: k.id,
-                    name: k.name,
-                    prefix: k.prefix,
-                    profile: k.profile,
-                    client: k.client,
-                    created_at: k.created_at,
-                    last_used: k.last_used,
-                    expires_at: k.expires_at,
-                    state: if k.state.is_empty() { "active".into() } else { k.state },
-                    role,
-                    permissions: perms,
-                }
+                let mut item = ServerKeyInfo::default();
+                item.id = k.id;
+                item.name = k.name;
+                item.prefix = k.prefix;
+                item.profile = k.profile;
+                item.client = k.client;
+                item.created_at = k.created_at;
+                item.last_used = k.last_used;
+                item.expires_at = k.expires_at;
+                item.state = if k.state.is_empty() { "active".into() } else { k.state };
+                item.role = role;
+                item.permissions = perms;
+                item
             })
             .collect();
         let default_perms = if raw.is_admin {
@@ -550,6 +550,35 @@ pub extern "C" fn ef_kids_passkey_result(ptr: *const u8, len: usize) {
     }
     if let Ok(said) = serde_json::from_str::<ResultMsg>(read_str(ptr, len)) {
         with_state(|st| st.front.apply_kids_passkey_result(said.valid, said.error));
+    }
+}
+
+/// Delivers server folder rescan progress or completion counts to the WASM frontend.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_server_rescan_status(ptr: *const u8, len: usize) {
+    #[derive(Deserialize)]
+    struct RescanMsg {
+        #[serde(default)]
+        status: String,
+        #[serde(default)]
+        total: Option<usize>,
+        #[serde(default)]
+        added: Option<usize>,
+        #[serde(default)]
+        removed: Option<usize>,
+        #[serde(default)]
+        message: Option<String>,
+    }
+    if let Ok(msg) = serde_json::from_str::<RescanMsg>(read_str(ptr, len)) {
+        with_state(|st| {
+            st.front.apply_server_rescan_status(
+                &msg.status,
+                msg.total,
+                msg.added,
+                msg.removed,
+                msg.message,
+            );
+        });
     }
 }
 
