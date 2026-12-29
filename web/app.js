@@ -4,7 +4,19 @@
 
 import { GamePicture } from "./game-picture.js";
 import { InterfacePicture, realGpu } from "./interface-picture.js";
-import { fetchCore, fetchRomCached, getCacheStats, clearAllCaches } from "./cache.js";
+import {
+  fetchCore,
+  fetchRomCached,
+  getCacheStats,
+  clearAllCaches,
+  localSavePut,
+  localSaveLatest,
+  localSaveList,
+  localSaveListAll,
+  localSaveGetById,
+  localSaveSetPicture,
+  localSaveDeleteById,
+} from "./cache.js";
 import { StreamWorker } from "./stream-client.js";
 import { MangoHud } from "./mango-hud.js";
 import { RoomMedia, RoomSocket } from "./room-media.js";
@@ -35,6 +47,7 @@ const kmClient = document.getElementById("km-client");
 const kmStream = document.getElementById("km-stream");
 const kmDownload = document.getElementById("km-download");
 const kmMultiplayer = document.getElementById("km-multiplayer");
+const kmSaveSync = document.getElementById("km-save-sync");
 const kmCanIssue = document.getElementById("km-can-issue");
 const kmSystems = document.getElementById("km-systems");
 const kmKidsBox = document.getElementById("km-kids-box");
@@ -90,6 +103,7 @@ function askCreateKey(defaults = {}) {
     kmStream.checked = defaults.allow_stream !== false;
     kmDownload.checked = defaults.allow_download !== false;
     kmMultiplayer.checked = defaults.allow_multiplayer !== false;
+    if (kmSaveSync) kmSaveSync.checked = defaults.allow_save_sync !== false;
     if (kmCanIssue) kmCanIssue.checked = Boolean(defaults.can_issue_keys);
     kmSystems.value = Array.isArray(defaults.allowed_systems) ? defaults.allowed_systems.join(", ") : "";
     if (kmKidsStates) kmKidsStates.checked = defaults.kids?.allow_save_states !== false;
@@ -130,6 +144,7 @@ function askCreateKey(defaults = {}) {
         allow_stream: kmStream.checked,
         allow_download: kmDownload.checked,
         allow_multiplayer: kmMultiplayer.checked,
+        allow_save_sync: kmSaveSync ? kmSaveSync.checked : true,
         allowed_systems: rawSystems.length > 0 ? rawSystems : null,
         expires_days: exp,
       };
@@ -738,17 +753,62 @@ function mergeNativeHello(wasmHello, nativeHello) {
   return { ...wasmHello, settings: [...wasmSettings, ...extras] };
 }
 
+function canSyncSaves() {
+  return latestServerInfo?.permissions?.allow_save_sync !== false;
+}
+
+function activeProfileId() {
+  return latestServerInfo?.current_profile || "default";
+}
+
+function browserPlayableSystems(readyCores, caps, info) {
+  const playable = new Set();
+  for (const core of readyCores || []) {
+    if (Array.isArray(core.systems)) {
+      for (const sys of core.systems) playable.add(sys);
+    }
+    if (Array.isArray(core.hello?.systems)) {
+      for (const sys of core.hello.systems) {
+        if (typeof sys === "string") playable.add(sys);
+        else if (sys?.folder) playable.add(sys.folder);
+        else if (sys?.id) playable.add(sys.id);
+      }
+    }
+  }
+  const allowStream = info?.permissions?.allow_stream !== false;
+  if (allowStream && caps?.streaming_available) {
+    if (Array.isArray(caps.native_systems)) {
+      for (const sys of caps.native_systems) playable.add(sys);
+    }
+    const nativeHellos = caps.native_core_hellos || {};
+    for (const emuId of caps.native_cores || []) {
+      const h = nativeHellos[emuId];
+      if (Array.isArray(h?.systems)) {
+        for (const sys of h.systems) {
+          if (typeof sys === "string") playable.add(sys);
+          else if (sys?.folder) playable.add(sys.folder);
+          else if (sys?.id) playable.add(sys.id);
+        }
+      }
+    }
+  }
+  return playable;
+}
+
 async function refreshLibrary() {
   // What is coming is asked first: what came meanwhile is in the list.
-  const [coming, ready, games, caps] = await Promise.all([
+  const [coming, ready, games, caps, info] = await Promise.all([
     apiJson("api/cores/coming"),
     apiJson("api/cores"),
     apiJson("api/games"),
     apiJson("api/streams/capabilities").catch(() => null),
+    apiJson("api/server/info").catch(() => null),
   ]);
+  if (info) latestServerInfo = info;
   if (caps) streamCaps = caps;
   wasmCoresById = new Map(ready.map((c) => [c.id, c]));
-  const nativeHellos = (streamCaps && streamCaps.native_core_hellos) || {};
+  const allowStream = latestServerInfo?.permissions?.allow_stream !== false;
+  const nativeHellos = allowStream ? (streamCaps && streamCaps.native_core_hellos) || {} : {};
   const mergedReady = ready.map((c) => {
     const nh = nativeHellos[c.id];
     return nh ? { ...c, hello: mergeNativeHello(c.hello, nh) } : c;
@@ -760,17 +820,24 @@ async function refreshLibrary() {
       coresById.set(id, { id, hello, native_only: true });
     }
   }
-  gamesById = new Map(games.map((g) => [g.id, g]));
+  const playableSystems = browserPlayableSystems(ready, streamCaps, latestServerInfo);
+  const visibleGames = playableSystems.size > 0 || !coming.length
+    ? games.filter((g) => playableSystems.has(g.system))
+    : games;
+  gamesById = new Map(visibleGames.map((g) => [g.id, g]));
   const cBuf = writeUtf8(JSON.stringify([...coresById.values()]));
   ui.ef_set_cores(cBuf.ptr, cBuf.len);
   cBuf.free();
-  const gBuf = writeUtf8(JSON.stringify(games));
+  const gBuf = writeUtf8(JSON.stringify(visibleGames));
   ui.ef_set_games(gBuf.ptr, gBuf.len);
   gBuf.free();
-  ui.ef_set_server_streaming(streamCaps.streaming_available ? 1 : 0);
-  const scBuf = writeUtf8(JSON.stringify(streamCaps.native_cores || []));
+  ui.ef_set_server_streaming(allowStream && streamCaps.streaming_available ? 1 : 0);
+  const scBuf = writeUtf8(JSON.stringify(allowStream ? streamCaps.native_cores || [] : []));
   ui.ef_set_server_stream_cores(scBuf.ptr, scBuf.len);
   scBuf.free();
+  if (latestServerInfo?.permissions?.allow_multiplayer === false) {
+    tellRooms({ rooms: [] });
+  }
   await refreshServerInfo();
   requestDraw();
 }
@@ -780,6 +847,9 @@ async function refreshLibrary() {
 // `tells`: `{rooms}`, `{line}` (open, connecting or lost), `{waiting}`, `{said}` or `{left}`.
 function tellRooms(tells) {
   if (!ui) return;
+  if (tells && "rooms" in tells && latestServerInfo?.permissions?.allow_multiplayer === false) {
+    tells = { ...tells, rooms: [] };
+  }
   const sb = writeUtf8(JSON.stringify(tells));
   ui.ef_rooms_tell(sb.ptr, sb.len);
   sb.free();
@@ -989,6 +1059,7 @@ async function dispatchFrontAction(raw) {
         allow_stream: msg.allow_stream,
         allow_download: msg.allow_download,
         allow_multiplayer: msg.allow_multiplayer,
+        allow_save_sync: msg.allow_save_sync,
         allowed_systems: msg.allowed_systems,
         kids: msg.kids,
         permissions: msg.permissions,
@@ -1267,6 +1338,25 @@ const tellSaves = (came) => {
 };
 
 async function askSaves(ask) {
+  if (!canSyncSaves()) {
+    const pid = activeProfileId();
+    const allLocal = async () => {
+      try {
+        tellSaves({ all: await localSaveListAll(pid, gamesById) });
+      } catch (e) {
+        tellSaves({ error: e.message });
+      }
+    };
+    if (ask.ask === "all") return allLocal();
+    try {
+      if (ask.ask === "delete") await localSaveDeleteById(pid, ask.id);
+      tellSaves({ file: ask.file, saves: await localSaveList(pid, ask.file) });
+    } catch (e) {
+      tellSaves({ file: ask.file, error: e.message });
+    }
+    if (ask.ask !== "of") await allLocal();
+    return;
+  }
   const all = async () => {
     try {
       tellSaves({ all: await apiJson("api/saves") });
@@ -1296,24 +1386,35 @@ function deviceName() {
 
 // The savestates of the game that is played, by their slots, as the apps have them too.
 async function stateSlots() {
-  const saves = await apiJson(`api/games/${encodeURIComponent(activeGame.game_id)}/saves`);
+  const saves = canSyncSaves()
+    ? await apiJson(`api/games/${encodeURIComponent(activeGame.game_id)}/saves`)
+    : await localSaveList(activeProfileId(), activeGame.game_id);
   return new Map(saves.filter((s) => s.kind === "state").map((s) => [s.note, s]));
 }
 
 // Saves in the first free slot. When there is none, the state is kept beside them.
 // What the game shows now, for the list of its states.
-async function bringPicture(id) {
-  if (!gamePicture.last) return;
+async function captureGameThumbnail() {
+  if (!gamePicture.last) return null;
   const { width, height } = gamePicture.last;
   const small = document.createElement("canvas");
   small.width = Math.min(480, width);
   small.height = Math.max(1, Math.round(small.width / (coreAspect || width / height)));
   small.getContext("2d").drawImage(gamePicture.alone(), 0, 0, small.width, small.height);
-  const picture = await new Promise((done) => small.toBlob(done, "image/png"));
-  if (picture) await fetch(`api/saves/${id}/picture`, { method: "PUT", credentials: "same-origin", body: picture });
+  return await new Promise((done) => small.toBlob(done, "image/png"));
 }
 
-// The states that the server has in the slots, newest first in each, and their pictures.
+async function bringPicture(id) {
+  const picture = await captureGameThumbnail();
+  if (!picture) return;
+  if (!canSyncSaves()) {
+    await localSaveSetPicture(activeProfileId(), id, picture);
+    return;
+  }
+  await fetch(`api/saves/${id}/picture`, { method: "PUT", credentials: "same-origin", body: picture });
+}
+
+// The states that the server (or local IndexedDB) has in the slots, newest first in each, and their pictures.
 let slotStates = [];
 
 async function refreshSlots() {
@@ -1321,7 +1422,17 @@ async function refreshSlots() {
   if (!signedIn) return;
   const game = activeGame;
   if (!game) return;
-  const saves = await apiJson(`api/games/${encodeURIComponent(game.game_id)}/saves`);
+  if (!canSyncSaves() && activeStream) {
+    slotStates = [];
+    const empty = writeUtf8("[]");
+    ui.ef_menu_slots(empty.ptr, empty.len);
+    empty.free();
+    requestDraw();
+    return;
+  }
+  const saves = canSyncSaves()
+    ? await apiJson(`api/games/${encodeURIComponent(game.game_id)}/saves`)
+    : await localSaveList(activeProfileId(), game.game_id);
   if (game !== activeGame) return;
   const slots = new Map();
   for (const state of saves) {
@@ -1340,9 +1451,17 @@ async function refreshSlots() {
 }
 
 async function bringSlotPicture(game, id) {
-  const res = await fetch(`api/saves/${id}/picture`, { credentials: "same-origin" });
-  if (!res.ok) return;
-  const bitmap = await createImageBitmap(await res.blob());
+  let blob = null;
+  if (!canSyncSaves()) {
+    const rec = await localSaveGetById(activeProfileId(), id);
+    blob = rec?.picture || null;
+  } else {
+    const res = await fetch(`api/saves/${id}/picture`, { credentials: "same-origin" });
+    if (!res.ok) return;
+    blob = await res.blob();
+  }
+  if (!blob) return;
+  const bitmap = await createImageBitmap(blob);
   if (game !== activeGame) return;
   const canvas = document.createElement("canvas");
   [canvas.width, canvas.height] = [bitmap.width, bitmap.height];
@@ -1373,6 +1492,7 @@ async function captureStreamThumbnail() {
 
 async function saveStreamSlot(slot) {
   if (!activeStream) return;
+  if (!canSyncSaves()) throw new Error("Save sync is disabled for this account");
   const existing = slotStates.find((s) => s.slot === slot);
   const res = await fetch(`api/streams/${encodeURIComponent(activeStream.id)}/state/save`, {
     method: "POST",
@@ -1402,6 +1522,7 @@ async function saveStreamSlot(slot) {
 
 async function loadStreamSlot(slot) {
   if (!activeStream) return;
+  if (!canSyncSaves()) throw new Error("Save sync is disabled for this account");
   if (!slotStates.length) await refreshSlots();
   const state = slotStates.find((s) => s.slot === slot);
   if (!state) throw new Error(`Slot ${slot} is empty`);
@@ -1423,9 +1544,16 @@ async function loadSlot(slot) {
   if (activeStream) return loadStreamSlot(slot);
   const state = slotStates.find((s) => s.slot === slot);
   if (!state) throw new Error(`Slot ${slot} is empty`);
-  const res = await fetch(`api/saves/${state.id}`, { credentials: "same-origin" });
-  if (!res.ok) throw new Error(`the state did not come (${res.status})`);
-  const bytes = await res.arrayBuffer();
+  let bytes;
+  if (!canSyncSaves()) {
+    const rec = await localSaveGetById(activeProfileId(), state.id);
+    if (!rec?.bytes) throw new Error(`Slot ${slot} is empty`);
+    bytes = rec.bytes.slice(0);
+  } else {
+    const res = await fetch(`api/saves/${state.id}`, { credentials: "same-origin" });
+    if (!res.ok) throw new Error(`the state did not come (${res.status})`);
+    bytes = await res.arrayBuffer();
+  }
   worker?.postMessage({ type: "load_state", bytes }, [bytes]);
 }
 
@@ -1490,7 +1618,13 @@ async function doMenuAction(msg) {
       break;
     case "delete_slot": {
       const state = slotStates.find((s) => s.slot === msg.slot);
-      if (state) await fetch(`api/saves/${state.id}`, { method: "DELETE", credentials: "same-origin" });
+      if (state) {
+        if (!canSyncSaves()) {
+          await localSaveDeleteById(activeProfileId(), state.id);
+        } else {
+          await fetch(`api/saves/${state.id}`, { method: "DELETE", credentials: "same-origin" });
+        }
+      }
       await refreshSlots();
       break;
     }
@@ -2772,6 +2906,35 @@ async function initAudio(sampleRate) {
 async function uploadSave(gameId, kind, bytes, note = "auto") {
   if (!bytes || !bytes.byteLength) return;
   try {
+    if (!canSyncSaves()) {
+      const slotMatch = /^slot-(\d)$/.exec(note)?.[1];
+      const slot = kind === "state" ? (slotMatch ? Number(slotMatch) : note || "state") : 0;
+      const picture = kind === "state" ? await captureGameThumbnail().catch(() => null) : null;
+      await localSavePut(activeProfileId(), gameId, kind, slot, {
+        bytes,
+        note,
+        core: coreHello?.emulator?.id || activeGame?.emulator_id || "",
+        build: coreHello?.emulator?.commit || coreHello?.emulator?.version || "",
+        device: deviceName(),
+        picture,
+      });
+      const msg =
+        kind === "state"
+          ? slotMatch
+            ? `State saved locally in slot ${slotMatch}`
+            : "State saved locally"
+          : "Game saved locally";
+      if (kind === "state") {
+        onStateSaved?.();
+        onStateSaved = null;
+        if (isPaused) await refreshSlots().catch(() => {});
+      } else {
+        saveSize = bytes.byteLength;
+      }
+      if (isPaused) menuTold(msg);
+      else if (note !== "auto") toast(msg);
+      return;
+    }
     // A slot's state is written over, by whoever had it.
     const old = kind === "state" && note.startsWith("slot-") ? (await stateSlots()).get(note)?.id : undefined;
     const res = await fetch(
@@ -3338,9 +3501,13 @@ async function startGame(req) {
       fetchCore(core, (loaded, total) => tell("core", loaded, total), signal),
       gameSource(gMeta, req.game_id, (loaded, total) => tell("game", loaded, total), signal),
       setsBeside(gMeta, signal),
-      fetch(`api/games/${encodeURIComponent(req.game_id)}/saves/latest?kind=battery`, {
-        credentials: "same-origin",
-      }).then((res) => (res.status === 200 ? res.arrayBuffer() : null)),
+      canSyncSaves()
+        ? fetch(`api/games/${encodeURIComponent(req.game_id)}/saves/latest?kind=battery`, {
+            credentials: "same-origin",
+          }).then((res) => (res.status === 200 ? res.arrayBuffer() : null))
+        : localSaveLatest(activeProfileId(), req.game_id, "battery")
+            .then((rec) => rec?.bytes || null)
+            .catch(() => null),
     ]);
     // The player left while it came.
     if (activeGame !== req) return;

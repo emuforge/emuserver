@@ -134,7 +134,8 @@ fn role_non_escalation_and_admin_key_list_and_patch() {
     assert_eq!(patched.json()["info"]["permissions"]["allow_download"], false);
     assert_eq!(patched.json()["info"]["permissions"]["allowed_systems"], json!(["snes"]));
     assert_eq!(server.get(&key, "/api/games").json().as_array().map(Vec::len), Some(1));
-    assert_eq!(server.get(&key, &format!("/api/games/{snes_id}/rom")).status, 403);
+    assert_eq!(server.get(&key, &format!("/api/games/{snes_id}/rom")).status, 200);
+    assert_eq!(server.get(&key, &format!("/api/games/{nes_id}/rom")).status, 403);
 }
 
 #[test]
@@ -223,9 +224,12 @@ fn per_system_streaming_download_and_multiplayer_boundaries() {
     assert_eq!(systems.len(), 2);
     assert!(systems.contains(&"nes") && systems.contains(&"gba") && !systems.contains(&"snes"));
 
-    // Downloads are disabled even for allowed systems; SNES is forbidden on all endpoints.
-    assert_eq!(server.get(&key, &format!("/api/games/{nes_id}/rom")).status, 403);
-    assert_eq!(server.get(&key, &format!("/api/games/{nes_id}/files")).status, 403);
+    // ROM/file reads for allowed systems still succeed when allow_download=false so browser/native
+    // play is never broken (allow_download controls local library download UI only). Disallowed
+    // systems (SNES) remain forbidden on all endpoints.
+    assert_eq!(server.get(&key, &format!("/api/games/{nes_id}/rom")).status, 200);
+    assert_eq!(server.get(&key, &format!("/api/games/{nes_id}/files")).status, 200);
+    assert_eq!(server.get(&key, &format!("/api/games/{snes_id}/rom")).status, 403);
     assert_eq!(server.ask(&key, "POST", &format!("/api/plays/{snes_id}"), &Value::Null).status, 403);
     assert_eq!(server.ask(&key, "POST", &format!("/api/plays/{gba_id}"), &Value::Null).status, 200);
 
@@ -362,7 +366,7 @@ fn cli_key_create_list_and_revoke_work_against_data_dir() {
     let games = server.get(&key, "/api/games").json();
     assert_eq!(games.as_array().map(Vec::len), Some(1));
     assert_eq!(games[0]["id"], nes_id);
-    assert_eq!(server.get(&key, &format!("/api/games/{nes_id}/rom")).status, 403);
+    assert_eq!(server.get(&key, &format!("/api/games/{nes_id}/rom")).status, 200);
     assert_eq!(server.get(&key, &format!("/api/games/{snes_id}/rom")).status, 403);
 
     let list_out = Command::new(env!("CARGO_BIN_EXE_emuserver"))
@@ -659,13 +663,14 @@ fn virtual_user_profiles_hierarchical_child_keys_and_policy_narrowing() {
     assert_eq!(child_res.json()["info"]["permissions"]["allow_download"], false);
     assert_eq!(child_res.json()["info"]["permissions"]["allowed_systems"], json!(["snes"]));
 
-    // Child App Key sees only SNES (intersection of [nes,snes] and [snes,gba]), and cannot download or mint keys.
+    // Child App Key sees only SNES (intersection of [nes,snes] and [snes,gba]); ROM read for SNES
+    // still succeeds for play even with allow_download=false, while NES/GBA and key issuance are 403.
     let child_games = server.get(&child_key, "/api/games").json();
     assert_eq!(child_games.as_array().map(Vec::len), Some(1));
     assert_eq!(child_games[0]["id"], snes_id);
     assert_eq!(server.get(&child_key, &format!("/api/games/{nes_id}/rom")).status, 403);
     assert_eq!(server.get(&child_key, &format!("/api/games/{gba_id}/rom")).status, 403);
-    assert_eq!(server.get(&child_key, &format!("/api/games/{snes_id}/rom")).status, 403);
+    assert_eq!(server.get(&child_key, &format!("/api/games/{snes_id}/rom")).status, 200);
     assert_eq!(
         server.ask(&child_key, "POST", "/api/server/keys", &json!({ "name": "Nested" })).status,
         403
@@ -987,4 +992,121 @@ fn docs_proxy_enforces_allowlist_sanitization_cache_and_stale_fallback() {
 
     stop.store(true, Ordering::Relaxed);
     let _ = mock_thread.join();
+}
+
+#[test]
+fn allow_save_sync_false_blocks_all_server_save_and_state_ops_and_child_escalation() {
+    let (server, nes_id, _, _) = multi_system_server();
+
+    // Seed a save on admin first to verify save IDs cannot be touched by a save-sync-disabled user.
+    let seeded_save_id = server
+        .ask(&server.root, "POST", &format!("/api/games/{nes_id}/saves?kind=battery"), &json!("seed"))
+        .json()["id"]
+        .as_i64()
+        .expect("seeded save id");
+
+    // Admin creates a profile with allow_save_sync=false, allow_download=false, can_issue_keys=true.
+    let prof = server.ask(
+        &server.root,
+        "POST",
+        "/api/server/profiles",
+        &json!({
+            "name": "Untrusted Guest",
+            "role": "user",
+            "can_issue_keys": true,
+            "allow_download": false,
+            "allow_save_sync": false,
+            "allow_stream": true
+        }),
+    );
+    assert_eq!(prof.status, 201, "{}", prof.body);
+    let pj = prof.json();
+    assert_eq!(pj["permissions"]["allow_save_sync"], false);
+    assert_eq!(pj["permissions"]["allow_download"], false);
+    let prof_key = pj["key"].as_str().expect("profile key").to_owned();
+
+    // Child app key trying to re-enable allow_save_sync stays false (zero escalation).
+    let child = server.ask(
+        &prof_key,
+        "POST",
+        "/api/server/keys",
+        &json!({ "name": "Guest Device", "allow_save_sync": true }),
+    );
+    assert_eq!(child.status, 201, "{}", child.body);
+    assert_eq!(child.json()["info"]["permissions"]["allow_save_sync"], false);
+    let child_key = child.json()["key"].as_str().expect("child key").to_owned();
+
+    // ROM reads still succeed for playing even when both allow_download and allow_save_sync are false.
+    assert_eq!(server.get(&child_key, &format!("/api/games/{nes_id}/rom")).status, 200);
+
+    // Save read endpoints return empty lists / 404.
+    assert_eq!(server.get(&child_key, "/api/saves").json(), json!([]));
+    assert_eq!(server.get(&child_key, &format!("/api/games/{nes_id}/saves")).json(), json!([]));
+    assert_eq!(server.get(&child_key, &format!("/api/games/{nes_id}/saves/latest?kind=battery")).status, 404);
+    assert_eq!(server.get(&child_key, &format!("/api/saves/{seeded_save_id}")).status, 404);
+    assert_eq!(server.get(&child_key, &format!("/api/saves/{seeded_save_id}/picture")).status, 404);
+
+    // All save write / mutation / delete endpoints return 403.
+    let up = server.ask(&child_key, "POST", &format!("/api/games/{nes_id}/saves?kind=battery"), &json!("bad"));
+    assert_eq!(up.status, 403, "{}", up.body);
+    assert_eq!(up.json()["error"], "Save sync disabled for this account");
+    assert_eq!(server.ask(&child_key, "POST", &format!("/api/saves/{seeded_save_id}/use"), &Value::Null).status, 403);
+    assert_eq!(server.ask(&child_key, "PUT", &format!("/api/saves/{seeded_save_id}/picture"), &json!("pic")).status, 403);
+    assert_eq!(server.ask(&child_key, "DELETE", &format!("/api/saves/{seeded_save_id}"), &Value::Null).status, 403);
+
+    // Stream & room server-side save/state endpoints are also blocked with 403.
+    let stream_res = server.ask(&child_key, "POST", "/api/streams", &json!({ "game_id": nes_id }));
+    assert_eq!(stream_res.status, 201, "{}", stream_res.body);
+    let stream_id = stream_res.json()["id"].as_str().expect("stream id").to_owned();
+    assert_eq!(server.ask(&child_key, "POST", &format!("/api/streams/{stream_id}/save"), &Value::Null).status, 403);
+    assert_eq!(server.ask(&child_key, "POST", &format!("/api/streams/{stream_id}/state/save"), &json!({ "slot": 1 })).status, 403);
+    assert_eq!(server.ask(&child_key, "POST", &format!("/api/streams/{stream_id}/state/load"), &json!({ "save_id": seeded_save_id })).status, 403);
+
+    let room_res = server.ask(&child_key, "POST", "/api/rooms", &json!({ "game_id": nes_id }));
+    assert_eq!(room_res.status, 201, "{}", room_res.body);
+    let room_id = room_res.json()["room"].as_str().expect("room id").to_owned();
+    assert_eq!(server.get(&child_key, &format!("/api/rooms/{room_id}/state")).status, 403);
+    assert_eq!(server.ask(&child_key, "PUT", &format!("/api/rooms/{room_id}/state"), &json!("crafted")).status, 403);
+}
+
+#[test]
+fn web_only_non_streaming_key_hides_systems_without_wasm_cores() {
+    let (server, _, _, _) = multi_system_server();
+
+    // Without any installed WASM cores, a strictly web-only non-streaming key sees 0 games
+    // (defense in depth against advertising unplayable native-only systems).
+    let web_only_res = server.ask(
+        &server.root,
+        "POST",
+        "/api/server/keys",
+        &json!({
+            "name": "Web No Stream",
+            "client": "web",
+            "allow_web": true,
+            "allow_app": false,
+            "allow_stream": false
+        }),
+    );
+    assert_eq!(web_only_res.status, 201, "{}", web_only_res.body);
+    let web_key = web_only_res.json()["key"].as_str().expect("web key").to_owned();
+    let web_cookie = server.sign_in(&web_key);
+    assert_eq!(server.get(&web_cookie, "/api/games").json(), json!([]));
+    assert_eq!(server.get(&web_cookie, "/api/server/info").json()["games"], 0);
+
+    // Native app key (even without streaming) still sees all 3 games because native apps can run
+    // local native cores.
+    let app_res = server.ask(
+        &server.root,
+        "POST",
+        "/api/server/keys",
+        &json!({
+            "name": "Native App No Stream",
+            "client": "app",
+            "allow_web": false,
+            "allow_app": true,
+            "allow_stream": false
+        }),
+    );
+    let app_key = app_res.json()["key"].as_str().expect("app key").to_owned();
+    assert_eq!(server.get(&app_key, "/api/games").json().as_array().map(Vec::len), Some(3));
 }

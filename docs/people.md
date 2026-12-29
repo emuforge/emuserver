@@ -45,7 +45,12 @@ Each key carries a `role` and `permissions` object:
   - `admin`: full admin permissions (only available on admin profiles; device keys still cannot mint/revoke other keys).
   - `user`: standard player profile, subject to any capability or system restrictions on the key.
   - `kids`: sees and launches only games tagged Kids (intersected with `allowed_systems` if set), with configurable capabilities (`allow_multiplayer` for co-op sessions, `allow_stream`, `allow_download`, `allow_save_states`, `allow_save_delete`, `allow_settings`, `allow_favorites_edit`).
-- **Capabilities:** `allow_web`, `allow_app` (or `client: "web"` / `"app"` presets), `allow_stream`, `allow_download`, and `allow_multiplayer`.
+- **Capabilities:**
+  - `allow_web`, `allow_app` (or `client: "web"` / `"app"` presets).
+  - `allow_stream`: permits starting server-hosted native streams and hides unplayable stream-only systems in the browser when disabled.
+  - `allow_download`: controls local library download / sync UI actions (ROM/disc streaming for live browser or native play always works for permitted games).
+  - `allow_multiplayer`: permits co-op rooms and Live Rooms visibility.
+  - `allow_save_sync` (default `true`): when disabled, blocks all server save/savestate writes, reads (`[]`/`404`), and server-side stream/room state endpoints (`403`), runs streamed sessions with ephemeral storage (no DB save staging or persistence), and falls back to local-only saves on the client (IndexedDB in browsers, local disk in native apps) so untrusted client save bytes never touch server storage or native server emulators.
 - **Per-system access:** `allowed_systems` (list of canonical system folder IDs such as `["nes", "snes", "gba"]`, or `null` for all systems). Restricted keys only see permitted systems across `/api/games`, `/api/cores`, `/api/streams/capabilities`, downloads, streams, and rooms.
 
 Keys can also be created, listed, and revoked from the server CLI:

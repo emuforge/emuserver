@@ -28,25 +28,25 @@ curl -k -H "Authorization: Bearer $KEY" https://yourhost:8443/api/games
 | `POST` | `/api/cores/check` | admin | Looks for newer cores now. |
 | `GET` | `/api/cores/coming` | auth | The emulators whose first core the server is still getting: a game of theirs that is started waits for it. |
 | `GET` | `/api/cores/{id}` | auth | The core, packed; `?v=` is its version, and that address never changes what it has. |
-| `GET` | `/api/games` | auth | Each game's file (`frontend::remote::RemoteGame`): its system, name, size, what it is, and how often this person played it. |
+| `GET` | `/api/games` | auth | Each permitted game's file (`frontend::remote::RemoteGame`), filtered by role, `allowed_systems`, Kids catalog, and (for strictly web-only non-streaming accounts) installed `.wasm` cores. |
 | `GET` | `/api/events` | auth | Server-sent events ([below](#events)). |
 | `POST` | `/api/meta/ask?client=N` | auth | Asks the metadata worker, as that number. Only an admin may change or look up anything; the others see what is known. |
-| `GET` | `/api/games/{id}/rom` | auth | Read-only ROM bytes with `Range` (`206`), `ETag`, `304`, COOP/COEP headers. |
+| `GET` | `/api/games/{id}/rom` | auth | Read-only ROM bytes with `Range` (`206`), `ETag`, `304`, COOP/COEP headers. Permitted for all visible games even when `allow_download` is `false` so live browser/native play works. |
 | `POST` | `/api/plays/{id}` | auth | Increments per-profile play count and timestamp. |
-| `GET/POST` | `/api/games/{id}/saves` | auth | A person's saves of a game, each with its device, its date and whether it is in use; or brings one (`kind`, `slot`, `device`, `session`, `core`, `build`, `at`, `use_it`). |
-| `GET` | `/api/games/{id}/saves/latest` | auth | The save in use of a `kind` (and of a memory card's `slot`), and what is known of it in the header `x-save`. `204`: there is none. |
+| `GET/POST` | `/api/games/{id}/saves` | auth | A person's saves of a game, or uploads one. When `allow_save_sync` is `false`, `GET` returns `[]` and `POST` returns `403`. |
+| `GET` | `/api/games/{id}/saves/latest` | auth | The save in use of a `kind` (and of a memory card's `slot`), and what is known of it in the header `x-save`. `204`: there is none; `404` when `allow_save_sync` is `false`. |
 | `GET` | `/api/games/{id}/files` | auth | The files that a game is in, its own first: a disc's tracks, a playlist's discs. |
 | `GET` | `/api/games/{id}/files/{name}` | auth | A file beside the game, or its own, whole or in parts (`Range`): what a disc's core reads. |
-| `GET` | `/api/saves` | auth | All of a person's saves, by game. |
-| `GET/DELETE` | `/api/saves/{id}` | auth | A save's bytes; or deletes it. |
-| `POST` | `/api/saves/{id}/use` | auth | Every device plays on with this save. |
+| `GET` | `/api/saves` | auth | All of a person's saves, by game (`[]` when `allow_save_sync` is `false`). |
+| `GET/DELETE` | `/api/saves/{id}` | auth | A save's bytes (`404` when `allow_save_sync` is `false`); or deletes it (`403` when `allow_save_sync` is `false`). |
+| `POST` | `/api/saves/{id}/use` | auth | Every device plays on with this save (`403` when `allow_save_sync` is `false`). |
 | `POST` | `/api/library/rescan`, `/api/server/rescan` | admin | Re-scans read-only folders, broadcasts SSE `rescan` status (`scanning` / `complete` / `error`), and returns `{ ok, games, total, added, removed, message }`. |
 | `GET` | `/api/server/info` | auth | Live server overview, public URL, active profile, `role`, `can_issue_keys`, `permissions`, and `kids_games`. Admins see all folders/profiles/keys; profiles with `can_issue_keys` see their own Level-2 App Keys. |
 | `GET/POST` | `/api/server/profiles` | auth/admin | Lists virtual-user profiles (`role`, `can_issue_keys`, `permissions`, `key_count`; non-admins see only their own), or (admin) creates one with baseline access policy and immediately mints its primary Profile Key (`{ profile, key, pairing_string, browser_url, key_info }`). |
 | `POST` | `/api/server/profiles/{id}/regenerate-key` | root | Revokes profile `{id}`'s existing primary Profile Key, cuts its live sessions, and mints a fresh primary Profile Key (`{ profile, key, pairing_string, browser_url, key_info }`). Child App Keys stay active; `admin` returns `400`. |
 | `DELETE` | `/api/server/profiles/{id}` | admin | Deletes a profile, revokes its primary Profile Key and all child App Keys, and ends its games. `admin` and one's own stay. |
 | `DELETE` | `/api/server/profiles/{id}/keys` | root or key-issuer | Revokes all active access keys under profile `{id}` (admins revoke both Profile Key and App Keys; non-admin key-issuers revoke only their own child App Keys) and cuts live connections. |
-| `PATCH` | `/api/server/profiles/{id}` | root | Updates a profile's name, virtual-user access policy (`role`, `can_issue_keys`, capabilities, `allowed_systems`, `kids`), admin flag, or login (`login`, `approve`, `disabled`, `unbind`), cutting stale child sessions immediately. |
+| `PATCH` | `/api/server/profiles/{id}` | root | Updates a profile's name, virtual-user access policy (`role`, `can_issue_keys`, `allow_web`, `allow_app`, `allow_stream`, `allow_download`, `allow_multiplayer`, `allow_save_sync`, `allowed_systems`, `kids`), admin flag, or login (`login`, `approve`, `disabled`, `unbind`), cutting stale child sessions immediately. |
 | `GET/PUT` | `/api/server/signin` | root | The [sign-in settings](signin.md#every-setting) and logins, and how this request arrived; or changes those that an admin may write. |
 | `POST` | `/api/server/signin/test` | root | `{"mode":"oidc"}` asks the provider what it publishes, `{"mode":"proxy"}` checks the proxy anew. |
 | `POST/DELETE` | `/api/server/folders` | admin | Adds/removes read-only ROM folders and rescans. |
