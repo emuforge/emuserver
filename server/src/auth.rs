@@ -102,6 +102,7 @@ pub struct AuthIdentity {
     pub profile_name: String,
     pub is_admin: bool,
     pub role: crate::access::Role,
+    pub can_issue_keys: bool,
     pub permissions: crate::access::KeyPermissions,
     /// The device key that they came in with, also for a session that one opened.
     pub key_id: Option<String>,
@@ -197,8 +198,7 @@ pub fn tidy_sessions(conn: &Connection, root_key_hash: &str, now_secs: i64) {
 /// a game that is being played.
 pub fn still_good(conn: &Connection, who: &AuthIdentity, now_secs: i64) -> bool {
     if let Some(id) = &who.key_id {
-        let owner_is_admin = crate::admin::is_admin(conn, &who.owner);
-        let Some(current) = crate::admin::active_key_permissions(conn, id, owner_is_admin, now_secs) else {
+        let Some(current) = crate::admin::active_key_permissions(conn, id, now_secs) else {
             return false;
         };
         if (who.via == "key" && !current.allow_app) || (who.via == "session" && !current.allow_web) {
@@ -220,6 +220,14 @@ pub fn still_good(conn: &Connection, who: &AuthIdentity, now_secs: i64) -> bool 
     let root = who.via == "root" || (who.via == "session" && who.key_id.is_none());
     if root {
         return true;
+    }
+    if who.key_id.is_none() {
+        let Some(current) = crate::admin::profile_policy(conn, &who.owner) else {
+            return false;
+        };
+        if !current.same_policy(&who.permissions) {
+            return false;
+        }
     }
     crate::admin::profile_role(conn, &who.owner).is_some()
         && crate::signin::shut_out(conn, &who.owner).is_none()
@@ -295,14 +303,16 @@ pub fn session_identity(conn: &Connection, token: &str, now_secs: i64) -> Option
     let permissions = if root {
         crate::access::KeyPermissions::for_profile(owner_is_admin)
     } else if key_id.is_some() {
-        crate::access::parse_stored_permissions(
+        let prof_policy = crate::admin::profile_policy(conn, &owner)?;
+        let stored = crate::access::parse_stored_permissions(
             key_role.as_deref().unwrap_or(""),
             key_perms.as_deref().unwrap_or(""),
             owner_is_admin,
             passkey_configured,
-        )
+        );
+        prof_policy.intersect(&stored, passkey_configured)
     } else {
-        crate::access::KeyPermissions::for_profile(owner_is_admin)
+        crate::admin::profile_policy(conn, &owner)?
     };
     let shut_out = if root {
         None
@@ -318,11 +328,14 @@ pub fn session_identity(conn: &Connection, token: &str, now_secs: i64) -> Option
     let role = permissions.role;
     let is_admin =
         shut_out.is_none() && owner_is_admin && (root || role == crate::access::Role::Admin);
+    let can_issue_keys = shut_out.is_none()
+        && ((key_id.is_none() && is_admin) || permissions.can_issue_keys);
     Some(AuthIdentity {
         profile_id,
         profile_name,
         is_admin,
         role,
+        can_issue_keys,
         permissions,
         key_id,
         key_name,
@@ -383,6 +396,7 @@ pub fn auth_identity(
             profile_name: crate::admin::profile_name(conn, "admin"),
             is_admin: true,
             role: permissions.role,
+            can_issue_keys: true,
             capabilities: permissions.capabilities(),
             permissions,
             key_id: None,

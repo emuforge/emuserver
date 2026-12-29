@@ -84,6 +84,12 @@ impl Live {
         self.send(Event::default().event("kids").data(count.to_string()), |_, _| true);
     }
 
+    /// Broadcasts live server rescan status (`scanning`, `complete`, or `error`) to connected clients.
+    pub fn rescan_status(&self, payload: &serde_json::Value) {
+        let Ok(text) = serde_json::to_string(payload) else { return };
+        self.send(Event::default().event("rescan").data(text), |_, _| true);
+    }
+
     /// Tells each person's front ends the live rooms that they see (`list`), where those are
     /// others than they were told last.
     pub fn rooms_changed(&self, list: impl Fn(&AuthIdentity) -> Vec<Listed>) {

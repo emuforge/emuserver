@@ -268,13 +268,30 @@ fn check_admin(state: &AppState, headers: &HeaderMap) -> Result<auth::AuthIdenti
     }
 }
 
-/// Who may make and revoke keys: an admin who did not come in with one.
+/// Who may make and revoke keys globally: an admin who did not come in with a device key.
 fn check_key_admin(state: &AppState, headers: &HeaderMap) -> Result<auth::AuthIdentity, Response> {
     let ident = check_admin(state, headers)?;
     if ident.key_id.is_none() {
         return Ok(ident);
     }
-    let error = "A device's key cannot make or revoke keys: sign in with the server key";
+    let error = "A device's key cannot perform this action: sign in with the server key";
+    Err((StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": error }))).into_response())
+}
+
+/// Who may create/list/patch/revoke keys:
+/// - Global key-admin (`is_global == true`): admin without a device key (can manage any profile).
+/// - Profile key-issuer (`is_global == false`): any profile/key with `can_issue_keys == true`
+///   (strictly scoped to its own `profile_id` and capped by its effective permissions).
+fn check_key_manager(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<(auth::AuthIdentity, bool), Response> {
+    let ident = check_auth(state, headers)?;
+    let is_global = ident.is_admin && ident.key_id.is_none();
+    if is_global || ident.can_issue_keys {
+        return Ok((ident, is_global));
+    }
+    let error = "This key is not permitted to manage keys";
     Err((StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": error }))).into_response())
 }
 
@@ -327,6 +344,7 @@ async fn api_me(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
             "profile_id": i.profile_id,
             "is_admin": i.is_admin,
             "role": i.role,
+            "can_issue_keys": i.can_issue_keys,
             "key_id": i.key_id,
             "key_name": i.key_name,
             "capabilities": i.capabilities,
@@ -342,6 +360,7 @@ async fn api_me(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
             "profile_id": None::<&str>,
             "is_admin": false,
             "role": None::<&str>,
+            "can_issue_keys": false,
             "permissions": None::<&access::KeyPermissions>,
         }))
         .into_response(),
@@ -442,12 +461,14 @@ async fn api_login(
     };
     let capabilities = permissions.capabilities();
     let role = permissions.role;
+    let can_issue_keys = key_id.is_none() && is_admin || permissions.can_issue_keys;
     let mut resp = Json(serde_json::json!({
         "ok": true,
         "user": profile_name,
         "profile_id": profile_id,
         "is_admin": is_admin,
         "role": role,
+        "can_issue_keys": can_issue_keys,
         "capabilities": capabilities,
         "permissions": permissions,
     }))
@@ -697,13 +718,54 @@ async fn api_rescan(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
     rescan(&state).await
 }
 
-/// Lists the folders of games again, and answers with how many games there are.
+/// Lists the folders of games again, broadcasts live rescan SSE updates, and returns total/added/removed counts.
 async fn rescan(state: &AppState) -> Response {
+    let before: std::collections::HashSet<String> =
+        state.shelf.list().games.iter().map(|(id, _)| id.clone()).collect();
+    state.live.rescan_status(&serde_json::json!({
+        "status": "scanning",
+        "message": "Rescanning server folders...",
+    }));
     let roots = admin::list_folders(&state.db());
     match state.shelf.scan(roots).await {
-        Ok(games) => Json(serde_json::json!({ "ok": true, "games": games })).into_response(),
+        Ok(games) => {
+            let after: std::collections::HashSet<String> =
+                state.shelf.list().games.iter().map(|(id, _)| id.clone()).collect();
+            let total = after.len().max(games);
+            let added = after.difference(&before).count();
+            let removed = before.difference(&after).count();
+            let message = if added == 0 && removed == 0 {
+                format!("Rescan complete: {total} games (no changes)")
+            } else {
+                format!("Rescan complete: {total} games ({added} added, {removed} removed)")
+            };
+            state.live.rescan_status(&serde_json::json!({
+                "status": "complete",
+                "total": total,
+                "added": added,
+                "removed": removed,
+                "message": message,
+            }));
+            Json(serde_json::json!({
+                "ok": true,
+                "games": total,
+                "total": total,
+                "added": added,
+                "removed": removed,
+                "message": message,
+            }))
+            .into_response()
+        }
         Err(e) => {
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e })))
+            let message = format!("Rescan failed: {e}");
+            state.live.rescan_status(&serde_json::json!({
+                "status": "error",
+                "message": message,
+            }));
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "ok": false, "error": e, "message": message })),
+            )
                 .into_response()
         }
     }
@@ -1368,7 +1430,13 @@ async fn api_server_info(State(state): State<Arc<AppState>>, headers: HeaderMap)
     let (folders, keys, profiles, kids_passkey_configured, kids_entries, kids_key_set) = {
         let db = state.db();
         let folders = if ident.is_admin { admin::list_folders(&db) } else { Vec::new() };
-        let keys = if ident.is_admin { admin::list_keys(&db, now) } else { Vec::new() };
+        let keys = if ident.is_admin {
+            admin::list_keys(&db, now)
+        } else if ident.can_issue_keys {
+            admin::list_keys_for_profile(&db, &ident.profile_id, now)
+        } else {
+            Vec::new()
+        };
         let passkey_ok = access::passkey_configured(&db);
         let kids_entries = access::list_kids_games(&db, Some(&ident.profile_id));
         let kids_set = if ident.role == access::Role::Kids {
@@ -1392,6 +1460,7 @@ async fn api_server_info(State(state): State<Arc<AppState>>, headers: HeaderMap)
         "current_profile_name": ident.profile_name,
         "is_admin": ident.is_admin,
         "role": ident.role,
+        "can_issue_keys": ident.can_issue_keys,
         "permissions": ident.permissions,
         "games": visible_games,
         "identifying": list.working.0 - list.working.1.min(list.working.0),
@@ -1407,9 +1476,102 @@ async fn api_server_info(State(state): State<Arc<AppState>>, headers: HeaderMap)
     .into_response()
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct ProfileCreateReq {
     name: String,
+    #[serde(default)]
+    is_admin: Option<bool>,
+    #[serde(default)]
+    role: Option<access::Role>,
+    #[serde(default)]
+    can_issue_keys: Option<bool>,
+    #[serde(default)]
+    allow_web: Option<bool>,
+    #[serde(default)]
+    allow_app: Option<bool>,
+    #[serde(default)]
+    allow_stream: Option<bool>,
+    #[serde(default)]
+    allow_download: Option<bool>,
+    #[serde(default)]
+    allow_multiplayer: Option<bool>,
+    #[serde(default)]
+    allowed_systems: Option<Vec<String>>,
+    #[serde(default)]
+    kiosk: Option<access::KioskPolicy>,
+    #[serde(default)]
+    kiosk_tier: Option<access::KioskTier>,
+    #[serde(default)]
+    allowed_games: Option<Vec<String>>,
+    #[serde(default)]
+    kids: Option<access::KidsPolicy>,
+    #[serde(default)]
+    permissions: Option<access::KeyPermissions>,
+}
+
+fn build_profile_policy(req: &ProfileCreateReq) -> Result<access::KeyPermissions, &'static str> {
+    let wants_kiosk = req.kiosk.is_some() || req.kiosk_tier.is_some() || req.allowed_games.is_some();
+    let wants_kids = req.kids.is_some();
+    if wants_kiosk && wants_kids {
+        return Err("cannot combine kiosk and kids policies on one profile");
+    }
+    if let Some(explicit) = req.role {
+        if wants_kiosk && explicit != access::Role::Kiosk {
+            return Err("kiosk policy requires role 'kiosk'");
+        }
+        if wants_kids && explicit != access::Role::Kids {
+            return Err("kids policy requires role 'kids'");
+        }
+    }
+    let mut policy = req.permissions.clone().unwrap_or_default();
+    if let Some(role) = req.role {
+        policy.role = role;
+    } else if req.is_admin == Some(true) {
+        policy.role = access::Role::Admin;
+    } else if req.permissions.is_none() {
+        if wants_kiosk {
+            policy.role = access::Role::Kiosk;
+        } else if wants_kids {
+            policy.role = access::Role::Kids;
+        }
+    }
+    if let Some(v) = req.can_issue_keys {
+        policy.can_issue_keys = v;
+    }
+    if let Some(v) = req.allow_web {
+        policy.allow_web = v;
+    }
+    if let Some(v) = req.allow_app {
+        policy.allow_app = v;
+    }
+    if let Some(v) = req.allow_stream {
+        policy.allow_stream = v;
+    }
+    if let Some(v) = req.allow_download {
+        policy.allow_download = v;
+    }
+    if let Some(v) = req.allow_multiplayer {
+        policy.allow_multiplayer = v;
+    }
+    if let Some(systems) = &req.allowed_systems {
+        policy.allowed_systems = Some(systems.clone());
+    }
+    if let Some(kiosk) = &req.kiosk {
+        policy.kiosk = Some(kiosk.clone());
+    }
+    if req.kiosk_tier.is_some() || req.allowed_games.is_some() {
+        let k = policy.kiosk.get_or_insert_with(access::KioskPolicy::default);
+        if let Some(tier) = req.kiosk_tier {
+            k.tier = tier;
+        }
+        if let Some(games) = &req.allowed_games {
+            k.allowed_games = games.clone();
+        }
+    }
+    if let Some(kids) = &req.kids {
+        policy.kids = Some(kids.clone());
+    }
+    Ok(policy)
 }
 
 #[derive(Deserialize)]
@@ -1440,14 +1602,52 @@ async fn api_server_create_profile(
     if let Err(resp) = check_admin(&state, &headers) {
         return resp;
     }
+    let policy = match build_profile_policy(&req) {
+        Ok(p) => p,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))).into_response(),
+    };
     let res = {
         let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        admin::create_profile(&db, &req.name, now_secs())
+        admin::create_profile_with_policy(&db, &req.name, policy, now_secs())
     };
     match res {
         Ok(p) => (StatusCode::CREATED, Json(p)).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))).into_response(),
     }
+}
+
+async fn api_server_revoke_profile_keys(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let (ident, is_global) = match check_key_manager(&state, &headers) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    if !is_global && id != ident.profile_id {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "you can only revoke keys for your own profile" })),
+        )
+            .into_response();
+    }
+    let revoked = {
+        let db = state.db();
+        if admin::profile_role(&db, &id).is_none() {
+            return not_found("profile not found");
+        }
+        admin::revoke_profile_keys(&db, &id)
+    };
+    if revoked > 0 {
+        log::info!(
+            "{} revoked {revoked} key(s) under profile {}",
+            net::printable(&ident.profile_name),
+            net::printable(&id),
+        );
+        gate::cut(&state);
+    }
+    Json(serde_json::json!({ "ok": true, "revoked": revoked })).into_response()
 }
 
 async fn api_server_delete_profile(
@@ -1538,6 +1738,8 @@ struct CreateKeyReq {
     #[serde(default)]
     role: Option<access::Role>,
     #[serde(default)]
+    can_issue_keys: Option<bool>,
+    #[serde(default)]
     allow_web: Option<bool>,
     #[serde(default)]
     allow_app: Option<bool>,
@@ -1564,7 +1766,7 @@ struct CreateKeyReq {
 fn build_key_permissions(
     req: &CreateKeyReq,
     client: &str,
-    profile_is_admin: bool,
+    default_can_issue_keys: bool,
 ) -> (access::KeyPermissions, bool) {
     let explicit_role = req.role.is_some()
         || req.permissions.is_some()
@@ -1574,7 +1776,8 @@ fn build_key_permissions(
     let mut perms = if let Some(base) = &req.permissions {
         base.clone()
     } else {
-        let mut p = access::KeyPermissions::for_profile(profile_is_admin);
+        let mut p = access::KeyPermissions::full_admin();
+        p.can_issue_keys = default_can_issue_keys;
         if client.eq_ignore_ascii_case("app") {
             p.allow_web = false;
             p.allow_app = true;
@@ -1592,6 +1795,11 @@ fn build_key_permissions(
         } else if req.kids.is_some() {
             perms.role = access::Role::Kids;
         }
+    }
+    if let Some(v) = req.can_issue_keys {
+        perms.can_issue_keys = v;
+    } else if req.permissions.is_none() {
+        perms.can_issue_keys = default_can_issue_keys;
     }
     if let Some(v) = req.allow_web {
         perms.allow_web = v;
@@ -1630,11 +1838,20 @@ fn build_key_permissions(
 }
 
 async fn api_server_list_keys(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if let Err(resp) = check_admin(&state, &headers) {
-        return resp;
+    let ident = match check_auth(&state, &headers) {
+        Ok(i) => i,
+        Err(resp) => return resp,
+    };
+    let now = now_secs();
+    if ident.is_admin {
+        let keys = admin::list_keys(&state.db(), now);
+        return Json(keys).into_response();
     }
-    let keys = admin::list_keys(&state.db(), now_secs());
-    Json(keys).into_response()
+    if ident.can_issue_keys {
+        let keys = admin::list_keys_for_profile(&state.db(), &ident.profile_id, now);
+        return Json(keys).into_response();
+    }
+    (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "admin required" }))).into_response()
 }
 
 async fn api_server_create_key(
@@ -1642,16 +1859,36 @@ async fn api_server_create_key(
     headers: HeaderMap,
     Json(req): Json<CreateKeyReq>,
 ) -> Response {
-    let ident = match check_key_admin(&state, &headers) {
-        Ok(i) => i,
+    let (ident, is_global) = match check_key_manager(&state, &headers) {
+        Ok(v) => v,
         Err(resp) => return resp,
     };
     let target_profile = req.profile_id.clone().unwrap_or_else(|| ident.profile_id.clone());
+    if !is_global && target_profile != ident.profile_id {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "you can only create keys for your own profile" })),
+        )
+            .into_response();
+    }
     let client = req.client.clone().unwrap_or_default();
     let res = {
         let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let prof_is_admin = admin::is_admin(&db, &target_profile);
-        let (perms, explicit_role) = build_key_permissions(&req, &client, prof_is_admin);
+        let Some(prof_policy) = admin::profile_policy(&db, &target_profile) else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "there is no such profile" })),
+            )
+                .into_response();
+        };
+        let default_can_issue =
+            if is_global && target_profile != "admin" { prof_policy.can_issue_keys } else { false };
+        let (mut perms, explicit_role) =
+            build_key_permissions(&req, &client, default_can_issue);
+        let passkey_configured = access::passkey_configured(&db);
+        if !is_global {
+            perms = ident.permissions.intersect(&perms, passkey_configured);
+        }
         admin::create_key_with_permissions(
             &db,
             admin::NewKey {
@@ -1711,6 +1948,8 @@ struct PatchKeyReq {
     #[serde(default)]
     role: Option<access::Role>,
     #[serde(default)]
+    can_issue_keys: Option<bool>,
+    #[serde(default)]
     allow_web: Option<bool>,
     #[serde(default)]
     allow_app: Option<bool>,
@@ -1746,8 +1985,8 @@ async fn api_server_patch_key(
     AxumPath(id): AxumPath<String>,
     Json(req): Json<PatchKeyReq>,
 ) -> Response {
-    let ident = match check_key_admin(&state, &headers) {
-        Ok(i) => i,
+    let (ident, is_global) = match check_key_manager(&state, &headers) {
+        Ok(v) => v,
         Err(resp) => return resp,
     };
     let now = now_secs();
@@ -1781,6 +2020,13 @@ async fn api_server_patch_key(
         let Some(existing) = admin::get_key(&db, &id, now) else {
             return not_found("key not found");
         };
+        if !is_global && existing.profile_id != ident.profile_id {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": "you can only manage keys for your own profile" })),
+            )
+                .into_response();
+        }
         let pin_role = req.role.is_some()
             || req.permissions.is_some()
             || wants_kiosk
@@ -1792,6 +2038,9 @@ async fn api_server_patch_key(
             perms.role = access::Role::Kiosk;
         } else if wants_kids {
             perms.role = access::Role::Kids;
+        }
+        if let Some(v) = req.can_issue_keys {
+            perms.can_issue_keys = v;
         }
         if let Some(v) = req.allow_web {
             perms.allow_web = v;
@@ -1825,6 +2074,10 @@ async fn api_server_patch_key(
         }
         if let Some(kids) = req.kids {
             perms.kids = Some(kids);
+        }
+        if !is_global {
+            let passkey_configured = access::passkey_configured(&db);
+            perms = ident.permissions.intersect(&perms, passkey_configured);
         }
         let expires_at = req
             .expires_days
@@ -1863,12 +2116,24 @@ async fn api_server_revoke_key(
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
-    let ident = match check_key_admin(&state, &headers) {
-        Ok(i) => i,
+    let (ident, is_global) = match check_key_manager(&state, &headers) {
+        Ok(v) => v,
         Err(resp) => return resp,
     };
     let ok = {
         let db = state.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !is_global {
+            let Some(existing) = admin::get_key(&db, &id, now_secs()) else {
+                return Json(serde_json::json!({ "ok": false })).into_response();
+            };
+            if existing.profile_id != ident.profile_id {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({ "error": "you can only revoke keys for your own profile" })),
+                )
+                    .into_response();
+            }
+        }
         admin::revoke_key(&db, &id)
     };
     if ok {
@@ -2245,7 +2510,7 @@ async fn api_put_hotkeys(
     if !ident.permissions.can_edit_settings() {
         return (
             StatusCode::FORBIDDEN,
-            Json(serde_json::json!({ "error": "editing settings is disabled in kiosk mode" })),
+            Json(serde_json::json!({ "error": "editing settings is disabled for this key" })),
         )
             .into_response();
     }
@@ -2290,7 +2555,7 @@ async fn api_put_settings(
     if !ident.permissions.can_edit_settings() {
         return (
             StatusCode::FORBIDDEN,
-            Json(serde_json::json!({ "error": "editing settings is disabled in kiosk mode" })),
+            Json(serde_json::json!({ "error": "editing settings is disabled for this key" })),
         )
             .into_response();
     }
@@ -2340,7 +2605,7 @@ async fn api_put_files(
     if !ident.permissions.can_edit_settings() {
         return (
             StatusCode::FORBIDDEN,
-            Json(serde_json::json!({ "error": "editing settings is disabled in kiosk mode" })),
+            Json(serde_json::json!({ "error": "editing settings is disabled for this key" })),
         )
             .into_response();
     }
@@ -2409,6 +2674,176 @@ async fn api_art(
         h.insert(header::ETAG, v);
     }
     with_isolation_headers(resp)
+}
+
+#[derive(Deserialize, Default)]
+struct DocsQuery {
+    #[serde(default)]
+    refresh: Option<String>,
+}
+
+const DOCS_CACHE_TTL_SECS: u64 = 24 * 60 * 60;
+const DOCS_MAX_BYTES: usize = 1 << 20;
+
+fn doc_repo_allowed(repo: &str) -> bool {
+    repo == "emuserver"
+        || frontend::docs_viewer::doc_repos()
+            .iter()
+            .any(|entry| entry.repo == repo)
+}
+
+fn docs_upstream_url(repo: &str, clean_path: &str) -> String {
+    if let Ok(base) = std::env::var("EMUSERVER_DOCS_BASE_URL") {
+        let trimmed = base.trim().trim_end_matches('/');
+        if !trimmed.is_empty() {
+            return format!("{trimmed}/{repo}/main/docs/{clean_path}");
+        }
+    }
+    frontend::docs_viewer::raw_doc_url(repo, clean_path)
+}
+
+fn read_cached_doc(path: &Path) -> Option<(String, bool)> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let body = std::fs::read_to_string(path).ok()?;
+    let fresh = meta
+        .modified()
+        .ok()
+        .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
+        .is_some_and(|age| age.as_secs() < DOCS_CACHE_TTL_SECS);
+    Some((body, fresh))
+}
+
+fn write_cached_doc(path: &Path, body: &str) {
+    if let Some(parent) = path.parent()
+        && std::fs::create_dir_all(parent).is_err()
+    {
+        return;
+    }
+    let tmp = path.with_extension(format!("md.tmp.{}", std::process::id()));
+    if std::fs::write(&tmp, body.as_bytes()).is_ok()
+        && std::fs::rename(&tmp, path).is_err()
+    {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+fn docs_markdown_response(body: String, cache_status: &'static str) -> Response {
+    let mut resp = (StatusCode::OK, body).into_response();
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/markdown; charset=utf-8"),
+    );
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=300"),
+    );
+    h.insert(
+        header::HeaderName::from_static("x-docs-cache"),
+        HeaderValue::from_static(cache_status),
+    );
+    with_isolation_headers(resp)
+}
+
+enum DocsFetchOutcome {
+    Ok(String),
+    NotFound,
+    Failed(String),
+}
+
+fn fetch_doc_upstream(url: &str) -> DocsFetchOutcome {
+    use std::io::Read;
+
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(10)))
+        .http_status_as_error(false)
+        .build()
+        .new_agent();
+    let response = match agent.get(url).header("User-Agent", "emuserver").call() {
+        Ok(resp) => resp,
+        Err(e) => return DocsFetchOutcome::Failed(format!("upstream request failed: {e}")),
+    };
+    let status = response.status().as_u16();
+    if status == 404 {
+        return DocsFetchOutcome::NotFound;
+    }
+    if !(200..300).contains(&status) {
+        return DocsFetchOutcome::Failed(format!("upstream returned HTTP {status}"));
+    }
+    let mut bytes = Vec::new();
+    let limit = (DOCS_MAX_BYTES as u64) + 1;
+    if let Err(e) = response.into_body().into_reader().take(limit).read_to_end(&mut bytes) {
+        return DocsFetchOutcome::Failed(format!("failed reading upstream doc: {e}"));
+    }
+    if bytes.len() > DOCS_MAX_BYTES {
+        return DocsFetchOutcome::Failed("documentation file exceeds 1 MiB limit".into());
+    }
+    match String::from_utf8(bytes) {
+        Ok(text) => DocsFetchOutcome::Ok(text),
+        Err(_) => DocsFetchOutcome::Failed("documentation file is not valid UTF-8".into()),
+    }
+}
+
+async fn api_docs(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath((repo, raw_path)): AxumPath<(String, String)>,
+    Query(query): Query<DocsQuery>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers) {
+        return resp;
+    }
+    if !doc_repo_allowed(&repo) {
+        return not_found("unknown documentation repository");
+    }
+    let Some(clean_path) = frontend::docs_viewer::sanitize_doc_path(&raw_path) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "invalid documentation path" })),
+        )
+            .into_response();
+    };
+    let refresh = query
+        .refresh
+        .as_deref()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    let cache_path = state.data_dir.join("docs_cache").join(&repo).join(&clean_path);
+    let url = docs_upstream_url(&repo, &clean_path);
+    let result = tokio::task::spawn_blocking(move || {
+        let cached = read_cached_doc(&cache_path);
+        if !refresh
+            && let Some((body, true)) = cached
+        {
+            return Ok((body, "hit"));
+        }
+        match fetch_doc_upstream(&url) {
+            DocsFetchOutcome::Ok(body) => {
+                write_cached_doc(&cache_path, &body);
+                Ok((body, "miss"))
+            }
+            DocsFetchOutcome::NotFound => Err((StatusCode::NOT_FOUND, "documentation page not found".to_owned())),
+            DocsFetchOutcome::Failed(err) => {
+                if let Some((stale, _)) = cached {
+                    Ok((stale, "stale"))
+                } else {
+                    Err((StatusCode::BAD_GATEWAY, err))
+                }
+            }
+        }
+    })
+    .await;
+    match result {
+        Ok(Ok((body, status))) => docs_markdown_response(body, status),
+        Ok(Err((code, msg))) => (code, Json(serde_json::json!({ "error": msg }))).into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": "documentation fetch task failed" })),
+        )
+            .into_response(),
+    }
 }
 
 async fn serve_index(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -2581,7 +3016,12 @@ struct RoomOpenReq {
 
 /// What a room's host is told of it: the room, the stream that it plays now, and its links' tokens.
 fn room_reply(room: &rooms::Room) -> serde_json::Value {
-    serde_json::json!({ "room": room.id, "stream": room.stream(), "links": room.links() })
+    let links = if room.solo_only {
+        serde_json::json!({ "play": "", "watch": "", "disabled": true })
+    } else {
+        serde_json::to_value(room.links()).unwrap_or_default()
+    };
+    serde_json::json!({ "room": room.id, "stream": room.stream(), "links": links })
 }
 
 /// `POST /api/rooms`: starts a game on the server, in a room that the caller hosts.
@@ -2598,7 +3038,7 @@ async fn api_open_room(
         return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "streaming disabled for this key" })))
             .into_response();
     }
-    if req.listed && !ident.capabilities.allow_multiplayer {
+    if (req.listed || req.open) && !ident.capabilities.allow_multiplayer {
         return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "multiplayer disabled for this key" })))
             .into_response();
     }
@@ -2612,6 +3052,7 @@ async fn api_open_room(
         )
             .into_response();
     }
+    let solo_only = !ident.capabilities.allow_multiplayer;
     let host = rooms::Host {
         profile_id: ident.profile_id,
         name: ident.profile_name,
@@ -2621,7 +3062,7 @@ async fn api_open_room(
         Ok(summary) => summary,
         Err(resp) => return resp,
     };
-    match state.rooms.open(stream, host, req.listed, req.open, &req.game_id) {
+    match state.rooms.open(stream, host, req.listed, req.open, &req.game_id, solo_only) {
         Ok(room) => (StatusCode::CREATED, Json(room_reply(&room))).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e }))).into_response(),
     }
@@ -3297,6 +3738,7 @@ fn run_key_cli(args: &[String]) -> i32 {
                             .map(|r| req.role = Some(r))
                             .ok_or_else(|| format!("invalid role: {v} (expected admin|user|kids|kiosk)"))
                     }),
+                    "--can-issue-keys" => next(i).and_then(parse_bool).map(|v| req.can_issue_keys = Some(v)),
                     "--web" => next(i).and_then(parse_bool).map(|v| req.allow_web = Some(v)),
                     "--app" => next(i).and_then(parse_bool).map(|v| req.allow_app = Some(v)),
                     "--stream" => next(i).and_then(parse_bool).map(|v| req.allow_stream = Some(v)),
@@ -3343,8 +3785,14 @@ fn run_key_cli(args: &[String]) -> i32 {
             }
             let target_profile = req.profile_id.clone().unwrap_or_else(|| "admin".into());
             let client = req.client.clone().unwrap_or_default();
-            let prof_is_admin = admin::is_admin(&conn, &target_profile);
-            let (perms, explicit_role) = build_key_permissions(&req, &client, prof_is_admin);
+            let Some(prof_policy) = admin::profile_policy(&conn, &target_profile) else {
+                eprintln!("error: there is no such profile: {target_profile}");
+                return 1;
+            };
+            let default_can_issue =
+                if target_profile != "admin" { prof_policy.can_issue_keys } else { false };
+            let (perms, explicit_role) =
+                build_key_permissions(&req, &client, default_can_issue);
             match admin::create_key_with_permissions(
                 &conn,
                 admin::NewKey {
@@ -3633,6 +4081,7 @@ async fn main() {
         .route("/api/saves/{id}/use", post(api_use_save))
         .route("/api/saves/{id}/picture", get(api_save_picture).put(api_give_save_picture))
         .route("/api/library/rescan", post(api_rescan))
+        .route("/api/server/rescan", post(api_rescan))
         .route("/api/server/info", get(api_server_info))
         .route("/api/server/profiles", get(api_server_list_profiles).post(api_server_create_profile))
         .route("/api/server/profiles/switch", post(api_server_switch_profile))
@@ -3640,6 +4089,7 @@ async fn main() {
             "/api/server/profiles/{id}",
             axum::routing::delete(api_server_delete_profile).patch(accounts::api_profile_patch),
         )
+        .route("/api/server/profiles/{id}/keys", axum::routing::delete(api_server_revoke_profile_keys))
         .route("/api/server/folders", post(api_server_add_folder).delete(api_server_remove_folder))
         .route("/api/server/keys", get(api_server_list_keys).post(api_server_create_key))
         .route("/api/server/keys/{id}", patch(api_server_patch_key).delete(api_server_revoke_key))
@@ -3673,6 +4123,7 @@ async fn main() {
         .route("/api/files", get(api_get_files).put(api_put_files))
         .route("/api/hotkeys", get(api_get_hotkeys).put(api_put_hotkeys))
         .route("/api/art/{*key}", get(api_art))
+        .route("/api/docs/{repo}/{*path}", get(api_docs))
         .route("/", get(serve_index))
         .route("/{*path}", get(serve_static))
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))

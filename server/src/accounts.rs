@@ -89,15 +89,19 @@ pub fn identify_any(state: &AppState, headers: &HeaderMap) -> Option<AuthIdentit
     let (name, groups) = proxy_auth::named(&settings, headers)?;
     match signin::ensure_login(&db, &settings, &name, "proxy", "", &groups, now) {
         Ok(admitted) => {
-            let permissions = crate::access::KeyPermissions::for_profile(admitted.is_admin);
+            let permissions = crate::admin::profile_policy(&db, &admitted.profile_id)
+                .unwrap_or_else(|| crate::access::KeyPermissions::for_profile(admitted.is_admin));
             let capabilities = permissions.capabilities();
             let role = permissions.role;
+            let is_admin = admitted.is_admin && !admitted.held;
+            let can_issue_keys = !admitted.held && (is_admin || permissions.can_issue_keys);
             Some(AuthIdentity {
                 owner: admitted.profile_id.clone(),
                 profile_id: admitted.profile_id,
                 profile_name: admitted.profile_name,
-                is_admin: admitted.is_admin && !admitted.held,
+                is_admin,
                 role,
+                can_issue_keys,
                 permissions,
                 key_id: None,
                 key_name: None,
@@ -529,6 +533,9 @@ pub async fn api_signin_test(
 
 #[derive(Deserialize, Default)]
 pub struct ProfilePatch {
+    /// Optional updated display name for the profile.
+    #[serde(default)]
+    name: Option<String>,
     /// The login name: somebody who signs in with it gets this profile. `null` or `""` makes the
     /// profile no login again.
     #[serde(default, deserialize_with = "some_or_null")]
@@ -541,6 +548,32 @@ pub struct ProfilePatch {
     unbind: bool,
     #[serde(default)]
     is_admin: Option<bool>,
+    #[serde(default)]
+    role: Option<crate::access::Role>,
+    #[serde(default)]
+    can_issue_keys: Option<bool>,
+    #[serde(default)]
+    allow_web: Option<bool>,
+    #[serde(default)]
+    allow_app: Option<bool>,
+    #[serde(default)]
+    allow_stream: Option<bool>,
+    #[serde(default)]
+    allow_download: Option<bool>,
+    #[serde(default)]
+    allow_multiplayer: Option<bool>,
+    #[serde(default, deserialize_with = "some_or_null_vec")]
+    allowed_systems: Option<Option<Vec<String>>>,
+    #[serde(default)]
+    kiosk: Option<crate::access::KioskPolicy>,
+    #[serde(default)]
+    kiosk_tier: Option<crate::access::KioskTier>,
+    #[serde(default)]
+    allowed_games: Option<Vec<String>>,
+    #[serde(default)]
+    kids: Option<crate::access::KidsPolicy>,
+    #[serde(default)]
+    permissions: Option<crate::access::KeyPermissions>,
 }
 
 /// A field that is there as `null` is `Some(None)`; one that is not there is `None`.
@@ -550,9 +583,15 @@ fn some_or_null<'de, D: serde::Deserializer<'de>>(
     Ok(Some(Option::<String>::deserialize(d)?))
 }
 
-/// `PATCH /api/server/profiles/{id}`: an admin makes a profile a login (or no login), lets a held
-/// login in, switches it off or on, forgets the provider's account it is bound to, or makes the
-/// profile an admin or not.
+fn some_or_null_vec<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Option<Vec<String>>>, D::Error> {
+    Ok(Some(Option::<Vec<String>>::deserialize(d)?))
+}
+
+/// `PATCH /api/server/profiles/{id}`: an admin updates a profile's login state, admin status,
+/// display name, or virtual-user access policy (`role`, `can_issue_keys`, capabilities, systems,
+/// kiosk, kids). Narrowing a profile immediately applies to every child key and live socket.
 pub async fn api_profile_patch(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -563,11 +602,45 @@ pub async fn api_profile_patch(
         Ok(i) => i,
         Err(resp) => return resp,
     };
-    if (id == ident.owner || id == ident.profile_id) && (req.is_admin == Some(false) || req.disabled == Some(true)) {
+    let demoting_self = req.is_admin == Some(false)
+        || req.role.is_some_and(|r| r != crate::access::Role::Admin)
+        || req.disabled == Some(true);
+    if (id == ident.owner || id == ident.profile_id) && demoting_self {
         return error(
             StatusCode::BAD_REQUEST,
             "an admin does not shut themself out",
         );
+    }
+    let wants_kiosk = req.kiosk.is_some() || req.kiosk_tier.is_some() || req.allowed_games.is_some();
+    let wants_kids = req.kids.is_some();
+    if wants_kiosk && wants_kids {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "cannot combine kiosk and kids policies on one profile",
+        );
+    }
+    if let Some(explicit) = req.role {
+        if wants_kiosk && explicit != crate::access::Role::Kiosk {
+            return error(StatusCode::BAD_REQUEST, "kiosk policy requires role 'kiosk'");
+        }
+        if wants_kids && explicit != crate::access::Role::Kids {
+            return error(StatusCode::BAD_REQUEST, "kids policy requires role 'kids'");
+        }
+    }
+    let touches_policy = req.name.is_some()
+        || req.role.is_some()
+        || req.can_issue_keys.is_some()
+        || req.allow_web.is_some()
+        || req.allow_app.is_some()
+        || req.allow_stream.is_some()
+        || req.allow_download.is_some()
+        || req.allow_multiplayer.is_some()
+        || req.allowed_systems.is_some()
+        || wants_kiosk
+        || wants_kids
+        || req.permissions.is_some();
+    if id == "admin" && (req.role.is_some_and(|r| r != crate::access::Role::Admin) || req.is_admin == Some(false)) {
+        return error(StatusCode::BAD_REQUEST, "the root's profile is always the admin");
     }
     let now = now_secs();
     let result = {
@@ -596,7 +669,63 @@ pub async fn api_profile_patch(
             Ok(signin::login_of(&db, &id))
         };
         login.and_then(|login| {
-            if let Some(admin) = req.is_admin {
+            if touches_policy {
+                let current = crate::admin::profile_policy(&db, &id)
+                    .ok_or_else(|| "there is no such profile".to_owned())?;
+                let mut policy = req.permissions.clone().unwrap_or(current);
+                if let Some(role) = req.role {
+                    policy.role = role;
+                } else if let Some(admin) = req.is_admin {
+                    policy.role = if admin {
+                        crate::access::Role::Admin
+                    } else if policy.role == crate::access::Role::Admin {
+                        crate::access::Role::User
+                    } else {
+                        policy.role
+                    };
+                } else if wants_kiosk {
+                    policy.role = crate::access::Role::Kiosk;
+                } else if wants_kids {
+                    policy.role = crate::access::Role::Kids;
+                }
+                if let Some(v) = req.can_issue_keys {
+                    policy.can_issue_keys = v;
+                }
+                if let Some(v) = req.allow_web {
+                    policy.allow_web = v;
+                }
+                if let Some(v) = req.allow_app {
+                    policy.allow_app = v;
+                }
+                if let Some(v) = req.allow_stream {
+                    policy.allow_stream = v;
+                }
+                if let Some(v) = req.allow_download {
+                    policy.allow_download = v;
+                }
+                if let Some(v) = req.allow_multiplayer {
+                    policy.allow_multiplayer = v;
+                }
+                if let Some(systems) = req.allowed_systems.clone() {
+                    policy.allowed_systems = systems;
+                }
+                if let Some(kiosk) = req.kiosk.clone() {
+                    policy.kiosk = Some(kiosk);
+                }
+                if req.kiosk_tier.is_some() || req.allowed_games.is_some() {
+                    let k = policy.kiosk.get_or_insert_with(crate::access::KioskPolicy::default);
+                    if let Some(tier) = req.kiosk_tier {
+                        k.tier = tier;
+                    }
+                    if let Some(games) = req.allowed_games.clone() {
+                        k.allowed_games = games;
+                    }
+                }
+                if let Some(kids) = req.kids.clone() {
+                    policy.kids = Some(kids);
+                }
+                crate::admin::update_profile_policy(&db, &id, req.name.as_deref(), policy)?;
+            } else if let Some(admin) = req.is_admin {
                 crate::admin::set_admin(&db, &id, admin)?;
             }
             if req.disabled == Some(true) {
@@ -609,7 +738,7 @@ pub async fn api_profile_patch(
         Err(e) => error(StatusCode::BAD_REQUEST, e),
         Ok(login) => {
             log::info!(
-                "{} changed the login of {}",
+                "{} updated profile {}",
                 net::printable(&ident.profile_name),
                 net::printable(&id)
             );
@@ -617,11 +746,12 @@ pub async fn api_profile_patch(
                 gate::end_all_of(&state, &id, "The host's login was switched off");
             } else {
                 gate::cut(&state);
+                if touches_policy {
+                    state.live.library_changed();
+                }
             }
             let db = state.db();
-            let profile = crate::admin::list_profiles(&db)
-                .into_iter()
-                .find(|p| p.id == id);
+            let profile = crate::admin::get_profile(&db, &id);
             Json(json!({ "profile": profile, "login": login, "is_admin": crate::admin::is_admin(&db, &id) })).into_response()
         }
     }

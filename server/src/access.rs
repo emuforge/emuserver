@@ -84,6 +84,20 @@ impl KioskTier {
             _ => None,
         }
     }
+
+    /// Strictness rank (`SingleGame` = 0 narrowest, `Full` = 3 widest) for policy intersection.
+    pub fn rank(self) -> u8 {
+        match self {
+            Self::SingleGame => 0,
+            Self::Curated => 1,
+            Self::Systems => 2,
+            Self::Full => 3,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Policy attached when `role == Role::Kiosk`.
@@ -98,20 +112,36 @@ pub struct KioskPolicy {
 }
 
 /// Policy attached when `role == Role::Kids`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct KidsPolicy {
     pub passkey_configured: bool,
     pub allow_favorites_edit: bool,
     pub allow_save_delete: bool,
+    #[serde(default = "default_true")]
+    pub allow_save_states: bool,
+    pub allow_settings: bool,
+}
+
+impl Default for KidsPolicy {
+    fn default() -> Self {
+        Self {
+            passkey_configured: false,
+            allow_favorites_edit: false,
+            allow_save_delete: false,
+            allow_save_states: true,
+            allow_settings: false,
+        }
+    }
 }
 
 /// Shared permission schema serialized on `/api/me`, `/api/auth/login`, `/api/server/info`,
-/// and `/api/server/keys`.
+/// `/api/server/profiles`, and `/api/server/keys`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct KeyPermissions {
     pub role: Role,
+    pub can_issue_keys: bool,
     pub allow_web: bool,
     pub allow_app: bool,
     pub allow_stream: bool,
@@ -127,6 +157,7 @@ impl Default for KeyPermissions {
     fn default() -> Self {
         Self {
             role: Role::User,
+            can_issue_keys: false,
             allow_web: true,
             allow_app: true,
             allow_stream: true,
@@ -142,7 +173,7 @@ impl Default for KeyPermissions {
 impl KeyPermissions {
     /// Unrestricted admin permissions (used by the server key and admin sessions).
     pub fn full_admin() -> Self {
-        Self { role: Role::Admin, ..Self::default() }
+        Self { role: Role::Admin, can_issue_keys: true, ..Self::default() }
     }
 
     /// Standard unrestricted player permissions.
@@ -239,7 +270,8 @@ impl KeyPermissions {
     pub fn can_edit_settings(&self) -> bool {
         match self.role {
             Role::Kiosk => self.kiosk.as_ref().is_some_and(|k| k.allow_settings),
-            _ => true,
+            Role::Kids => self.kids.as_ref().is_some_and(|k| k.allow_settings),
+            Role::Admin | Role::User => true,
         }
     }
 
@@ -247,8 +279,107 @@ impl KeyPermissions {
     pub fn can_use_save_states(&self) -> bool {
         match self.role {
             Role::Kiosk => self.kiosk.as_ref().is_some_and(|k| k.allow_save_states),
-            _ => true,
+            Role::Kids => self.kids.as_ref().is_none_or(|k| k.allow_save_states),
+            Role::Admin | Role::User => true,
         }
+    }
+
+    /// Strictly intersects a child policy with `self` (the parent profile policy or issuing key
+    /// policy) so a child key can never escalate role, capabilities, allowed systems, kiosk tier,
+    /// or kids permissions above its parent.
+    pub fn intersect(&self, child: &Self, passkey_configured: bool) -> Self {
+        let role = match self.role {
+            Role::Kids => Role::Kids,
+            Role::Kiosk => Role::Kiosk,
+            Role::User => {
+                if child.role == Role::Admin {
+                    Role::User
+                } else {
+                    child.role
+                }
+            }
+            Role::Admin => child.role,
+        };
+        let allowed_systems = match (&self.allowed_systems, &child.allowed_systems) {
+            (None, None) => None,
+            (Some(p), None) => Some(p.clone()),
+            (None, Some(c)) => Some(c.clone()),
+            (Some(p), Some(c)) => Some(
+                p.iter()
+                    .filter(|s| c.iter().any(|cs| cs.eq_ignore_ascii_case(s)))
+                    .cloned()
+                    .collect(),
+            ),
+        };
+        let kiosk = if role == Role::Kiosk {
+            Some(match (&self.kiosk, &child.kiosk) {
+                (Some(pk), Some(ck)) => {
+                    let tier = if pk.tier.rank() <= ck.tier.rank() { pk.tier } else { ck.tier };
+                    let allowed_games = match pk.tier {
+                        KioskTier::SingleGame => pk.allowed_games.iter().take(1).cloned().collect(),
+                        KioskTier::Curated => {
+                            if ck.allowed_games.is_empty() {
+                                pk.allowed_games.clone()
+                            } else {
+                                pk.allowed_games
+                                    .iter()
+                                    .filter(|g| {
+                                        let g_norm = normalize_game_key(g);
+                                        ck.allowed_games
+                                            .iter()
+                                            .any(|cg| normalize_game_key(cg) == g_norm)
+                                    })
+                                    .cloned()
+                                    .collect()
+                            }
+                        }
+                        KioskTier::Systems | KioskTier::Full => ck.allowed_games.clone(),
+                    };
+                    KioskPolicy {
+                        tier,
+                        allowed_games,
+                        allow_save_states: pk.allow_save_states && ck.allow_save_states,
+                        allow_settings: pk.allow_settings && ck.allow_settings,
+                        auto_launch: pk.auto_launch || ck.auto_launch,
+                    }
+                }
+                (Some(pk), None) => pk.clone(),
+                (None, Some(ck)) => ck.clone(),
+                (None, None) => KioskPolicy::default(),
+            })
+        } else {
+            None
+        };
+        let kids = if role == Role::Kids {
+            Some(match (&self.kids, &child.kids) {
+                (Some(pk), Some(ck)) => KidsPolicy {
+                    passkey_configured,
+                    allow_favorites_edit: pk.allow_favorites_edit && ck.allow_favorites_edit,
+                    allow_save_delete: pk.allow_save_delete && ck.allow_save_delete,
+                    allow_save_states: pk.allow_save_states && ck.allow_save_states,
+                    allow_settings: pk.allow_settings && ck.allow_settings,
+                },
+                (Some(pk), None) => KidsPolicy { passkey_configured, ..pk.clone() },
+                (None, Some(ck)) => KidsPolicy { passkey_configured, ..ck.clone() },
+                (None, None) => KidsPolicy { passkey_configured, ..KidsPolicy::default() },
+            })
+        } else {
+            None
+        };
+        let mut out = Self {
+            role,
+            can_issue_keys: self.can_issue_keys && child.can_issue_keys,
+            allow_web: self.allow_web && child.allow_web,
+            allow_app: self.allow_app && child.allow_app,
+            allow_stream: self.allow_stream && child.allow_stream,
+            allow_download: self.allow_download && child.allow_download,
+            allow_multiplayer: self.allow_multiplayer && child.allow_multiplayer,
+            allowed_systems,
+            kiosk,
+            kids,
+        };
+        out.normalize(self.role == Role::Admin, passkey_configured);
+        out
     }
 
     /// Whether the caller may delete saves.
@@ -359,9 +490,39 @@ pub fn normalize_game_key(raw: &str) -> String {
     trimmed.to_ascii_lowercase()
 }
 
+/// Parses a profile's stored baseline policy (`role`, `permissions`, `is_admin`, `can_issue_keys`).
+pub fn parse_profile_policy(
+    profile_id: &str,
+    role_col: &str,
+    perms_json: &str,
+    is_admin: bool,
+    can_issue_keys: bool,
+    passkey_configured: bool,
+) -> KeyPermissions {
+    if profile_id == "admin" {
+        return KeyPermissions::full_admin();
+    }
+    let mut perms = if !perms_json.trim().is_empty() {
+        serde_json::from_str::<KeyPermissions>(perms_json)
+            .unwrap_or_else(|_| KeyPermissions::for_profile(is_admin))
+    } else {
+        KeyPermissions::for_profile(is_admin)
+    };
+    if is_admin {
+        perms.role = Role::Admin;
+    } else if !role_col.trim().is_empty()
+        && let Some(role) = Role::parse(role_col)
+    {
+        perms.role = role;
+    }
+    perms.can_issue_keys = can_issue_keys;
+    perms.normalize(is_admin, passkey_configured);
+    perms
+}
+
 /// Parses stored `role` and `permissions` columns from `api_keys` with safe defaults for older
 /// databases where both columns are empty. An empty `role_col` means the key inherits its
-/// profile's current `admin`/`user` role dynamically; an explicit role pins it.
+/// profile's current role dynamically; an explicit role pins it (still capped by the profile).
 pub fn parse_stored_permissions(
     role_col: &str,
     perms_json: &str,
@@ -372,7 +533,9 @@ pub fn parse_stored_permissions(
         serde_json::from_str::<KeyPermissions>(perms_json)
             .unwrap_or_else(|_| KeyPermissions::for_profile(profile_is_admin))
     } else {
-        KeyPermissions::for_profile(profile_is_admin)
+        let mut p = KeyPermissions::for_profile(profile_is_admin);
+        p.can_issue_keys = false;
+        p
     };
     if role_col.trim().is_empty() {
         perms.role = if profile_is_admin { Role::Admin } else { Role::User };
@@ -760,5 +923,75 @@ mod tests {
 
         assert!(!set_passkey(&conn, None).expect("clear"));
         assert!(!passkey_configured(&conn));
+    }
+
+    #[test]
+    fn intersect_strictly_caps_child_key_to_parent_policy() {
+        let parent = KeyPermissions {
+            role: Role::User,
+            can_issue_keys: true,
+            allow_web: true,
+            allow_app: true,
+            allow_stream: true,
+            allow_download: false,
+            allow_multiplayer: false,
+            allowed_systems: Some(vec!["nes".into(), "snes".into()]),
+            kiosk: None,
+            kids: None,
+        };
+        let requested = KeyPermissions {
+            role: Role::Admin,
+            can_issue_keys: true,
+            allow_web: true,
+            allow_app: false,
+            allow_stream: true,
+            allow_download: true,
+            allow_multiplayer: true,
+            allowed_systems: Some(vec!["snes".into(), "gba".into()]),
+            kiosk: None,
+            kids: None,
+        };
+        let eff = parent.intersect(&requested, false);
+        assert_eq!(eff.role, Role::User);
+        assert!(eff.can_issue_keys);
+        assert!(eff.allow_web);
+        assert!(!eff.allow_app);
+        assert!(eff.allow_stream);
+        assert!(!eff.allow_download);
+        assert!(!eff.allow_multiplayer);
+        assert_eq!(eff.allowed_systems, Some(vec!["snes".into()]));
+
+        // Kids profile always stays kids and ANDs capabilities.
+        let kids_parent = KeyPermissions {
+            role: Role::Kids,
+            can_issue_keys: false,
+            allow_multiplayer: false,
+            kids: Some(KidsPolicy {
+                passkey_configured: true,
+                allow_favorites_edit: false,
+                allow_save_delete: false,
+                allow_save_states: false,
+                allow_settings: false,
+            }),
+            ..KeyPermissions::default()
+        };
+        let kids_child = KeyPermissions {
+            role: Role::User,
+            allow_multiplayer: true,
+            kids: Some(KidsPolicy {
+                passkey_configured: false,
+                allow_favorites_edit: true,
+                allow_save_delete: true,
+                allow_save_states: true,
+                allow_settings: true,
+            }),
+            ..KeyPermissions::default()
+        };
+        let eff_kids = kids_parent.intersect(&kids_child, true);
+        assert_eq!(eff_kids.role, Role::Kids);
+        assert!(!eff_kids.allow_multiplayer);
+        assert!(!eff_kids.can_use_save_states());
+        assert!(!eff_kids.can_edit_settings());
+        assert!(!eff_kids.can_delete_saves());
     }
 }

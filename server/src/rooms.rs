@@ -419,6 +419,8 @@ pub struct Room {
     pub id: String,
     /// Who started it.
     pub host: Host,
+    /// When `true`, the host lacks `allow_multiplayer`: no invites or guest joins are accepted.
+    pub solo_only: bool,
     since: Instant,
     times: Times,
     inner: Mutex<Inner>,
@@ -475,6 +477,9 @@ impl Room {
     /// Who an invitation lets in.
     #[must_use]
     pub fn invited(&self, token: &str) -> Option<Coming> {
+        if self.solo_only {
+            return None;
+        }
         let links = self.links();
         if constant_time_eq(token.as_bytes(), links.play.as_bytes()) {
             Some(Coming::Player)
@@ -494,6 +499,9 @@ impl Room {
     /// How it receives a profile that is not its host's and brings no link.
     #[must_use]
     pub fn door(&self, profile: &str, wants: Role) -> Door {
+        if self.solo_only {
+            return Door::Unseen;
+        }
         let mut inner = self.lock();
         if let Some(why) = inner.refusal(profile) {
             return Door::Shut(why);
@@ -1095,8 +1103,9 @@ impl Rooms {
         listed: bool,
         open: bool,
         game_id: &str,
+        solo_only: bool,
     ) -> Result<Arc<Room>, String> {
-        let room = self.make(stream, host, listed, open, game_id)?;
+        let room = self.make(stream, host, listed && !solo_only, open && !solo_only, game_id, solo_only)?;
         self.lock().insert(room.id.clone(), Arc::clone(&room));
         self.bell.notify_one();
         // Its host is to come in, and its game may have ended before there was a room to end.
@@ -1112,6 +1121,7 @@ impl Rooms {
         listed: bool,
         open: bool,
         game_id: &str,
+        solo_only: bool,
     ) -> Result<Arc<Room>, String> {
         let id = random_hex(8)?;
         let state = RoomState {
@@ -1130,6 +1140,7 @@ impl Rooms {
         Ok(Arc::new(Room {
             id,
             host,
+            solo_only,
             since: Instant::now(),
             times: self.times,
             bell: Arc::clone(&self.bell),
@@ -1815,7 +1826,7 @@ mod tests {
             hardware: false,
             zero_copy: false,
         };
-        let room = rooms.make(stream, host, listed, false, "g1").expect("a room");
+        let room = rooms.make(stream, host, listed, false, "g1", false).expect("a room");
         rooms.lock().insert(room.id.clone(), Arc::clone(&room));
         room
     }
