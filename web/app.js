@@ -1310,7 +1310,17 @@ async function dispatchFrontAction(raw) {
         : `The proxy: ${said.result?.state || "?"}. ${said.result?.detail || ""}`,
     );
   } else if (msg.action === "server_patch_profile") {
-    await changeSignin(`api/server/profiles/${encodeURIComponent(msg.id)}`, "PATCH", msg.patch, "Done");
+    if (msg.patch && typeof msg.patch === "object") {
+      await changeSignin(`api/server/profiles/${encodeURIComponent(msg.id)}`, "PATCH", msg.patch, "Done");
+    } else {
+      const { action: _action, id, ...body } = msg;
+      await apiJson(`api/server/profiles/${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      toast("Profile updated");
+    }
     await refreshServerInfo();
   } else if (msg.action === "server_signout") {
     const out = await fetch("api/auth/logout", { method: "POST", credentials: "same-origin" })

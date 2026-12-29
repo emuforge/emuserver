@@ -378,6 +378,14 @@ struct ApiProfileJson {
     name: String,
     #[serde(default)]
     is_admin: bool,
+    #[serde(default)]
+    role: Option<frontend::access::AccessRole>,
+    #[serde(default)]
+    can_issue_keys: bool,
+    #[serde(default)]
+    permissions: Option<frontend::access::KeyPermissions>,
+    #[serde(default)]
+    key_count: usize,
 }
 
 #[derive(Deserialize)]
@@ -399,6 +407,8 @@ struct ApiKeyJson {
     #[serde(default)]
     role: Option<frontend::access::AccessRole>,
     #[serde(default)]
+    can_issue_keys: bool,
+    #[serde(default)]
     permissions: Option<frontend::access::KeyPermissions>,
 }
 
@@ -414,6 +424,8 @@ struct ApiServerInfo {
     current_profile_name: String,
     #[serde(default = "default_true")]
     is_admin: bool,
+    #[serde(default)]
+    can_issue_keys: bool,
     #[serde(default)]
     games: usize,
     #[serde(default)]
@@ -473,11 +485,23 @@ pub extern "C" fn ef_set_server_info(ptr: *const u8, len: usize) {
             .profiles
             .into_iter()
             .map(|p| {
-                let mut item = ServerProfileSummary::default();
-                item.id = p.id;
-                item.name = p.name;
-                item.is_admin = p.is_admin;
-                item
+                let default_perms = if p.is_admin {
+                    frontend::access::KeyPermissions::unrestricted()
+                } else {
+                    frontend::access::KeyPermissions::standard_user()
+                };
+                let permissions = p.permissions.unwrap_or(default_perms);
+                let role = p.role.unwrap_or(permissions.role);
+                let can_issue_keys = p.can_issue_keys || permissions.can_issue_keys;
+                ServerProfileSummary {
+                    id: p.id,
+                    name: p.name,
+                    is_admin: p.is_admin,
+                    role,
+                    can_issue_keys,
+                    permissions,
+                    key_count: p.key_count,
+                }
             })
             .collect();
         let keys = raw
@@ -486,19 +510,21 @@ pub extern "C" fn ef_set_server_info(ptr: *const u8, len: usize) {
             .map(|k| {
                 let perms = k.permissions.unwrap_or_default();
                 let role = k.role.unwrap_or(perms.role);
-                let mut item = ServerKeyInfo::default();
-                item.id = k.id;
-                item.name = k.name;
-                item.prefix = k.prefix;
-                item.profile = k.profile;
-                item.client = k.client;
-                item.created_at = k.created_at;
-                item.last_used = k.last_used;
-                item.expires_at = k.expires_at;
-                item.state = if k.state.is_empty() { "active".into() } else { k.state };
-                item.role = role;
-                item.permissions = perms;
-                item
+                let can_issue_keys = k.can_issue_keys || perms.can_issue_keys;
+                ServerKeyInfo {
+                    id: k.id,
+                    name: k.name,
+                    prefix: k.prefix,
+                    profile: k.profile,
+                    client: k.client,
+                    created_at: k.created_at,
+                    last_used: k.last_used,
+                    expires_at: k.expires_at,
+                    state: if k.state.is_empty() { "active".into() } else { k.state },
+                    role,
+                    can_issue_keys,
+                    permissions: perms,
+                }
             })
             .collect();
         let default_perms = if raw.is_admin {
@@ -508,33 +534,38 @@ pub extern "C" fn ef_set_server_info(ptr: *const u8, len: usize) {
         };
         let permissions = raw.permissions.unwrap_or(default_perms);
         let role = raw.role.unwrap_or(permissions.role);
-        let mut info = ServerInfo::default();
-        info.version = raw.version;
-        info.public_url = raw.public_url;
-        info.current_profile = raw.current_profile;
-        info.current_profile_name = raw.current_profile_name;
-        info.is_admin = raw.is_admin;
-        info.games = raw.games;
-        info.cores = raw.cores;
-        info.folders = raw.folders;
-        info.profiles = profiles;
-        info.keys = keys;
-        info.last_created_key = raw.last_created_key;
-        info.last_created_qr = raw.last_created_qr;
-        info.last_created_browser_url = raw.last_created_browser_url;
-        info.last_created_key_name = raw.last_created_key_name;
-        info.last_created_key_profile = raw.last_created_key_profile;
-        info.has_igdb = raw.has_igdb;
-        info.has_sgdb = raw.has_sgdb;
-        info.cache_entries = raw.cache_entries;
-        info.cache_bytes = raw.cache_bytes;
-        info.cache_cores_bytes = raw.cache_cores_bytes;
-        info.cache_roms_bytes = raw.cache_roms_bytes;
-        info.cache_art_bytes = raw.cache_art_bytes;
-        info.role = role;
-        info.permissions = permissions;
-        info.kids_passkey_configured = raw.kids_passkey_configured;
-        info.kids_games = raw.kids_games;
+        let can_issue_keys = raw.can_issue_keys || permissions.can_issue_keys;
+        let info = ServerInfo {
+            version: raw.version,
+            public_url: raw.public_url,
+            current_profile: raw.current_profile,
+            current_profile_name: raw.current_profile_name,
+            is_admin: raw.is_admin,
+            games: raw.games,
+            cores: raw.cores,
+            folders: raw.folders,
+            profiles,
+            keys,
+            last_created_key: raw.last_created_key,
+            last_created_qr: raw.last_created_qr,
+            last_created_browser_url: raw.last_created_browser_url,
+            last_created_key_name: raw.last_created_key_name,
+            last_created_key_profile: raw.last_created_key_profile,
+            scrape_status: None,
+            has_igdb: raw.has_igdb,
+            has_sgdb: raw.has_sgdb,
+            cache_entries: raw.cache_entries,
+            cache_bytes: raw.cache_bytes,
+            cache_cores_bytes: raw.cache_cores_bytes,
+            cache_roms_bytes: raw.cache_roms_bytes,
+            cache_art_bytes: raw.cache_art_bytes,
+            signin: None,
+            role,
+            can_issue_keys,
+            permissions,
+            kids_passkey_configured: raw.kids_passkey_configured,
+            kids_games: raw.kids_games,
+        };
         st.front.set_server_info(info);
     });
 }
@@ -577,6 +608,46 @@ pub extern "C" fn ef_server_rescan_status(ptr: *const u8, len: usize) {
                 msg.added,
                 msg.removed,
                 msg.message,
+            );
+        });
+    }
+}
+
+/// Delivers the result of a same-origin `GET /api/docs/{repo}/{*path}` fetch to the WASM frontend.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_docs_result(ptr: *const u8, len: usize) {
+    #[derive(Deserialize)]
+    struct DocsResultMsg {
+        #[serde(default)]
+        repo: String,
+        #[serde(default)]
+        path: String,
+        #[serde(default)]
+        is_summary: bool,
+        #[serde(default)]
+        ok: bool,
+        #[serde(default)]
+        markdown: String,
+        #[serde(default)]
+        error: String,
+        #[serde(default)]
+        cache: String,
+    }
+    if let Ok(msg) = serde_json::from_str::<DocsResultMsg>(read_str(ptr, len)) {
+        let outcome = if msg.ok {
+            Ok(msg.markdown.as_str())
+        } else if msg.error.is_empty() {
+            Err("Failed to load documentation")
+        } else {
+            Err(msg.error.as_str())
+        };
+        with_state(|st| {
+            st.front.apply_doc_fetch_result(
+                &msg.repo,
+                &msg.path,
+                msg.is_summary,
+                outcome,
+                &msg.cache,
             );
         });
     }
