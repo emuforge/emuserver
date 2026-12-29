@@ -396,6 +396,10 @@ struct ApiKeyJson {
     expires_at: Option<i64>,
     #[serde(default)]
     state: String,
+    #[serde(default)]
+    role: Option<frontend::access::AccessRole>,
+    #[serde(default)]
+    permissions: Option<frontend::access::KeyPermissions>,
 }
 
 #[derive(Deserialize)]
@@ -444,6 +448,14 @@ struct ApiServerInfo {
     cache_roms_bytes: u64,
     #[serde(default)]
     cache_art_bytes: u64,
+    #[serde(default)]
+    role: Option<frontend::access::AccessRole>,
+    #[serde(default)]
+    permissions: Option<frontend::access::KeyPermissions>,
+    #[serde(default)]
+    kids_passkey_configured: bool,
+    #[serde(default)]
+    kids_games: Vec<String>,
 }
 
 fn default_true() -> bool {
@@ -472,19 +484,30 @@ pub extern "C" fn ef_set_server_info(ptr: *const u8, len: usize) {
             .keys
             .into_iter()
             .map(|k| {
-                let mut item = ServerKeyInfo::default();
-                item.id = k.id;
-                item.name = k.name;
-                item.prefix = k.prefix;
-                item.profile = k.profile;
-                item.client = k.client;
-                item.created_at = k.created_at;
-                item.last_used = k.last_used;
-                item.expires_at = k.expires_at;
-                item.state = if k.state.is_empty() { "active".into() } else { k.state };
-                item
+                let perms = k.permissions.unwrap_or_default();
+                let role = k.role.unwrap_or(perms.role);
+                ServerKeyInfo {
+                    id: k.id,
+                    name: k.name,
+                    prefix: k.prefix,
+                    profile: k.profile,
+                    client: k.client,
+                    created_at: k.created_at,
+                    last_used: k.last_used,
+                    expires_at: k.expires_at,
+                    state: if k.state.is_empty() { "active".into() } else { k.state },
+                    role,
+                    permissions: perms,
+                }
             })
             .collect();
+        let default_perms = if raw.is_admin {
+            frontend::access::KeyPermissions::unrestricted()
+        } else {
+            frontend::access::KeyPermissions::standard_user()
+        };
+        let permissions = raw.permissions.unwrap_or(default_perms);
+        let role = raw.role.unwrap_or(permissions.role);
         let mut info = ServerInfo::default();
         info.version = raw.version;
         info.public_url = raw.public_url;
@@ -508,8 +531,26 @@ pub extern "C" fn ef_set_server_info(ptr: *const u8, len: usize) {
         info.cache_cores_bytes = raw.cache_cores_bytes;
         info.cache_roms_bytes = raw.cache_roms_bytes;
         info.cache_art_bytes = raw.cache_art_bytes;
+        info.role = role;
+        info.permissions = permissions;
+        info.kids_passkey_configured = raw.kids_passkey_configured;
+        info.kids_games = raw.kids_games;
         st.front.set_server_info(info);
     });
+}
+
+/// Delivers the result of `POST /api/kids/passkey/verify` back to the WASM frontend.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_kids_passkey_result(ptr: *const u8, len: usize) {
+    #[derive(Deserialize)]
+    struct ResultMsg {
+        valid: bool,
+        #[serde(default)]
+        error: Option<String>,
+    }
+    if let Ok(said) = serde_json::from_str::<ResultMsg>(read_str(ptr, len)) {
+        with_state(|st| st.front.apply_kids_passkey_result(said.valid, said.error));
+    }
 }
 
 /// Shows an admin the sign-in settings and logins: `{"view": GET /api/server/signin, "note": text or

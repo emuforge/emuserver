@@ -987,7 +987,16 @@ async function dispatchFrontAction(raw) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ passkey: msg.passkey || "" }),
     });
-    if (!res.ok) toast("Incorrect kids passkey");
+    const body = await res.json().catch(() => ({}));
+    const valid = Boolean(res.ok && body.valid);
+    const error = valid ? null : body.error || "Incorrect kids passkey";
+    if (ui && typeof ui.ef_kids_passkey_result === "function") {
+      const payload = writeUtf8(JSON.stringify({ valid, error }));
+      ui.ef_kids_passkey_result(payload.ptr, payload.len);
+      payload.free();
+      requestDraw();
+    }
+    if (!valid) toast(error);
   } else if (msg.action === "server_dismiss_key") {
     lastCreatedKey = null;
     lastCreatedQr = null;
