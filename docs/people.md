@@ -2,28 +2,35 @@
 
 ![Settings, Server](pictures/server-dark.webp)
 
-## Profiles (virtual users)
+## Profiles (key-based virtual users)
 
-A profile is a virtual user with its own saves, savestates, settings, controls, shortcuts, theme, and baseline access
-policy (`role`, `can_issue_keys`, capabilities, `allowed_systems`, and optional `kiosk` or `kids` settings). Only
-admins can create, edit, or delete profiles.
+Access uses a clean two-level model designed as a key-based stand-in for OIDC / external auth users:
 
-Narrowing a profile's policy immediately applies to every child key under that profile (effective permissions are always
-the intersection of the profile policy and the key's permissions), and deleting a profile or calling
-`DELETE /api/server/profiles/{id}/keys` revokes all child keys in that chain and cuts live sessions.
+1. **Level 1 - Profiles (Primary Profile Key):** A profile is a virtual user with its own saves, savestates, settings,
+   controls, shortcuts, theme, and baseline access policy (`role`, `can_issue_keys`, capabilities, `allowed_systems`,
+   and optional `kids` settings). Only admins can create, edit, delete, or regenerate keys for profiles.
+   Creating a profile immediately mints and displays its **primary Profile Key** (`is_profile_key: true`), which acts as
+   that person's login credential (QR code, browser link, or pairing string). Clicking **Regen Key** on a profile row
+   (`POST /api/server/profiles/{id}/regenerate-key`) revokes the old Profile Key, cuts its live sessions, and mints a
+   fresh one without touching child App Keys.
+2. **Level 2 - Own Scoped App Keys:** When signed in with a Profile Key (or OIDC / proxy / server key), any profile
+   with **Can create own app keys** (`can_issue_keys: true`) can create, edit, and revoke narrower **App Keys**
+   (`is_profile_key: false`) for its own devices (such as a handheld, living-room TV, or web-only browser). App Keys
+   are strictly capped by the profile's policy (`intersect(profile_policy, key_permissions)`) so privilege escalation is
+   impossible, and non-admins cannot view or revoke their own primary Profile Key from their App Keys list.
 
-If an admin enables **Can create own keys** (`can_issue_keys: true`) on a profile, that profile can list, create,
-update, and revoke child keys for its own profile (even when signed in via an `efk_` web or app key). Child keys are
-strictly capped by the profile's policy and the issuing key's permissions so privilege escalation is impossible.
+Narrowing a profile's policy immediately applies to both its primary Profile Key and every child App Key under it.
+Deleting a profile or calling `DELETE /api/server/profiles/{id}/keys` as admin revokes both the primary Profile Key and
+all child App Keys in that chain and cuts live sessions.
 
-Make or edit profiles in **Settings -> Server -> Profiles**. Each profile row shows its role, key count, and direct
-**+ Key** and **Edit** actions. The admin can also switch to another profile to see what that person sees.
+Make or edit profiles in **Settings -> Server -> Profiles**. Each non-admin profile row shows its role, key count, and
+direct **Regen Key**, **Edit**, and **Delete** actions.
 
-## Keys and permissions
+## App Keys and permissions
 
-An access key (`efk_...`) signs in one device or browser for one profile, with configurable role and permissions. Choose
-the person with **Switch** first, or pass `profile_id` via the API or CLI. Then **Create Key** asks for the label,
-role, client target, permissions, allowed systems, and optional expiry, and shows the key once as a QR code and as text:
+An App Key (`efk_...`, `is_profile_key: false`) signs in one device or browser for the currently signed-in profile, with
+configurable role and permissions bounded by that profile's policy. **Create App Key** asks for the label, role, client
+target, permissions, allowed systems, and optional expiry, and shows the key once as a QR code and as text:
 
 ![A key for a phone](pictures/pairing-dark.webp)
 
@@ -37,8 +44,7 @@ Each key carries a `role` and `permissions` object:
 - **Roles:**
   - `admin`: full admin permissions (only available on admin profiles; device keys still cannot mint/revoke other keys).
   - `user`: standard player profile, subject to any capability or system restrictions on the key.
-  - `kids`: sees and launches only games in the Kids catalog, intersected with `allowed_systems` if set, with configurable capabilities (`allow_multiplayer` for co-op sessions, `allow_stream`, `allow_download`, `allow_save_states`, `allow_save_delete`, `allow_settings`, `allow_favorites_edit`).
-  - `kiosk`: locked-down arcade/living-room mode with configurable launch tier (`single_game`, `curated`, `systems`, `full`), optional `allowed_games`, disabled settings writes (unless `allow_settings`), disabled save deletion, and optional savestates (`allow_save_states`).
+  - `kids`: sees and launches only games tagged Kids (intersected with `allowed_systems` if set), with configurable capabilities (`allow_multiplayer` for co-op sessions, `allow_stream`, `allow_download`, `allow_save_states`, `allow_save_delete`, `allow_settings`, `allow_favorites_edit`).
 - **Capabilities:** `allow_web`, `allow_app` (or `client: "web"` / `"app"` presets), `allow_stream`, `allow_download`, and `allow_multiplayer`.
 - **Per-system access:** `allowed_systems` (list of canonical system folder IDs such as `["nes", "snes", "gba"]`, or `null` for all systems). Restricted keys only see permitted systems across `/api/games`, `/api/cores`, `/api/streams/capabilities`, downloads, streams, and rooms.
 
@@ -54,11 +60,11 @@ The list says when each key was last used. **Revoke** ends one at once, also for
 `PATCH /api/server/keys/{id}` updates permissions in place and immediately cuts active connections whose scope changed.
 The server keeps only a fingerprint of a key, so one that is lost is made again and not looked up.
 
-## Kids mode and passkey
+## Kids catalog
 
-Admins curate the Kids catalog from the library (**Add to kids**) or via `POST/DELETE/PUT /api/kids/games`, and can set
-a server-side passkey via `PUT /api/kids/passkey`. Front ends verify the passkey with `POST /api/kids/passkey/verify`
-before leaving Kids Mode, while devices signed in with a `role: "kids"` key remain server-enforced in Kids Mode.
+Admins tag or untag games as Kids from the library (**Add to Kids** / **Remove from Kids**) or via
+`POST/DELETE/PUT /api/kids/games`. Any `kids` profile (and any child App Key under it) is automatically scoped to games
+tagged Kids (intersected with `allowed_systems` if set) and obeys the Kids profile's capability toggles.
 
 ## Logins
 

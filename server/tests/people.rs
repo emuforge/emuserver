@@ -91,9 +91,9 @@ fn routes() -> Vec<(&'static str, &'static str, May, Value)> {
         ("GET", "/api/server/info", Person, none()),
         ("GET", "/api/server/profiles", Person, none()),
         ("POST", "/api/server/profiles", Admin, json!({ "name": "Somebody" })),
-        ("POST", "/api/server/profiles/switch", Admin, json!({ "id": "nobody" })),
         ("DELETE", "/api/server/profiles/{id}", Admin, none()),
         ("DELETE", "/api/server/profiles/{id}/keys", AdminByHand, none()),
+        ("POST", "/api/server/profiles/{id}/regenerate-key", AdminByHand, none()),
         ("PATCH", "/api/server/profiles/{id}", AdminByHand, json!({ "approve": true })),
         ("POST", "/api/server/folders", Admin, json!({ "path": "/nowhere/at/all" })),
         ("DELETE", "/api/server/folders", Admin, json!({ "path": "/nowhere/at/all" })),
@@ -102,8 +102,6 @@ fn routes() -> Vec<(&'static str, &'static str, May, Value)> {
         ("PATCH", "/api/server/keys/{id}", AdminByHand, json!({ "name": "two" })),
         ("DELETE", "/api/server/keys/{id}", AdminByHand, none()),
         ("GET", "/api/kids/config", Person, none()),
-        ("PUT", "/api/kids/passkey", Admin, json!({ "passkey": null })),
-        ("POST", "/api/kids/passkey/verify", Person, json!({ "passkey": "" })),
         ("GET", "/api/kids/games", Person, none()),
         ("POST", "/api/kids/games", Admin, json!({ "key": "nes:test" })),
         ("PUT", "/api/kids/games", Admin, json!({ "keys": [] })),
@@ -395,31 +393,22 @@ fn a_way_in_that_is_taken_away_closes_what_it_opened() {
 }
 
 #[test]
-fn an_admin_who_looks_at_another_profile_is_still_judged_as_themself() {
+fn a_demoted_or_deleted_admin_loses_access_at_once() {
     let server = Server::start(&[]);
-    let (_, kid_key, _) = server.person("Kid");
     let (second, key, _) = server.person("Second admin");
     let at = format!("/api/server/profiles/{second}");
     let set = |admin: bool| server.ask(&server.root, "PATCH", &at, &json!({ "is_admin": admin })).status;
     assert_eq!(set(true), 200);
     let browser = server.sign_in(&key);
-    let switched = server.ask(&browser, "POST", "/api/server/profiles/switch", &json!({ "id": "admin" }));
-    assert_eq!(switched.json()["ok"], true, "{}", switched.body);
     let me = server.get(&browser, "/api/me").json();
-    assert_eq!((me["profile_id"].clone(), me["is_admin"].clone()), (json!("admin"), json!(true)));
-    // They are an admin no more, whichever profile they look at.
+    assert_eq!((me["profile_id"].clone(), me["is_admin"].clone()), (json!(second), json!(true)));
+    // Once demoted, they immediately lose admin rights.
     assert_eq!(set(false), 200);
     assert_eq!(server.get(&browser, "/api/me").json()["is_admin"], false);
     assert_eq!(server.ask(&browser, "POST", "/api/library/rescan", &Value::Null).status, 403);
+    // Once deleted, their browser session is rejected immediately.
     assert_eq!(server.ask(&server.root, "DELETE", &at, &Value::Null).json()["ok"], true);
     assert_eq!(server.get(&browser, "/api/games").status, 401, "and nobody once their profile is gone");
-    // The root's browser that looks at a profile that is deleted is back at its own.
-    let root = server.sign_in(&server.root);
-    let kid = server.get(&kid_key, "/api/me").json()["profile_id"].clone();
-    server.ask(&root, "POST", "/api/server/profiles/switch", &json!({ "id": kid }));
-    let gone = server.ask(&root, "DELETE", &format!("/api/server/profiles/{}", kid.as_str().expect("an id")), &Value::Null);
-    assert_eq!(gone.json()["ok"], true);
-    assert_eq!(server.get(&root, "/api/me").json()["profile_id"], "admin");
 }
 
 #[test]

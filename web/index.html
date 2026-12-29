@@ -398,16 +398,12 @@
 
   <div id="key-modal-overlay" class="hidden" style="position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:rgba(8,11,17,0.78);z-index:62;">
     <form class="login-card key-modal-card" id="key-modal-form" style="width:min(480px,94vw);max-height:90vh;overflow-y:auto;">
-      <h1 style="font-size:19px;">Create Access Key</h1>
-      <p style="margin-bottom:14px;">Configure permissions for this app or web access key (shown once).</p>
+      <h1 style="font-size:19px;">Create App Key</h1>
+      <p style="margin-bottom:14px;">Configure permissions for a scoped app or web key under your signed-in profile (shown once).</p>
       <div class="key-modal-grid">
         <div>
           <label for="km-name">Key label</label>
-          <input id="km-name" type="text" placeholder="Steam Deck / Kids Tablet" autocomplete="off">
-        </div>
-        <div id="km-profile-wrap">
-          <label for="km-profile">Profile (virtual user)</label>
-          <select id="km-profile"></select>
+          <input id="km-name" type="text" placeholder="Steam Deck / Living Room TV" autocomplete="off">
         </div>
         <div class="key-modal-row">
           <div>
@@ -415,7 +411,6 @@
             <select id="km-role">
               <option value="user">User</option>
               <option value="kids">Kids</option>
-              <option value="kiosk">Kiosk</option>
               <option value="admin">Admin</option>
             </select>
           </div>
@@ -445,29 +440,6 @@
             <label><input id="km-kids-delete" type="checkbox"> Save delete</label>
             <label><input id="km-kids-favs" type="checkbox"> Edit kids list</label>
             <label><input id="km-kids-settings" type="checkbox"> Settings</label>
-          </div>
-        </div>
-        <div id="km-kiosk-box" class="hidden key-modal-grid">
-          <div class="key-modal-row">
-            <div>
-              <label for="km-kiosk-tier">Kiosk tier</label>
-              <select id="km-kiosk-tier">
-                <option value="curated">Curated list</option>
-                <option value="single_game">Single game</option>
-                <option value="systems">Allowed systems</option>
-                <option value="full">Full library</option>
-              </select>
-            </div>
-            <div style="display:flex;align-items:flex-end;padding-bottom:6px;">
-              <div class="key-modal-checks">
-                <label><input id="km-kiosk-states" type="checkbox"> Save states</label>
-                <label><input id="km-kiosk-settings" type="checkbox"> Settings</label>
-              </div>
-            </div>
-          </div>
-          <div>
-            <label for="km-kiosk-games">Allowed games (IDs or system:title, comma-separated)</label>
-            <input id="km-kiosk-games" type="text" placeholder="nes:super mario bros" autocomplete="off">
           </div>
         </div>
         <div>

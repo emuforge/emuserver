@@ -7,7 +7,7 @@ is the setup for a server with several people. The ways to sign in can be used t
 |---|---|
 | **OpenID Connect** | Everybody with an account at Authelia, Authentik, Keycloak, Pocket ID or another provider. Guests with an invite link and the app get in beside it. |
 | **A proxy that signs people in** (forward-auth) | A site where everything is behind such a proxy already. It keeps out guests and the app. |
-| **The server key and access keys** ([people and devices](people.md)) | The first admin, native apps, scoped user/kids/kiosk keys, and a server without a provider. |
+| **The server key and access keys** ([people and devices](people.md)) | The first admin, native apps, virtual-user profile keys, scoped user/kids app keys, and a server without a provider. |
 
 emuserver has no passwords of its own. The provider asks for them, on its own page. Without a provider yet, [A stack with
 user names and passwords](stack.md) sets one up that has a page for its users.

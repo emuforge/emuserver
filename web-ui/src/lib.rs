@@ -409,6 +409,8 @@ struct ApiKeyJson {
     #[serde(default)]
     can_issue_keys: bool,
     #[serde(default)]
+    is_profile_key: bool,
+    #[serde(default)]
     permissions: Option<frontend::access::KeyPermissions>,
 }
 
@@ -465,8 +467,6 @@ struct ApiServerInfo {
     #[serde(default)]
     permissions: Option<frontend::access::KeyPermissions>,
     #[serde(default)]
-    kids_passkey_configured: bool,
-    #[serde(default)]
     kids_games: Vec<String>,
 }
 
@@ -511,20 +511,21 @@ pub extern "C" fn ef_set_server_info(ptr: *const u8, len: usize) {
                 let perms = k.permissions.unwrap_or_default();
                 let role = k.role.unwrap_or(perms.role);
                 let can_issue_keys = k.can_issue_keys || perms.can_issue_keys;
-                ServerKeyInfo {
-                    id: k.id,
-                    name: k.name,
-                    prefix: k.prefix,
-                    profile: k.profile,
-                    client: k.client,
-                    created_at: k.created_at,
-                    last_used: k.last_used,
-                    expires_at: k.expires_at,
-                    state: if k.state.is_empty() { "active".into() } else { k.state },
-                    role,
-                    can_issue_keys,
-                    permissions: perms,
-                }
+                let _is_profile_key = k.is_profile_key;
+                let mut item = ServerKeyInfo::default();
+                item.id = k.id;
+                item.name = k.name;
+                item.prefix = k.prefix;
+                item.profile = k.profile;
+                item.client = k.client;
+                item.created_at = k.created_at;
+                item.last_used = k.last_used;
+                item.expires_at = k.expires_at;
+                item.state = if k.state.is_empty() { "active".into() } else { k.state };
+                item.role = role;
+                item.can_issue_keys = can_issue_keys;
+                item.permissions = perms;
+                item
             })
             .collect();
         let default_perms = if raw.is_admin {
@@ -535,53 +536,35 @@ pub extern "C" fn ef_set_server_info(ptr: *const u8, len: usize) {
         let permissions = raw.permissions.unwrap_or(default_perms);
         let role = raw.role.unwrap_or(permissions.role);
         let can_issue_keys = raw.can_issue_keys || permissions.can_issue_keys;
-        let info = ServerInfo {
-            version: raw.version,
-            public_url: raw.public_url,
-            current_profile: raw.current_profile,
-            current_profile_name: raw.current_profile_name,
-            is_admin: raw.is_admin,
-            games: raw.games,
-            cores: raw.cores,
-            folders: raw.folders,
-            profiles,
-            keys,
-            last_created_key: raw.last_created_key,
-            last_created_qr: raw.last_created_qr,
-            last_created_browser_url: raw.last_created_browser_url,
-            last_created_key_name: raw.last_created_key_name,
-            last_created_key_profile: raw.last_created_key_profile,
-            scrape_status: None,
-            has_igdb: raw.has_igdb,
-            has_sgdb: raw.has_sgdb,
-            cache_entries: raw.cache_entries,
-            cache_bytes: raw.cache_bytes,
-            cache_cores_bytes: raw.cache_cores_bytes,
-            cache_roms_bytes: raw.cache_roms_bytes,
-            cache_art_bytes: raw.cache_art_bytes,
-            signin: None,
-            role,
-            can_issue_keys,
-            permissions,
-            kids_passkey_configured: raw.kids_passkey_configured,
-            kids_games: raw.kids_games,
-        };
+        let mut info = ServerInfo::default();
+        info.version = raw.version;
+        info.public_url = raw.public_url;
+        info.current_profile = raw.current_profile;
+        info.current_profile_name = raw.current_profile_name;
+        info.is_admin = raw.is_admin;
+        info.games = raw.games;
+        info.cores = raw.cores;
+        info.folders = raw.folders;
+        info.profiles = profiles;
+        info.keys = keys;
+        info.last_created_key = raw.last_created_key;
+        info.last_created_qr = raw.last_created_qr;
+        info.last_created_browser_url = raw.last_created_browser_url;
+        info.last_created_key_name = raw.last_created_key_name;
+        info.last_created_key_profile = raw.last_created_key_profile;
+        info.has_igdb = raw.has_igdb;
+        info.has_sgdb = raw.has_sgdb;
+        info.cache_entries = raw.cache_entries;
+        info.cache_bytes = raw.cache_bytes;
+        info.cache_cores_bytes = raw.cache_cores_bytes;
+        info.cache_roms_bytes = raw.cache_roms_bytes;
+        info.cache_art_bytes = raw.cache_art_bytes;
+        info.role = role;
+        info.can_issue_keys = can_issue_keys;
+        info.permissions = permissions;
+        info.kids_games = raw.kids_games;
         st.front.set_server_info(info);
     });
-}
-
-/// Delivers the result of `POST /api/kids/passkey/verify` back to the WASM frontend.
-#[unsafe(no_mangle)]
-pub extern "C" fn ef_kids_passkey_result(ptr: *const u8, len: usize) {
-    #[derive(Deserialize)]
-    struct ResultMsg {
-        valid: bool,
-        #[serde(default)]
-        error: Option<String>,
-    }
-    if let Ok(said) = serde_json::from_str::<ResultMsg>(read_str(ptr, len)) {
-        with_state(|st| st.front.apply_kids_passkey_result(said.valid, said.error));
-    }
 }
 
 /// Delivers server folder rescan progress or completion counts to the WASM frontend.

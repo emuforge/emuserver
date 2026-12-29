@@ -41,22 +41,20 @@ curl -k -H "Authorization: Bearer $KEY" https://yourhost:8443/api/games
 | `GET/DELETE` | `/api/saves/{id}` | auth | A save's bytes; or deletes it. |
 | `POST` | `/api/saves/{id}/use` | auth | Every device plays on with this save. |
 | `POST` | `/api/library/rescan`, `/api/server/rescan` | admin | Re-scans read-only folders, broadcasts SSE `rescan` status (`scanning` / `complete` / `error`), and returns `{ ok, games, total, added, removed, message }`. |
-| `GET` | `/api/server/info` | auth | Live server overview, public URL, active profile, `role`, `can_issue_keys`, `permissions`, `kids_passkey_configured`, and `kids_games`. Admins see all folders/profiles/keys; profiles with `can_issue_keys` see their own keys. |
-| `GET/POST` | `/api/server/profiles` | auth/admin | Lists virtual-user profiles (`role`, `can_issue_keys`, `permissions`, `key_count`; non-admins see only their own), or (admin) creates one with baseline access policy. |
-| `POST` | `/api/server/profiles/switch` | admin | Switches active browser session profile. |
-| `DELETE` | `/api/server/profiles/{id}` | admin | Deletes a profile, revokes all its keys and sign-ins, and ends its games. `admin` and one's own stay. |
-| `DELETE` | `/api/server/profiles/{id}/keys` | root or key-issuer | Revokes all active access keys under profile `{id}` (non-admins may only revoke their own profile's keys) and cuts live connections. |
-| `PATCH` | `/api/server/profiles/{id}` | root | Updates a profile's name, virtual-user access policy (`role`, `can_issue_keys`, capabilities, `allowed_systems`, `kiosk`, `kids`), admin flag, or login (`login`, `approve`, `disabled`, `unbind`), cutting stale child sessions immediately. |
+| `GET` | `/api/server/info` | auth | Live server overview, public URL, active profile, `role`, `can_issue_keys`, `permissions`, and `kids_games`. Admins see all folders/profiles/keys; profiles with `can_issue_keys` see their own Level-2 App Keys. |
+| `GET/POST` | `/api/server/profiles` | auth/admin | Lists virtual-user profiles (`role`, `can_issue_keys`, `permissions`, `key_count`; non-admins see only their own), or (admin) creates one with baseline access policy and immediately mints its primary Profile Key (`{ profile, key, pairing_string, browser_url, key_info }`). |
+| `POST` | `/api/server/profiles/{id}/regenerate-key` | root | Revokes profile `{id}`'s existing primary Profile Key, cuts its live sessions, and mints a fresh primary Profile Key (`{ profile, key, pairing_string, browser_url, key_info }`). Child App Keys stay active; `admin` returns `400`. |
+| `DELETE` | `/api/server/profiles/{id}` | admin | Deletes a profile, revokes its primary Profile Key and all child App Keys, and ends its games. `admin` and one's own stay. |
+| `DELETE` | `/api/server/profiles/{id}/keys` | root or key-issuer | Revokes all active access keys under profile `{id}` (admins revoke both Profile Key and App Keys; non-admin key-issuers revoke only their own child App Keys) and cuts live connections. |
+| `PATCH` | `/api/server/profiles/{id}` | root | Updates a profile's name, virtual-user access policy (`role`, `can_issue_keys`, capabilities, `allowed_systems`, `kids`), admin flag, or login (`login`, `approve`, `disabled`, `unbind`), cutting stale child sessions immediately. |
 | `GET/PUT` | `/api/server/signin` | root | The [sign-in settings](signin.md#every-setting) and logins, and how this request arrived; or changes those that an admin may write. |
 | `POST` | `/api/server/signin/test` | root | `{"mode":"oidc"}` asks the provider what it publishes, `{"mode":"proxy"}` checks the proxy anew. |
 | `POST/DELETE` | `/api/server/folders` | admin | Adds/removes read-only ROM folders and rescans. |
-| `GET` | `/api/server/keys` | admin or key-issuer | Lists active access keys with effective intersected `role`, `can_issue_keys`, and `permissions` (non-admin key-issuers see only their own profile's keys). |
-| `POST` | `/api/server/keys` | root or key-issuer | Mints a scoped/expiring `efk_...` access key strictly capped by its profile policy and issuer permissions; returns `pairing_string` + `browser_url`. |
-| `PATCH` | `/api/server/keys/{id}` | root or key-issuer | Updates an active key's label, role, permissions, allowed systems, kiosk/kids policy, or expiry in place (capped by profile/issuer) and cuts stale connections. |
-| `DELETE` | `/api/server/keys/{id}` | root or key-issuer | Revokes an access key (non-admin key-issuers may only revoke keys on their own profile). |
-| `GET` | `/api/kids/config` | auth | Returns `passkey_configured`, `kids_mode_enforced`, `can_manage`, and the `games` key list. |
-| `PUT` | `/api/kids/passkey` | admin | Sets or clears (`null`/empty) the server-side kids mode exit passkey. |
-| `POST` | `/api/kids/passkey/verify` | auth | Verifies a candidate passkey (`200` with `valid: true`, or `403` with `valid: false`; rate-limited). |
+| `GET` | `/api/server/keys` | admin or key-issuer | Lists active access keys with effective intersected `role`, `can_issue_keys`, `is_profile_key`, and `permissions` (non-admin key-issuers see only their own Level-2 child App Keys). |
+| `POST` | `/api/server/keys` | root or key-issuer | Mints a Level-2 scoped/expiring `efk_...` App Key (`is_profile_key: false`) strictly capped by its profile policy and issuer permissions; returns `pairing_string` + `browser_url`. |
+| `PATCH` | `/api/server/keys/{id}` | root or key-issuer | Updates an active key's label, role, permissions, allowed systems, kids policy, or expiry in place (capped by profile/issuer; non-admins may only update their own Level-2 App Keys) and cuts stale connections. |
+| `DELETE` | `/api/server/keys/{id}` | root or key-issuer | Revokes an access key (non-admin key-issuers may only revoke their own Level-2 App Keys, never their primary Profile Key). |
+| `GET` | `/api/kids/config` | auth | Returns `kids_mode_enforced`, `can_manage`, and the `games` key list. |
 | `GET/POST/PUT/DELETE` | `/api/kids/games` | auth/admin | Lists the kids catalog (`games` and `keys`), or (admin) adds, bulk-replaces, or removes a title from the kids list. |
 | `GET/PUT` | `/api/settings` | auth | Per-profile persisted `settings.txt`. |
 | `GET/PUT` | `/api/files` | auth | A person's small files that the app keeps on a disk and a page keeps here: profiles of the cores, controls and layouts, by their names. `PUT` takes those that changed, with `null` for one that is gone. |
@@ -67,7 +65,7 @@ curl -k -H "Authorization: Bearer $KEY" https://yourhost:8443/api/games
 "Auth" says who may ask: everybody (`public`), who is signed in (`auth`), an admin (`admin`), or an admin who came in
 with the server key or an account, and not with a device's key (`root`). `401` is for somebody whom the server does not
 know, and `403` for one who may not. `server/tests/people.rs` asks every route as each of them, and
-`server/tests/access.rs` tests every role, channel, system, kiosk, and kids boundary.
+`server/tests/access.rs` tests every role, channel, system, and kids boundary.
 
 What changes something, and every WebSocket, is refused with `403` when a page of another site asks for it with the
 browser's cookie. After five wrong server keys in a minute, an address gets `429` with `Retry-After`.
@@ -114,7 +112,7 @@ A room is around a streamed game, and has [a bar](coop.md#the-bar). `{id}` is th
 | `hello` | This connection's number, to ask the metadata worker with. |
 | `library` | There is a new list of games: get `/api/games`. |
 | `rescan` | Live server folder rescan status (`scanning`, `complete` with `total`/`added`/`removed`, or `error`). |
-| `kids` | The kids catalog or passkey settings changed: refresh `/api/kids/config` and `/api/games`. |
+| `kids` | The kids catalog changed: refresh `/api/kids/config` and `/api/games`. |
 | `rooms` | This person's list of live rooms, as `/api/rooms` gives it: when the connection starts, and each time that it is another one. |
 | `meta` | Something came in about a game: its texts, a picture, or how far a scan is. |
 

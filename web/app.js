@@ -30,8 +30,6 @@ const keyModalOverlay = document.getElementById("key-modal-overlay");
 const keyModalForm = document.getElementById("key-modal-form");
 const keyModalCancel = document.getElementById("km-cancel");
 const kmName = document.getElementById("km-name");
-const kmProfileWrap = document.getElementById("km-profile-wrap");
-const kmProfile = document.getElementById("km-profile");
 const kmRole = document.getElementById("km-role");
 const kmClient = document.getElementById("km-client");
 const kmStream = document.getElementById("km-stream");
@@ -44,11 +42,6 @@ const kmKidsStates = document.getElementById("km-kids-states");
 const kmKidsDelete = document.getElementById("km-kids-delete");
 const kmKidsFavs = document.getElementById("km-kids-favs");
 const kmKidsSettings = document.getElementById("km-kids-settings");
-const kmKioskBox = document.getElementById("km-kiosk-box");
-const kmKioskTier = document.getElementById("km-kiosk-tier");
-const kmKioskStates = document.getElementById("km-kiosk-states");
-const kmKioskSettings = document.getElementById("km-kiosk-settings");
-const kmKioskGames = document.getElementById("km-kiosk-games");
 const kmExpires = document.getElementById("km-expires");
 let latestServerInfo = null;
 
@@ -91,22 +84,8 @@ function askCreateKey(defaults = {}) {
       resolve(null);
       return;
     }
-    const profiles = Array.isArray(latestServerInfo?.profiles) ? latestServerInfo.profiles : [];
-    if (kmProfile) {
-      kmProfile.innerHTML = "";
-      for (const p of profiles) {
-        const opt = document.createElement("option");
-        opt.value = p.id;
-        opt.textContent = `${p.name} (${p.role || (p.is_admin ? "admin" : "user")})`;
-        kmProfile.appendChild(opt);
-      }
-      const wantedProfile = defaults.profile_id || latestServerInfo?.current_profile || profiles[0]?.id || "";
-      if (wantedProfile) kmProfile.value = wantedProfile;
-      if (kmProfileWrap) kmProfileWrap.classList.toggle("hidden", profiles.length <= 1);
-    }
     kmName.value = defaults.name || "";
-    const selectedProfile = profiles.find((p) => p.id === (kmProfile?.value || defaults.profile_id));
-    kmRole.value = defaults.role || selectedProfile?.role || "user";
+    kmRole.value = defaults.role || latestServerInfo?.role || "user";
     kmClient.value = defaults.client || "any";
     kmStream.checked = defaults.allow_stream !== false;
     kmDownload.checked = defaults.allow_download !== false;
@@ -117,13 +96,8 @@ function askCreateKey(defaults = {}) {
     if (kmKidsDelete) kmKidsDelete.checked = Boolean(defaults.kids?.allow_save_delete);
     if (kmKidsFavs) kmKidsFavs.checked = Boolean(defaults.kids?.allow_favorites_edit);
     if (kmKidsSettings) kmKidsSettings.checked = Boolean(defaults.kids?.allow_settings);
-    kmKioskTier.value = defaults.kiosk?.tier || "curated";
-    kmKioskStates.checked = Boolean(defaults.kiosk?.allow_save_states);
-    kmKioskSettings.checked = Boolean(defaults.kiosk?.allow_settings);
-    kmKioskGames.value = Array.isArray(defaults.kiosk?.allowed_games) ? defaults.kiosk.allowed_games.join(", ") : "";
     kmExpires.value = defaults.expires_days ? String(defaults.expires_days) : "";
     const syncRoleUi = () => {
-      kmKioskBox.classList.toggle("hidden", kmRole.value !== "kiosk");
       kmKidsBox?.classList.toggle("hidden", kmRole.value !== "kids");
     };
     syncRoleUi();
@@ -147,8 +121,7 @@ function askCreateKey(defaults = {}) {
         .filter(Boolean);
       const exp = kmExpires.value && Number(kmExpires.value) > 0 ? Math.round(Number(kmExpires.value)) : null;
       const payload = {
-        name: kmName.value.trim() || "Client Key",
-        profile_id: kmProfile?.value || defaults.profile_id || undefined,
+        name: kmName.value.trim() || "App Key",
         role,
         client,
         can_issue_keys: Boolean(kmCanIssue?.checked),
@@ -160,19 +133,7 @@ function askCreateKey(defaults = {}) {
         allowed_systems: rawSystems.length > 0 ? rawSystems : null,
         expires_days: exp,
       };
-      if (role === "kiosk") {
-        const games = kmKioskGames.value
-          .split(",")
-          .map((s) => s.trim())
-          .filter(Boolean);
-        payload.kiosk = {
-          tier: kmKioskTier.value,
-          allowed_games: games,
-          allow_save_states: kmKioskStates.checked,
-          allow_settings: kmKioskSettings.checked,
-          auto_launch: kmKioskTier.value === "single_game",
-        };
-      } else if (role === "kids") {
+      if (role === "kids") {
         payload.kids = {
           allow_save_states: Boolean(kmKidsStates?.checked),
           allow_save_delete: Boolean(kmKidsDelete?.checked),
@@ -1016,10 +977,9 @@ async function dispatchFrontAction(raw) {
     await refreshLibrary();
   } else if (msg.action === "server_create_key") {
     let payload;
-    if (msg.role || msg.permissions || msg.kiosk || msg.kids || msg.client || msg.can_issue_keys !== undefined) {
+    if (msg.role || msg.permissions || msg.kids || msg.client || msg.can_issue_keys !== undefined) {
       payload = {
-        name: (msg.name || "Client Key").trim() || "Client Key",
-        profile_id: msg.profile_id || undefined,
+        name: (msg.name || "App Key").trim() || "App Key",
         client: msg.client || undefined,
         expires_days: msg.expires_days || null,
         role: msg.role || undefined,
@@ -1030,14 +990,12 @@ async function dispatchFrontAction(raw) {
         allow_download: msg.allow_download,
         allow_multiplayer: msg.allow_multiplayer,
         allowed_systems: msg.allowed_systems,
-        kiosk: msg.kiosk,
         kids: msg.kids,
         permissions: msg.permissions,
       };
     } else {
-      payload = await askCreateKey({ name: msg.name || "", profile_id: msg.profile_id || undefined });
+      payload = await askCreateKey({ name: msg.name || "" });
       if (!payload) return;
-      if (msg.profile_id && !payload.profile_id) payload.profile_id = msg.profile_id;
     }
     const res = await apiJson("api/server/keys", {
       method: "POST",
@@ -1077,42 +1035,6 @@ async function dispatchFrontAction(raw) {
     });
     await refreshServerInfo();
     toast("Removed from kids");
-  } else if (msg.action === "server_kids_set_passkey") {
-    let passkey = msg.passkey;
-    if (passkey === undefined) {
-      const entered = await askText(
-        "Kids Mode Passkey",
-        "Enter a passkey to protect exiting Kids Mode (leave blank to clear).",
-        "",
-        "Passkey or PIN",
-      );
-      if (entered === null) return;
-      passkey = entered.trim() || null;
-    }
-    await apiJson("api/kids/passkey", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ passkey, current_passkey: msg.current_passkey }),
-    });
-    await refreshServerInfo();
-    toast(passkey ? "Kids passkey saved" : "Kids passkey cleared");
-  } else if (msg.action === "server_kids_verify_passkey") {
-    const res = await fetch("api/kids/passkey/verify", {
-      method: "POST",
-      credentials: "same-origin",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ passkey: msg.passkey || "" }),
-    });
-    const body = await res.json().catch(() => ({}));
-    const valid = Boolean(res.ok && body.valid);
-    const error = valid ? null : body.error || "Incorrect kids passkey";
-    if (ui && typeof ui.ef_kids_passkey_result === "function") {
-      const payload = writeUtf8(JSON.stringify({ valid, error }));
-      ui.ef_kids_passkey_result(payload.ptr, payload.len);
-      payload.free();
-      requestDraw();
-    }
-    if (!valid) toast(error);
   } else if (msg.action === "server_dismiss_key") {
     lastCreatedKey = null;
     lastCreatedQr = null;
@@ -1196,39 +1118,38 @@ async function dispatchFrontAction(raw) {
       navigator.clipboard.writeText(msg.text).then(() => toast("Copied the pairing key")).catch(() => {});
     }
   } else if (msg.action === "server_create_profile") {
-    let payload;
-    if (msg.name && (msg.role || msg.permissions || msg.can_issue_keys !== undefined || msg.kiosk || msg.kids)) {
-      payload = {
-        name: msg.name.trim(),
-        is_admin: msg.is_admin,
-        role: msg.role,
-        can_issue_keys: msg.can_issue_keys,
-        allow_web: msg.allow_web,
-        allow_app: msg.allow_app,
-        allow_stream: msg.allow_stream,
-        allow_download: msg.allow_download,
-        allow_multiplayer: msg.allow_multiplayer,
-        allowed_systems: msg.allowed_systems,
-        kiosk: msg.kiosk,
-        kids: msg.kids,
-        permissions: msg.permissions,
-      };
-    } else {
-      const name = await askText(
-        "New Profile",
-        "A profile has its own saves, settings, and access policy.",
-        msg.name || "",
-        "e.g. Kids, Player 2",
-      );
-      if (!name || !name.trim()) return;
-      payload = { name: name.trim() };
-    }
-    await apiJson("api/server/profiles", {
+    const { action: _action, ...payload } = msg;
+    if (!payload.name || !String(payload.name).trim()) return;
+    payload.name = String(payload.name).trim();
+    const res = await apiJson("api/server/profiles", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
-    }).catch((e) => toast(e.message));
+    });
+    if (res?.key) {
+      lastCreatedKey = res.key;
+      lastCreatedQr = res.pairing_string || res.key;
+      lastCreatedBrowserUrl = res.browser_url || `${window.location.origin}/#key=${res.key}`;
+      lastCreatedKeyName = res.key_info?.name || `${res.profile?.name || payload.name} Profile Key`;
+      lastCreatedKeyProfile = res.profile?.name || payload.name;
+      if (navigator.clipboard) navigator.clipboard.writeText(lastCreatedQr).catch(() => {});
+    }
     await refreshServerInfo();
+    toast("Profile created and login key generated");
+  } else if (msg.action === "server_regenerate_profile_key") {
+    const res = await apiJson(`api/server/profiles/${encodeURIComponent(msg.id)}/regenerate-key`, {
+      method: "POST",
+    });
+    if (res?.key) {
+      lastCreatedKey = res.key;
+      lastCreatedQr = res.pairing_string || res.key;
+      lastCreatedBrowserUrl = res.browser_url || `${window.location.origin}/#key=${res.key}`;
+      lastCreatedKeyName = res.key_info?.name || `${res.profile?.name || "Profile"} Profile Key`;
+      lastCreatedKeyProfile = res.profile?.name || "Profile";
+      if (navigator.clipboard) navigator.clipboard.writeText(lastCreatedQr).catch(() => {});
+    }
+    await refreshServerInfo();
+    toast("Profile login key regenerated");
   } else if (msg.action === "server_revoke_profile_keys") {
     const res = await apiJson(`api/server/profiles/${encodeURIComponent(msg.id)}/keys`, {
       method: "DELETE",
@@ -1238,17 +1159,6 @@ async function dispatchFrontAction(raw) {
   } else if (msg.action === "server_delete_profile") {
     await apiJson(`api/server/profiles/${encodeURIComponent(msg.id)}`, { method: "DELETE" });
     await refreshServerInfo();
-  } else if (msg.action === "server_switch_profile") {
-    await apiJson("api/server/profiles/switch", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ id: msg.id }),
-    });
-    await bringPersonsFiles();
-    // What the server says from now on is for the other person.
-    connectEvents();
-    await refreshServerInfo();
-    toast("Switched profile");
   } else if (msg.action === "server_pair") {
     const raw = await askText(
       "Pair emuserver",

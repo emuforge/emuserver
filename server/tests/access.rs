@@ -1,7 +1,7 @@
-//! End-to-end integration tests for Lane 1 access control:
-//! fine-grained key permissions (`admin`, `user`, `kids`, `kiosk`), web/app channel enforcement,
-//! per-system restrictions, download/streaming/multiplayer capabilities, kiosk tiers,
-//! passkey-protected kids mode & "Add to kids" workflow, and CLI key issuance.
+//! End-to-end integration tests for access control:
+//! two-level virtual-user profiles & child app keys (`admin`, `user`, `kids`), web/app channel
+//! enforcement, per-system restrictions, download/streaming/multiplayer capabilities,
+//! Kids catalog ("Add to kids") & capability enforcement, CLI key issuance, rescan, and docs proxy.
 
 mod common;
 
@@ -262,138 +262,31 @@ fn per_system_streaming_download_and_multiplayer_boundaries() {
 }
 
 #[test]
-fn kiosk_mode_tiers_and_lockdown_enforcement() {
-    let (server, nes_id, snes_id, gba_id) = multi_system_server();
-
-    // 1. single_game tier: only the first pinned game is visible/launchable.
-    let single_res = server.ask(
-        &server.root,
-        "POST",
-        "/api/server/keys",
-        &json!({
-            "name": "Arcade Cabinet",
-            "role": "kiosk",
-            "kiosk": {
-                "tier": "single_game",
-                "allowed_games": ["nes:super mario bros", snes_id],
-                "allow_save_states": false,
-                "allow_settings": false,
-                "auto_launch": true
-            }
-        }),
-    );
-    assert_eq!(single_res.status, 201, "{}", single_res.body);
-    let single = single_res.json()["key"].as_str().expect("key").to_owned();
-    let listed = server.get(&single, "/api/games").json();
-    assert_eq!(listed.as_array().map(Vec::len), Some(1));
-    assert_eq!(listed[0]["id"], nes_id);
-    assert_eq!(server.get(&single, &format!("/api/games/{nes_id}/rom")).status, 200);
-    assert_eq!(server.get(&single, &format!("/api/games/{snes_id}/rom")).status, 403);
-
-    // Kiosk lockdown: settings/hotkeys/files mutations and savestates are blocked.
-    assert_eq!(server.ask(&single, "PUT", "/api/settings", &json!({ "text": "x" })).status, 403);
-    assert_eq!(server.ask(&single, "PUT", "/api/hotkeys", &json!({ "text": "x" })).status, 403);
-    assert_eq!(server.ask(&single, "PUT", "/api/files", &json!({ "a": "b" })).status, 403);
-    assert_eq!(
-        server.ask(&single, "POST", &format!("/api/games/{nes_id}/saves?kind=state"), &json!("st")).status,
-        403
-    );
-    // Battery save upload works, but deleting saves is forbidden in kiosk mode.
-    let bat = server.ask(&single, "POST", &format!("/api/games/{nes_id}/saves?kind=battery"), &json!("bat"));
-    assert_eq!(bat.status, 201, "{}", bat.body);
-    let save_id = bat.json()["id"].as_i64().expect("save id");
-    assert_eq!(server.ask(&single, "DELETE", &format!("/api/saves/{save_id}"), &Value::Null).status, 403);
-
-    // 2. curated tier: both listed games (canonical key + file ID) are allowed; unlisted GBA blocked.
-    let curated_res = server.ask(
-        &server.root,
-        "POST",
-        "/api/server/keys",
-        &json!({
-            "name": "Living Room Curated",
-            "role": "kiosk",
-            "kiosk": {
-                "tier": "curated",
-                "allowed_games": ["nes:super mario bros", snes_id],
-                "allow_save_states": true,
-                "allow_settings": true,
-                "auto_launch": false
-            }
-        }),
-    );
-    assert_eq!(curated_res.status, 201);
-    let curated = curated_res.json()["key"].as_str().expect("key").to_owned();
-    assert_eq!(server.get(&curated, "/api/games").json().as_array().map(Vec::len), Some(2));
-    assert_eq!(server.get(&curated, &format!("/api/games/{gba_id}/rom")).status, 403);
-    assert_eq!(server.ask(&curated, "PUT", "/api/settings", &json!({ "text": "ok" })).status, 200);
-    assert_eq!(
-        server.ask(&curated, "POST", &format!("/api/games/{nes_id}/saves?kind=state"), &json!("st")).status,
-        201
-    );
-
-    // 3. systems tier: all games in allowed_systems.
-    let systems_res = server.ask(
-        &server.root,
-        "POST",
-        "/api/server/keys",
-        &json!({
-            "name": "GBA Kiosk",
-            "role": "kiosk",
-            "kiosk_tier": "systems",
-            "allowed_systems": ["gba"]
-        }),
-    );
-    assert_eq!(systems_res.status, 201);
-    let sys_kiosk = systems_res.json()["key"].as_str().expect("key").to_owned();
-    let sys_games = server.get(&sys_kiosk, "/api/games").json();
-    assert_eq!(sys_games.as_array().map(Vec::len), Some(1));
-    assert_eq!(sys_games[0]["id"], gba_id);
-
-    // 4. full tier: all 3 games visible, still locked down.
-    let full_res = server.ask(
-        &server.root,
-        "POST",
-        "/api/server/keys",
-        &json!({ "name": "Full Kiosk", "role": "kiosk", "kiosk_tier": "full" }),
-    );
-    assert_eq!(full_res.status, 201);
-    let full_kiosk = full_res.json()["key"].as_str().expect("key").to_owned();
-    assert_eq!(server.get(&full_kiosk, "/api/games").json().as_array().map(Vec::len), Some(3));
-    assert_eq!(server.ask(&full_kiosk, "PUT", "/api/settings", &json!({ "text": "no" })).status, 403);
-}
-
-#[test]
-fn kids_mode_passkey_and_add_to_kids_workflow() {
+fn kids_profile_and_add_to_kids_workflow() {
     let (server, nes_id, snes_id, gba_id) = multi_system_server();
 
     let kid_prof = server
-        .ask(&server.root, "POST", "/api/server/profiles", &json!({ "name": "Kids" }))
+        .ask(
+            &server.root,
+            "POST",
+            "/api/server/profiles",
+            &json!({
+                "name": "Kids",
+                "role": "kids",
+                "allowed_systems": ["nes", "snes"]
+            }),
+        )
         .json();
-    let kid_pid = kid_prof["id"].as_str().expect("kid profile");
-    let kid_res = server.ask(
-        &server.root,
-        "POST",
-        "/api/server/keys",
-        &json!({
-            "name": "Kids Tablet",
-            "profile_id": kid_pid,
-            "role": "kids",
-            "allowed_systems": ["nes", "snes"]
-        }),
-    );
-    assert_eq!(kid_res.status, 201, "{}", kid_res.body);
-    let kid_key = kid_res.json()["key"].as_str().expect("kid key").to_owned();
+    let kid_key = kid_prof["key"].as_str().expect("kid profile key").to_owned();
 
-    // Initially empty kids catalog: kids key sees 0 games and cannot fetch ROMs.
+    // Initially empty kids catalog: kids profile sees 0 games and cannot fetch ROMs.
     let cfg = server.get(&kid_key, "/api/kids/config").json();
-    assert_eq!(cfg["passkey_configured"], false);
     assert_eq!(cfg["kids_mode_enforced"], true);
     assert_eq!(cfg["can_manage"], false);
     assert_eq!(server.get(&kid_key, "/api/games").json(), json!([]));
     assert_eq!(server.get(&kid_key, &format!("/api/games/{nes_id}/rom")).status, 403);
 
-    // Kids key cannot modify passkey or kids catalog.
-    assert_eq!(server.ask(&kid_key, "PUT", "/api/kids/passkey", &json!({ "passkey": "1234" })).status, 403);
+    // Kids profile cannot modify kids catalog by default.
     assert_eq!(server.ask(&kid_key, "POST", "/api/kids/games", &json!({ "game_id": nes_id })).status, 403);
 
     // Admin adds NES (by game_id) and GBA (by canonical key) to kids list.
@@ -404,7 +297,7 @@ fn kids_mode_passkey_and_add_to_kids_workflow() {
     let add2 = server.ask(&server.root, "POST", "/api/kids/games", &json!({ "key": "gba:minish cap" }));
     assert_eq!(add2.status, 201, "{}", add2.body);
 
-    // Kids key has allowed_systems=["nes","snes"], so it sees NES (in kids + allowed) but NOT GBA or SNES.
+    // Kids profile has allowed_systems=["nes","snes"], so it sees NES (in kids + allowed) but NOT GBA or SNES.
     let kid_games = server.get(&kid_key, "/api/games").json();
     assert_eq!(kid_games.as_array().map(Vec::len), Some(1));
     assert_eq!(kid_games[0]["id"], nes_id);
@@ -412,29 +305,14 @@ fn kids_mode_passkey_and_add_to_kids_workflow() {
     assert_eq!(server.get(&kid_key, &format!("/api/games/{snes_id}/rom")).status, 403);
     assert_eq!(server.get(&kid_key, &format!("/api/games/{gba_id}/rom")).status, 403);
 
-    // Kids key cannot delete saves by default.
+    // Kids profile cannot delete saves by default.
     let save = server
         .ask(&kid_key, "POST", &format!("/api/games/{nes_id}/saves?kind=battery"), &json!("kid-save"))
         .json();
     let save_id = save["id"].as_i64().expect("save id");
     assert_eq!(server.ask(&kid_key, "DELETE", &format!("/api/saves/{save_id}"), &Value::Null).status, 403);
 
-    // Admin sets passkey and verifies correct/incorrect passkey checks.
-    let set_pk = server.ask(&server.root, "PUT", "/api/kids/passkey", &json!({ "passkey": "2580" }));
-    assert_eq!(set_pk.status, 200);
-    assert_eq!(set_pk.json()["passkey_configured"], true);
-    assert_eq!(server.get(&kid_key, "/api/me").json()["permissions"]["kids"]["passkey_configured"], true);
-    assert_eq!(server.get(&server.root, "/api/server/info").json()["kids_passkey_configured"], true);
-
-    let wrong = server.ask(&kid_key, "POST", "/api/kids/passkey/verify", &json!({ "passkey": "9999" }));
-    assert_eq!(wrong.status, 403);
-    assert_eq!(wrong.json()["valid"], false);
-
-    let right = server.ask(&kid_key, "POST", "/api/kids/passkey/verify", &json!({ "passkey": "2580" }));
-    assert_eq!(right.status, 200);
-    assert_eq!(right.json()["valid"], true);
-
-    // Admin removes NES from kids -> immediately disappears for kids key.
+    // Admin removes NES from kids -> immediately disappears for kids profile.
     let del = server.ask(&server.root, "DELETE", "/api/kids/games", &json!({ "game_id": nes_id }));
     assert_eq!(del.status, 200);
     assert_eq!(del.json()["removed"], true);
@@ -460,11 +338,9 @@ fn cli_key_create_list_and_revoke_work_against_data_dir() {
             "key",
             "create",
             "--name",
-            "CLI Kiosk",
+            "CLI NES Key",
             "--role",
-            "kiosk",
-            "--kiosk-tier",
-            "systems",
+            "user",
             "--systems",
             "nes",
             "--download",
@@ -479,7 +355,7 @@ fn cli_key_create_list_and_revoke_work_against_data_dir() {
     let created: Value = serde_json::from_slice(&out.stdout).expect("json");
     let key = created["key"].as_str().expect("key").to_owned();
     let key_id = created["info"]["id"].as_str().expect("id").to_owned();
-    assert_eq!(created["info"]["role"], "kiosk");
+    assert_eq!(created["info"]["role"], "user");
     assert_eq!(created["info"]["permissions"]["allow_download"], false);
 
     // Key works immediately against the running server and enforces its CLI-configured scope.
@@ -508,8 +384,14 @@ fn cli_key_create_list_and_revoke_work_against_data_dir() {
 }
 
 #[test]
-fn saves_and_savestates_enforce_kiosk_and_game_scope_boundaries() {
+fn saves_and_savestates_enforce_kids_and_game_scope_boundaries() {
     let (server, nes_id, snes_id, _) = multi_system_server();
+
+    // Tag only NES as Kids.
+    assert_eq!(
+        server.ask(&server.root, "POST", "/api/kids/games", &json!({ "game_id": nes_id })).status,
+        201
+    );
 
     // Seed battery + savestate on NES and battery on SNES under the admin profile.
     let nes_bat = server
@@ -528,58 +410,57 @@ fn saves_and_savestates_enforce_kiosk_and_game_scope_boundaries() {
         .as_i64()
         .expect("snes bat id");
 
-    // Kiosk single_game key on the same profile with allow_save_states=false.
-    let kiosk_res = server.ask(
+    // Kids app key on the same profile with allow_save_states=false.
+    let kids_res = server.ask(
         &server.root,
         "POST",
         "/api/server/keys",
         &json!({
-            "name": "NES Cabinet",
+            "name": "NES Kids Key",
             "profile_id": "admin",
-            "role": "kiosk",
-            "kiosk": {
-                "tier": "single_game",
-                "allowed_games": ["nes:super mario bros"],
+            "role": "kids",
+            "kids": {
                 "allow_save_states": false,
+                "allow_save_delete": false,
                 "allow_settings": false,
-                "auto_launch": true
+                "allow_favorites_edit": false
             }
         }),
     );
-    assert_eq!(kiosk_res.status, 201, "{}", kiosk_res.body);
-    let kiosk = kiosk_res.json()["key"].as_str().expect("key").to_owned();
+    assert_eq!(kids_res.status, 201, "{}", kids_res.body);
+    let kids_key = kids_res.json()["key"].as_str().expect("key").to_owned();
 
     // Savestate reads/writes/uses/pictures are all blocked with 403.
     assert_eq!(
-        server.get(&kiosk, &format!("/api/games/{nes_id}/saves/latest?kind=state")).status,
+        server.get(&kids_key, &format!("/api/games/{nes_id}/saves/latest?kind=state")).status,
         403
     );
-    assert_eq!(server.get(&kiosk, &format!("/api/saves/{nes_state}")).status, 403);
+    assert_eq!(server.get(&kids_key, &format!("/api/saves/{nes_state}")).status, 403);
     assert_eq!(
-        server.ask(&kiosk, "POST", &format!("/api/saves/{nes_state}/use"), &Value::Null).status,
+        server.ask(&kids_key, "POST", &format!("/api/saves/{nes_state}/use"), &Value::Null).status,
         403
     );
-    assert_eq!(server.get(&kiosk, &format!("/api/saves/{nes_state}/picture")).status, 403);
+    assert_eq!(server.get(&kids_key, &format!("/api/saves/{nes_state}/picture")).status, 403);
     assert_eq!(
-        server.ask(&kiosk, "PUT", &format!("/api/saves/{nes_state}/picture"), &Value::Null).status,
+        server.ask(&kids_key, "PUT", &format!("/api/saves/{nes_state}/picture"), &Value::Null).status,
         403
     );
 
-    // Disallowed SNES game's saves are hidden from /api/saves and blocked by ID.
-    assert_eq!(server.get(&kiosk, &format!("/api/saves/{snes_bat}")).status, 403);
+    // Non-kids SNES game's saves are hidden from /api/saves and blocked by ID.
+    assert_eq!(server.get(&kids_key, &format!("/api/saves/{snes_bat}")).status, 403);
     assert_eq!(
-        server.ask(&kiosk, "POST", &format!("/api/saves/{snes_bat}/use"), &Value::Null).status,
+        server.ask(&kids_key, "POST", &format!("/api/saves/{snes_bat}/use"), &Value::Null).status,
         403
     );
 
     // Allowed NES battery save is readable, and savestates are filtered from listings.
-    assert_eq!(server.get(&kiosk, &format!("/api/saves/{nes_bat}")).status, 200);
-    let nes_saves = server.get(&kiosk, &format!("/api/games/{nes_id}/saves")).json();
+    assert_eq!(server.get(&kids_key, &format!("/api/saves/{nes_bat}")).status, 200);
+    let nes_saves = server.get(&kids_key, &format!("/api/games/{nes_id}/saves")).json();
     let nes_saves_arr = nes_saves.as_array().expect("nes saves");
     assert_eq!(nes_saves_arr.len(), 1);
     assert_eq!(nes_saves_arr[0]["kind"], "battery");
 
-    let all_saves = server.get(&kiosk, "/api/saves").json();
+    let all_saves = server.get(&kids_key, "/api/saves").json();
     let all_arr = all_saves.as_array().expect("all saves");
     assert_eq!(all_arr.len(), 1);
     assert_eq!(all_arr[0]["system"], "nes");
@@ -662,7 +543,7 @@ fn streams_listing_and_key_patch_role_inference_enforce_boundaries() {
     );
     assert_eq!(server.get(&kid_key, "/api/streams").json().as_array().map(Vec::len), Some(1));
 
-    // 5. PATCH /api/server/keys/{id} infers kiosk/kids role when omitted and rejects conflicts.
+    // 5. PATCH /api/server/keys/{id} infers kids role when omitted and rejects conflicts.
     let user_key_res = server
         .ask(
             &server.root,
@@ -672,20 +553,6 @@ fn streams_listing_and_key_patch_role_inference_enforce_boundaries() {
         )
         .json();
     let patch_id = user_key_res["info"]["id"].as_str().expect("id");
-
-    let to_kiosk = server.ask(
-        &server.root,
-        "PATCH",
-        &format!("/api/server/keys/{patch_id}"),
-        &json!({ "kiosk_tier": "single_game", "allowed_games": ["nes:super mario bros"] }),
-    );
-    assert_eq!(to_kiosk.status, 200, "{}", to_kiosk.body);
-    assert_eq!(to_kiosk.json()["info"]["role"], "kiosk");
-    assert_eq!(to_kiosk.json()["info"]["permissions"]["kiosk"]["tier"], "single_game");
-    assert_eq!(
-        to_kiosk.json()["info"]["permissions"]["kiosk"]["allowed_games"],
-        json!(["nes:super mario bros"])
-    );
 
     let to_kids = server.ask(
         &server.root,
@@ -697,21 +564,13 @@ fn streams_listing_and_key_patch_role_inference_enforce_boundaries() {
     assert_eq!(to_kids.json()["info"]["role"], "kids");
     assert_eq!(to_kids.json()["info"]["permissions"]["kids"]["allow_save_delete"], true);
 
-    let conflict1 = server.ask(
+    let conflict = server.ask(
         &server.root,
         "PATCH",
         &format!("/api/server/keys/{patch_id}"),
-        &json!({ "role": "user", "kiosk_tier": "curated" }),
+        &json!({ "role": "user", "kids": {} }),
     );
-    assert_eq!(conflict1.status, 400);
-
-    let conflict2 = server.ask(
-        &server.root,
-        "PATCH",
-        &format!("/api/server/keys/{patch_id}"),
-        &json!({ "kiosk_tier": "curated", "kids": {} }),
-    );
-    assert_eq!(conflict2.status, 400);
+    assert_eq!(conflict.status, 400);
 }
 
 #[test]
@@ -719,7 +578,8 @@ fn virtual_user_profiles_hierarchical_child_keys_and_policy_narrowing() {
     let (server, nes_id, snes_id, gba_id) = multi_system_server();
 
     // Admin creates a "Parent" virtual-user profile with can_issue_keys=true, restricted to NES+SNES,
-    // downloads disabled, streaming enabled.
+    // downloads disabled, streaming enabled. Creating a profile automatically mints its Level-1
+    // primary Profile Key (is_profile_key = true).
     let parent_prof = server.ask(
         &server.root,
         "POST",
@@ -739,26 +599,33 @@ fn virtual_user_profiles_hierarchical_child_keys_and_policy_narrowing() {
     let parent_id = parent_json["id"].as_str().expect("parent id").to_owned();
     assert_eq!(parent_json["role"], "user");
     assert_eq!(parent_json["can_issue_keys"], true);
-    assert_eq!(parent_json["key_count"], 0);
+    assert_eq!(parent_json["key_count"], 1);
+    assert_eq!(parent_json["profile"]["id"], parent_id);
     assert_eq!(parent_json["permissions"]["allow_download"], false);
     assert_eq!(parent_json["permissions"]["allowed_systems"], json!(["nes", "snes"]));
-
-    // Admin mints a primary key for Parent (inherits can_issue_keys=true from Parent profile).
-    let parent_key_res = server.ask(
-        &server.root,
-        "POST",
-        "/api/server/keys",
-        &json!({ "name": "Parent Phone", "profile_id": parent_id }),
-    );
-    assert_eq!(parent_key_res.status, 201, "{}", parent_key_res.body);
-    let parent_key = parent_key_res.json()["key"].as_str().expect("key").to_owned();
-    assert_eq!(parent_key_res.json()["info"]["can_issue_keys"], true);
+    let parent_key = parent_json["key"].as_str().expect("auto profile key").to_owned();
+    let parent_key_id = parent_json["key_info"]["id"].as_str().expect("profile key id").to_owned();
+    assert!(parent_key.starts_with("efk_"));
+    assert_eq!(parent_json["key_info"]["is_profile_key"], true);
+    assert_eq!(parent_json["key_info"]["can_issue_keys"], true);
+    assert!(parent_json["pairing_string"].as_str().is_some_and(|s| s.contains(&parent_key)));
+    assert!(parent_json["browser_url"].as_str().is_some_and(|s| s.contains(&parent_key)));
     assert_eq!(server.get(&parent_key, "/api/me").json()["can_issue_keys"], true);
     assert_eq!(server.get(&parent_key, "/api/server/info").json()["can_issue_keys"], true);
 
-    // Parent cannot create/edit/delete profiles or mint keys for another profile.
+    // Root admin profile uses the server key and refuses regenerate-key with 400.
+    assert_eq!(
+        server.ask(&server.root, "POST", "/api/server/profiles/admin/regenerate-key", &Value::Null).status,
+        400
+    );
+
+    // Parent cannot create/edit/delete profiles, regenerate profile keys, or mint keys for another profile.
     assert_eq!(
         server.ask(&parent_key, "POST", "/api/server/profiles", &json!({ "name": "Rogue" })).status,
+        403
+    );
+    assert_eq!(
+        server.ask(&parent_key, "POST", &format!("/api/server/profiles/{parent_id}/regenerate-key"), &Value::Null).status,
         403
     );
     assert_eq!(
@@ -770,8 +637,8 @@ fn virtual_user_profiles_hierarchical_child_keys_and_policy_narrowing() {
         403
     );
 
-    // Parent (using an efk_ key!) creates a child key and attempts to escalate role/download/systems:
-    // server strictly intersects with Parent's policy so zero escalation happens.
+    // Level 2: Parent (using its Profile Key) creates a scoped child App Key and attempts to
+    // escalate role/download/systems; server strictly intersects with Parent's policy (zero escalation).
     let child_res = server.ask(
         &parent_key,
         "POST",
@@ -786,12 +653,13 @@ fn virtual_user_profiles_hierarchical_child_keys_and_policy_narrowing() {
     assert_eq!(child_res.status, 201, "{}", child_res.body);
     let child_key = child_res.json()["key"].as_str().expect("child key").to_owned();
     let child_id = child_res.json()["info"]["id"].as_str().expect("child id").to_owned();
+    assert_eq!(child_res.json()["info"]["is_profile_key"], false);
     assert_eq!(child_res.json()["info"]["role"], "user");
     assert_eq!(child_res.json()["info"]["can_issue_keys"], false);
     assert_eq!(child_res.json()["info"]["permissions"]["allow_download"], false);
     assert_eq!(child_res.json()["info"]["permissions"]["allowed_systems"], json!(["snes"]));
 
-    // Child key sees only SNES (intersection of [nes,snes] and [snes,gba]), and cannot download or mint keys.
+    // Child App Key sees only SNES (intersection of [nes,snes] and [snes,gba]), and cannot download or mint keys.
     let child_games = server.get(&child_key, "/api/games").json();
     assert_eq!(child_games.as_array().map(Vec::len), Some(1));
     assert_eq!(child_games[0]["id"], snes_id);
@@ -803,12 +671,28 @@ fn virtual_user_profiles_hierarchical_child_keys_and_policy_narrowing() {
         403
     );
 
-    // Parent lists only its own profile's keys (2 keys: Parent Phone + Living Room Child), never admin's.
+    // Parent lists ONLY its own Level-2 App Keys (1 key: Living Room Child), never its primary
+    // Profile Key or admin's keys, and cannot patch or revoke its own primary Profile Key.
     let parent_keys = server.get(&parent_key, "/api/server/keys").json();
-    assert_eq!(parent_keys.as_array().map(Vec::len), Some(2));
-    assert!(parent_keys.as_array().unwrap().iter().all(|k| k["profile_id"] == parent_id));
+    assert_eq!(parent_keys.as_array().map(Vec::len), Some(1));
+    assert_eq!(parent_keys[0]["id"], child_id);
+    assert_eq!(parent_keys[0]["is_profile_key"], false);
+    assert_eq!(
+        server.ask(&parent_key, "PATCH", &format!("/api/server/keys/{parent_key_id}"), &json!({ "name": "Hijack" })).status,
+        403
+    );
+    assert_eq!(
+        server.ask(&parent_key, "DELETE", &format!("/api/server/keys/{parent_key_id}"), &Value::Null).status,
+        403
+    );
 
-    // Parent can also manage its keys via a browser cookie session.
+    // Admin sees BOTH the primary Profile Key (is_profile_key=true) and the child App Key (false).
+    let admin_keys = server.get(&server.root, "/api/server/keys").json();
+    let admin_arr = admin_keys.as_array().expect("admin keys array");
+    assert!(admin_arr.iter().any(|k| k["id"] == parent_key_id && k["is_profile_key"] == true));
+    assert!(admin_arr.iter().any(|k| k["id"] == child_id && k["is_profile_key"] == false));
+
+    // Parent can manage its Level-2 App Keys via a browser cookie session too.
     let parent_cookie = server.sign_in(&parent_key);
     assert_eq!(server.get(&parent_cookie, "/api/me").json()["can_issue_keys"], true);
     let patched_child = server.ask(
@@ -821,8 +705,25 @@ fn virtual_user_profiles_hierarchical_child_keys_and_policy_narrowing() {
     assert_eq!(patched_child.json()["info"]["name"], "Renamed Child");
     assert_eq!(patched_child.json()["info"]["permissions"]["allow_download"], false);
 
+    // Admin regenerates Parent's primary Profile Key: old Profile Key is revoked (401),
+    // Level-2 child App Key stays active (200), and new Profile Key works immediately.
+    let regen = server.ask(
+        &server.root,
+        "POST",
+        &format!("/api/server/profiles/{parent_id}/regenerate-key"),
+        &Value::Null,
+    );
+    assert_eq!(regen.status, 200, "{}", regen.body);
+    let parent_key_2 = regen.json()["key"].as_str().expect("regenerated key").to_owned();
+    assert_ne!(parent_key_2, parent_key);
+    assert_eq!(regen.json()["key_info"]["is_profile_key"], true);
+    assert_eq!(regen.json()["profile"]["key_count"], 2);
+    assert_eq!(server.get(&parent_key, "/api/games").status, 401);
+    assert_eq!(server.get(&parent_key_2, "/api/games").status, 200);
+    assert_eq!(server.get(&child_key, "/api/games").status, 200);
+
     // Admin narrows Parent profile: removes SNES (now NES-only) and turns off can_issue_keys.
-    // Every child key under Parent IMMEDIATELY reflects the narrowed policy!
+    // Both the primary Profile Key AND every child App Key IMMEDIATELY reflect the narrowed policy!
     let narrow = server.ask(
         &server.root,
         "PATCH",
@@ -836,11 +737,11 @@ fn virtual_user_profiles_hierarchical_child_keys_and_policy_narrowing() {
     assert_eq!(server.get(&child_key, "/api/games").json(), json!([]));
     // Parent key can no longer issue or revoke keys!
     assert_eq!(
-        server.ask(&parent_key, "POST", "/api/server/keys", &json!({ "name": "Denied" })).status,
+        server.ask(&parent_key_2, "POST", "/api/server/keys", &json!({ "name": "Denied" })).status,
         403
     );
 
-    // Admin revokes the entire key chain under Parent profile in one call.
+    // Admin revokes the entire key chain under Parent profile (primary Profile Key + child App Key).
     let revoke_all = server.ask(
         &server.root,
         "DELETE",
@@ -849,7 +750,7 @@ fn virtual_user_profiles_hierarchical_child_keys_and_policy_narrowing() {
     );
     assert_eq!(revoke_all.status, 200, "{}", revoke_all.body);
     assert_eq!(revoke_all.json()["revoked"], 2);
-    assert_eq!(server.get(&parent_key, "/api/games").status, 401);
+    assert_eq!(server.get(&parent_key_2, "/api/games").status, 401);
     assert_eq!(server.get(&child_key, "/api/games").status, 401);
 }
 
