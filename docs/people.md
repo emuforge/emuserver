@@ -2,13 +2,22 @@
 
 ![Settings, Server](pictures/server-dark.webp)
 
-## Profiles
+## Profiles (virtual users)
 
-A profile is a person. Each has their own saves, savestates, settings, controls, shortcuts and theme. What is on the
-server is the same for all: the games, their pictures and texts, and the emulators.
+A profile is a virtual user with its own saves, savestates, settings, controls, shortcuts, theme, and baseline access
+policy (`role`, `can_issue_keys`, capabilities, `allowed_systems`, and optional `kiosk` or `kids` settings). Only
+admins can create, edit, or delete profiles.
 
-Make one in **Settings → Server → New Profile**. The admin can switch to another profile there, to see what that person
-sees.
+Narrowing a profile's policy immediately applies to every child key under that profile (effective permissions are always
+the intersection of the profile policy and the key's permissions), and deleting a profile or calling
+`DELETE /api/server/profiles/{id}/keys` revokes all child keys in that chain and cuts live sessions.
+
+If an admin enables **Can create own keys** (`can_issue_keys: true`) on a profile, that profile can list, create,
+update, and revoke child keys for its own profile (even when signed in via an `efk_` web or app key). Child keys are
+strictly capped by the profile's policy and the issuing key's permissions so privilege escalation is impossible.
+
+Make or edit profiles in **Settings -> Server -> Profiles**. Each profile row shows its role, key count, and direct
+**+ Key** and **Edit** actions. The admin can also switch to another profile to see what that person sees.
 
 ## Keys and permissions
 
@@ -28,7 +37,7 @@ Each key carries a `role` and `permissions` object:
 - **Roles:**
   - `admin`: full admin permissions (only available on admin profiles; device keys still cannot mint/revoke other keys).
   - `user`: standard player profile, subject to any capability or system restrictions on the key.
-  - `kids`: sees and launches only games in the Kids catalog, intersected with `allowed_systems` if set, and cannot delete saves by default.
+  - `kids`: sees and launches only games in the Kids catalog, intersected with `allowed_systems` if set, with configurable capabilities (`allow_multiplayer` for co-op sessions, `allow_stream`, `allow_download`, `allow_save_states`, `allow_save_delete`, `allow_settings`, `allow_favorites_edit`).
   - `kiosk`: locked-down arcade/living-room mode with configurable launch tier (`single_game`, `curated`, `systems`, `full`), optional `allowed_games`, disabled settings writes (unless `allow_settings`), disabled save deletion, and optional savestates (`allow_save_states`).
 - **Capabilities:** `allow_web`, `allow_app` (or `client: "web"` / `"app"` presets), `allow_stream`, `allow_download`, and `allow_multiplayer`.
 - **Per-system access:** `allowed_systems` (list of canonical system folder IDs such as `["nes", "snes", "gba"]`, or `null` for all systems). Restricted keys only see permitted systems across `/api/games`, `/api/cores`, `/api/streams/capabilities`, downloads, streams, and rooms.

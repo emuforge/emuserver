@@ -112,7 +112,7 @@ fn server_client_roundtrip_against_live_emuserver() {
     assert_eq!(cores[0].id, "nesemu");
 
     // The folders are listed while the server answers already.
-    assert_eq!(admin.rescan().expect("rescan"), 1);
+    assert_eq!(admin.rescan().expect("rescan").total, 1);
     let deadline = Instant::now() + Duration::from_secs(10);
     let games = loop {
         let games = admin.list_games().expect("list_games");

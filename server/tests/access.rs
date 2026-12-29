@@ -713,3 +713,377 @@ fn streams_listing_and_key_patch_role_inference_enforce_boundaries() {
     );
     assert_eq!(conflict2.status, 400);
 }
+
+#[test]
+fn virtual_user_profiles_hierarchical_child_keys_and_policy_narrowing() {
+    let (server, nes_id, snes_id, gba_id) = multi_system_server();
+
+    // Admin creates a "Parent" virtual-user profile with can_issue_keys=true, restricted to NES+SNES,
+    // downloads disabled, streaming enabled.
+    let parent_prof = server.ask(
+        &server.root,
+        "POST",
+        "/api/server/profiles",
+        &json!({
+            "name": "Parent",
+            "role": "user",
+            "can_issue_keys": true,
+            "allow_download": false,
+            "allow_stream": true,
+            "allow_multiplayer": true,
+            "allowed_systems": ["nes", "snes"]
+        }),
+    );
+    assert_eq!(parent_prof.status, 201, "{}", parent_prof.body);
+    let parent_json = parent_prof.json();
+    let parent_id = parent_json["id"].as_str().expect("parent id").to_owned();
+    assert_eq!(parent_json["role"], "user");
+    assert_eq!(parent_json["can_issue_keys"], true);
+    assert_eq!(parent_json["key_count"], 0);
+    assert_eq!(parent_json["permissions"]["allow_download"], false);
+    assert_eq!(parent_json["permissions"]["allowed_systems"], json!(["nes", "snes"]));
+
+    // Admin mints a primary key for Parent (inherits can_issue_keys=true from Parent profile).
+    let parent_key_res = server.ask(
+        &server.root,
+        "POST",
+        "/api/server/keys",
+        &json!({ "name": "Parent Phone", "profile_id": parent_id }),
+    );
+    assert_eq!(parent_key_res.status, 201, "{}", parent_key_res.body);
+    let parent_key = parent_key_res.json()["key"].as_str().expect("key").to_owned();
+    assert_eq!(parent_key_res.json()["info"]["can_issue_keys"], true);
+    assert_eq!(server.get(&parent_key, "/api/me").json()["can_issue_keys"], true);
+    assert_eq!(server.get(&parent_key, "/api/server/info").json()["can_issue_keys"], true);
+
+    // Parent cannot create/edit/delete profiles or mint keys for another profile.
+    assert_eq!(
+        server.ask(&parent_key, "POST", "/api/server/profiles", &json!({ "name": "Rogue" })).status,
+        403
+    );
+    assert_eq!(
+        server.ask(&parent_key, "POST", "/api/server/keys", &json!({ "name": "AdminSteal", "profile_id": "admin" })).status,
+        403
+    );
+    assert_eq!(
+        server.ask(&parent_key, "DELETE", "/api/server/profiles/admin/keys", &Value::Null).status,
+        403
+    );
+
+    // Parent (using an efk_ key!) creates a child key and attempts to escalate role/download/systems:
+    // server strictly intersects with Parent's policy so zero escalation happens.
+    let child_res = server.ask(
+        &parent_key,
+        "POST",
+        "/api/server/keys",
+        &json!({
+            "name": "Living Room Child",
+            "role": "admin",
+            "allow_download": true,
+            "allowed_systems": ["snes", "gba"]
+        }),
+    );
+    assert_eq!(child_res.status, 201, "{}", child_res.body);
+    let child_key = child_res.json()["key"].as_str().expect("child key").to_owned();
+    let child_id = child_res.json()["info"]["id"].as_str().expect("child id").to_owned();
+    assert_eq!(child_res.json()["info"]["role"], "user");
+    assert_eq!(child_res.json()["info"]["can_issue_keys"], false);
+    assert_eq!(child_res.json()["info"]["permissions"]["allow_download"], false);
+    assert_eq!(child_res.json()["info"]["permissions"]["allowed_systems"], json!(["snes"]));
+
+    // Child key sees only SNES (intersection of [nes,snes] and [snes,gba]), and cannot download or mint keys.
+    let child_games = server.get(&child_key, "/api/games").json();
+    assert_eq!(child_games.as_array().map(Vec::len), Some(1));
+    assert_eq!(child_games[0]["id"], snes_id);
+    assert_eq!(server.get(&child_key, &format!("/api/games/{nes_id}/rom")).status, 403);
+    assert_eq!(server.get(&child_key, &format!("/api/games/{gba_id}/rom")).status, 403);
+    assert_eq!(server.get(&child_key, &format!("/api/games/{snes_id}/rom")).status, 403);
+    assert_eq!(
+        server.ask(&child_key, "POST", "/api/server/keys", &json!({ "name": "Nested" })).status,
+        403
+    );
+
+    // Parent lists only its own profile's keys (2 keys: Parent Phone + Living Room Child), never admin's.
+    let parent_keys = server.get(&parent_key, "/api/server/keys").json();
+    assert_eq!(parent_keys.as_array().map(Vec::len), Some(2));
+    assert!(parent_keys.as_array().unwrap().iter().all(|k| k["profile_id"] == parent_id));
+
+    // Parent can also manage its keys via a browser cookie session.
+    let parent_cookie = server.sign_in(&parent_key);
+    assert_eq!(server.get(&parent_cookie, "/api/me").json()["can_issue_keys"], true);
+    let patched_child = server.ask(
+        &parent_cookie,
+        "PATCH",
+        &format!("/api/server/keys/{child_id}"),
+        &json!({ "name": "Renamed Child", "allow_download": true }),
+    );
+    assert_eq!(patched_child.status, 200, "{}", patched_child.body);
+    assert_eq!(patched_child.json()["info"]["name"], "Renamed Child");
+    assert_eq!(patched_child.json()["info"]["permissions"]["allow_download"], false);
+
+    // Admin narrows Parent profile: removes SNES (now NES-only) and turns off can_issue_keys.
+    // Every child key under Parent IMMEDIATELY reflects the narrowed policy!
+    let narrow = server.ask(
+        &server.root,
+        "PATCH",
+        &format!("/api/server/profiles/{parent_id}"),
+        &json!({ "allowed_systems": ["nes"], "can_issue_keys": false }),
+    );
+    assert_eq!(narrow.status, 200, "{}", narrow.body);
+    assert_eq!(narrow.json()["profile"]["can_issue_keys"], false);
+    assert_eq!(narrow.json()["profile"]["key_count"], 2);
+    // Child key had ["snes"], parent now has ["nes"] -> intersection is [] (0 games)!
+    assert_eq!(server.get(&child_key, "/api/games").json(), json!([]));
+    // Parent key can no longer issue or revoke keys!
+    assert_eq!(
+        server.ask(&parent_key, "POST", "/api/server/keys", &json!({ "name": "Denied" })).status,
+        403
+    );
+
+    // Admin revokes the entire key chain under Parent profile in one call.
+    let revoke_all = server.ask(
+        &server.root,
+        "DELETE",
+        &format!("/api/server/profiles/{parent_id}/keys"),
+        &Value::Null,
+    );
+    assert_eq!(revoke_all.status, 200, "{}", revoke_all.body);
+    assert_eq!(revoke_all.json()["revoked"], 2);
+    assert_eq!(server.get(&parent_key, "/api/games").status, 401);
+    assert_eq!(server.get(&child_key, "/api/games").status, 401);
+}
+
+#[test]
+fn kids_capabilities_enforce_coop_savestates_settings_and_downloads() {
+    let (server, nes_id, _, _) = multi_system_server();
+    assert_eq!(
+        server.ask(&server.root, "POST", "/api/kids/games", &json!({ "game_id": nes_id })).status,
+        201
+    );
+
+    // Create a locked-down Kids virtual-user profile: no co-op/multiplayer, no savestates,
+    // no settings edits, no save deletes, streaming allowed, downloads allowed.
+    let kids_prof = server.ask(
+        &server.root,
+        "POST",
+        "/api/server/profiles",
+        &json!({
+            "name": "Young Kid",
+            "role": "kids",
+            "allow_multiplayer": false,
+            "allow_stream": true,
+            "allow_download": true,
+            "kids": {
+                "allow_save_states": false,
+                "allow_save_delete": false,
+                "allow_settings": false,
+                "allow_favorites_edit": false
+            }
+        }),
+    );
+    assert_eq!(kids_prof.status, 201, "{}", kids_prof.body);
+    let kids_pid = kids_prof.json()["id"].as_str().expect("kids pid").to_owned();
+    let kids_key = server
+        .ask(&server.root, "POST", "/api/server/keys", &json!({ "name": "Tablet", "profile_id": kids_pid }))
+        .json()["key"]
+        .as_str()
+        .expect("kids key")
+        .to_owned();
+
+    // Settings, hotkeys, files writes blocked; savestates blocked; battery saves allowed.
+    assert_eq!(server.ask(&kids_key, "PUT", "/api/settings", &json!({ "text": "x" })).status, 403);
+    assert_eq!(server.ask(&kids_key, "PUT", "/api/hotkeys", &json!({ "text": "x" })).status, 403);
+    assert_eq!(server.ask(&kids_key, "PUT", "/api/files", &json!({ "a": "b" })).status, 403);
+    assert_eq!(
+        server.ask(&kids_key, "POST", &format!("/api/games/{nes_id}/saves?kind=state"), &json!("s")).status,
+        403
+    );
+    assert_eq!(
+        server.get(&kids_key, &format!("/api/games/{nes_id}/saves/latest?kind=state")).status,
+        403
+    );
+
+    // Co-op rooms (listed/open) blocked, while solo streaming room works with invite links disabled.
+    assert_eq!(
+        server.ask(&kids_key, "POST", "/api/rooms", &json!({ "game_id": nes_id, "listed": true })).status,
+        403
+    );
+    assert_eq!(
+        server.ask(&kids_key, "POST", "/api/rooms", &json!({ "game_id": nes_id, "open": true })).status,
+        403
+    );
+    let solo = server.ask(&kids_key, "POST", "/api/rooms", &json!({ "game_id": nes_id }));
+    assert_eq!(solo.status, 201, "{}", solo.body);
+    assert_eq!(solo.json()["links"]["disabled"], true);
+
+    // Admin enables savestates, settings, and co-op on the Kids profile -> immediately allowed!
+    let relaxed = server.ask(
+        &server.root,
+        "PATCH",
+        &format!("/api/server/profiles/{kids_pid}"),
+        &json!({
+            "allow_multiplayer": true,
+            "kids": {
+                "allow_save_states": true,
+                "allow_save_delete": false,
+                "allow_settings": true,
+                "allow_favorites_edit": false
+            }
+        }),
+    );
+    assert_eq!(relaxed.status, 200, "{}", relaxed.body);
+    assert_eq!(server.ask(&kids_key, "PUT", "/api/settings", &json!({ "text": "ok" })).status, 200);
+    assert_eq!(
+        server.ask(&kids_key, "POST", &format!("/api/games/{nes_id}/saves?kind=state"), &json!("s")).status,
+        201
+    );
+    let coop = server.ask(&kids_key, "POST", "/api/rooms", &json!({ "game_id": nes_id, "listed": true }));
+    assert_eq!(coop.status, 201, "{}", coop.body);
+}
+
+#[test]
+fn server_rescan_reports_total_added_and_removed_counts() {
+    let (server, _, _, _) = multi_system_server();
+
+    let first = server.ask(&server.root, "POST", "/api/server/rescan", &Value::Null);
+    assert_eq!(first.status, 200, "{}", first.body);
+    let f = first.json();
+    assert_eq!(f["ok"], true);
+    assert_eq!(f["total"], 3);
+    assert_eq!(f["games"], 3);
+    assert_eq!(f["added"], 0);
+    assert_eq!(f["removed"], 0);
+    assert_eq!(f["message"], "Rescan complete: 3 games (no changes)");
+
+    // Add a fourth ROM and rescan via /api/server/rescan.
+    let extra = server.home.path().join("library/nes/Mega Man 2.nes");
+    let rom: Vec<u8> = b"NES\x1a".iter().copied().chain((0..2048u32).map(|n| (n * 3) as u8)).collect();
+    std::fs::write(&extra, rom).expect("write extra rom");
+    let added = server.ask(&server.root, "POST", "/api/server/rescan", &Value::Null);
+    assert_eq!(added.status, 200, "{}", added.body);
+    let a = added.json();
+    assert_eq!(a["total"], 4);
+    assert_eq!(a["added"], 1);
+    assert_eq!(a["removed"], 0);
+    assert_eq!(a["message"], "Rescan complete: 4 games (1 added, 0 removed)");
+
+    // Remove the ROM and rescan via /api/library/rescan alias.
+    std::fs::remove_file(&extra).expect("remove extra rom");
+    let removed = server.ask(&server.root, "POST", "/api/library/rescan", &Value::Null);
+    assert_eq!(removed.status, 200, "{}", removed.body);
+    let r = removed.json();
+    assert_eq!(r["total"], 3);
+    assert_eq!(r["added"], 0);
+    assert_eq!(r["removed"], 1);
+    assert_eq!(r["message"], "Rescan complete: 3 games (0 added, 1 removed)");
+}
+
+#[test]
+fn docs_proxy_enforces_allowlist_sanitization_cache_and_stale_fallback() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock docs upstream");
+    let addr = listener.local_addr().expect("mock addr");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let stop = Arc::new(AtomicBool::new(false));
+    let offline = Arc::new(AtomicBool::new(false));
+    let version = Arc::new(AtomicUsize::new(1));
+    let hits = Arc::new(AtomicUsize::new(0));
+
+    let stop_bg = Arc::clone(&stop);
+    let offline_bg = Arc::clone(&offline);
+    let version_bg = Arc::clone(&version);
+    let hits_bg = Arc::clone(&hits);
+    let mock_thread = std::thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("");
+                    hits_bg.fetch_add(1, Ordering::Relaxed);
+                    let (status, body) = if offline_bg.load(Ordering::Relaxed) {
+                        ("503 Service Unavailable", "upstream unavailable".to_owned())
+                    } else if path == "/emuserver/main/docs/SUMMARY.md" {
+                        let v = version_bg.load(Ordering::Relaxed);
+                        ("200 OK", format!("# emuserver docs v{v}\n"))
+                    } else if path == "/frontend/main/docs/overview.md" {
+                        ("200 OK", "# Frontend Overview\n".to_owned())
+                    } else {
+                        ("404 Not Found", "missing".to_owned())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: text/markdown; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let base_url = format!("http://{addr}");
+    let home = tempfile::tempdir().expect("tempdir");
+    let server = Server::start_in_dir(home, &[("EMUSERVER_DOCS_BASE_URL", base_url)]);
+
+    // Unauthenticated request is rejected.
+    assert_eq!(server.get("", "/api/docs/emuserver/SUMMARY.md").status, 401);
+    // Disallowed repo is rejected with 404.
+    assert_eq!(server.get(&server.root, "/api/docs/not-an-emuforge-repo/SUMMARY.md").status, 404);
+    // Non-markdown and traversal paths are rejected with 400.
+    assert_eq!(server.get(&server.root, "/api/docs/emuserver/README.txt").status, 400);
+    assert_eq!(server.get(&server.root, "/api/docs/emuserver/sub/../secret.md").status, 400);
+
+    // First fetch hits upstream (miss) and caches on disk.
+    let first = server.get(&server.root, "/api/docs/emuserver/SUMMARY.md");
+    assert_eq!(first.status, 200, "{}", first.body);
+    assert_eq!(first.body, "# emuserver docs v1\n");
+    assert_eq!(first.headers.get("x-docs-cache").map(String::as_str), Some("miss"));
+    let hits_after_first = hits.load(Ordering::Relaxed);
+    assert_eq!(hits_after_first, 1);
+
+    // Bump upstream version: second fetch without refresh serves from 24h disk cache (hit).
+    version.store(2, Ordering::Relaxed);
+    let cached = server.get(&server.root, "/api/docs/emuserver/SUMMARY.md");
+    assert_eq!(cached.status, 200, "{}", cached.body);
+    assert_eq!(cached.body, "# emuserver docs v1\n");
+    assert_eq!(cached.headers.get("x-docs-cache").map(String::as_str), Some("hit"));
+    assert_eq!(hits.load(Ordering::Relaxed), hits_after_first);
+
+    // ?refresh=1 bypasses cache freshness and fetches v2 (miss).
+    let refreshed = server.get(&server.root, "/api/docs/emuserver/SUMMARY.md?refresh=1");
+    assert_eq!(refreshed.status, 200, "{}", refreshed.body);
+    assert_eq!(refreshed.body, "# emuserver docs v2\n");
+    assert_eq!(refreshed.headers.get("x-docs-cache").map(String::as_str), Some("miss"));
+
+    // Upstream 404 returns 404.
+    assert_eq!(server.get(&server.root, "/api/docs/emuserver/missing.md").status, 404);
+
+    // Upstream failure falls back to stale cache when available, or 502 when uncached.
+    offline.store(true, Ordering::Relaxed);
+    let stale = server.get(&server.root, "/api/docs/emuserver/SUMMARY.md?refresh=1");
+    assert_eq!(stale.status, 200, "{}", stale.body);
+    assert_eq!(stale.body, "# emuserver docs v2\n");
+    assert_eq!(stale.headers.get("x-docs-cache").map(String::as_str), Some("stale"));
+
+    let uncached_fail = server.get(&server.root, "/api/docs/frontend/overview.md");
+    assert_eq!(uncached_fail.status, 502, "{}", uncached_fail.body);
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = mock_thread.join();
+}

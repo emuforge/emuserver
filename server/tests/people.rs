@@ -87,11 +87,13 @@ fn routes() -> Vec<(&'static str, &'static str, May, Value)> {
         ("GET", "/api/saves/{id}/picture", Person, none()),
         ("PUT", "/api/saves/{id}/picture", Person, json!("picture")),
         ("POST", "/api/library/rescan", Admin, none()),
+        ("POST", "/api/server/rescan", Admin, none()),
         ("GET", "/api/server/info", Person, none()),
         ("GET", "/api/server/profiles", Person, none()),
         ("POST", "/api/server/profiles", Admin, json!({ "name": "Somebody" })),
         ("POST", "/api/server/profiles/switch", Admin, json!({ "id": "nobody" })),
         ("DELETE", "/api/server/profiles/{id}", Admin, none()),
+        ("DELETE", "/api/server/profiles/{id}/keys", AdminByHand, none()),
         ("PATCH", "/api/server/profiles/{id}", AdminByHand, json!({ "approve": true })),
         ("POST", "/api/server/folders", Admin, json!({ "path": "/nowhere/at/all" })),
         ("DELETE", "/api/server/folders", Admin, json!({ "path": "/nowhere/at/all" })),
@@ -134,6 +136,7 @@ fn routes() -> Vec<(&'static str, &'static str, May, Value)> {
         ("GET", "/api/hotkeys", Person, none()),
         ("PUT", "/api/hotkeys", Person, json!({ "text": "" })),
         ("GET", "/api/art/{*key}", Person, none()),
+        ("GET", "/api/docs/{repo}/{*path}", Person, none()),
     ]
 }
 
