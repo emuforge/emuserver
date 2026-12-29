@@ -511,7 +511,6 @@ pub extern "C" fn ef_set_server_info(ptr: *const u8, len: usize) {
                 let perms = k.permissions.unwrap_or_default();
                 let role = k.role.unwrap_or(perms.role);
                 let can_issue_keys = k.can_issue_keys || perms.can_issue_keys;
-                let _is_profile_key = k.is_profile_key;
                 let mut item = ServerKeyInfo::default();
                 item.id = k.id;
                 item.name = k.name;
@@ -524,6 +523,7 @@ pub extern "C" fn ef_set_server_info(ptr: *const u8, len: usize) {
                 item.state = if k.state.is_empty() { "active".into() } else { k.state };
                 item.role = role;
                 item.can_issue_keys = can_issue_keys;
+                item.is_profile_key = k.is_profile_key;
                 item.permissions = perms;
                 item
             })
