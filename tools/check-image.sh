@@ -58,11 +58,12 @@ echo "ok   it starts again with the same key"
 curl -fs -o /dev/null -H 'Content-Type: application/json' -d "{\"key\":\"$key\"}" "$http/api/auth/login" || fail "the key does not sign in"
 device=$(curl -fs -H "Authorization: Bearer $key" -H 'Content-Type: application/json' -d '{"name":"Check"}' "$http/api/server/keys")
 [[ "$device" =~ $secret ]] || fail "no key for a device"
+made_key='made the [a-z]+ key [0-9a-f]+'
 for _ in $(seq 20); do
   log=$(docker logs "$name" 2>&1)
-  [[ "$log" == *"made the key"* ]] && break
+  [[ "$log" =~ $made_key ]] && break
   sleep 0.2
 done
 [[ "$log" =~ $secret ]] && fail "a key is in the log"
-[[ "$log" == *"made the key"* ]] || fail "the log does not say that a key was made"
+[[ "$log" =~ $made_key ]] || fail "the log does not say that a key was made"
 echo "ok   no key is in the log"
