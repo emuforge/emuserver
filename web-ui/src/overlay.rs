@@ -61,7 +61,14 @@ pub fn draw_loading(
     canvas.rounded(cancel, 12.0 * u, c.raised);
     canvas.outline(cancel, 12.0 * u, (1.5 * u).max(1.0), c.high);
     let at = (cancel.x + cancel.w * 0.5, cancel.y + cancel.h * 0.5 + 5.5 * u);
-    text.draw_centred(canvas, at, "Cancel", 15.0 * u, Face::Bold, c.text);
+    text.draw_centred(
+        canvas,
+        at,
+        frontend::i18n::t("common.cancel"),
+        15.0 * u,
+        Face::Bold,
+        c.text,
+    );
 
     let pad = 28.0 * u;
     let badge_txt = format!("{}  /  {}", state.system.to_ascii_uppercase(), state.emulator_id);

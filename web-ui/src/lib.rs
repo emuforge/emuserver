@@ -348,6 +348,16 @@ pub extern "C" fn ef_init(width: u32, height: u32, scale: f32, touch: u32) {
     });
 }
 
+/// Updates the WASM frontend's host locale hint from the browser (`navigator.languages`).
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_set_locale(ptr: *const u8, len: usize) {
+    let raw = read_str(ptr, len).trim();
+    let tag = (!raw.is_empty()).then_some(raw);
+    with_state(|st| {
+        st.front.set_locale_hint(tag);
+    });
+}
+
 /// Updates viewport dimensions, scale factor, touch mode, and whether the person's system is dark.
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_resize(width: u32, height: u32, scale: f32, touch: u32, dark: u32) {
@@ -660,6 +670,7 @@ pub extern "C" fn ef_set_settings(ptr: *const u8, len: usize) {
     let parsed = Settings::parse(raw);
     with_state(|st| {
         st.front.settings = parsed.clone();
+        frontend::i18n::apply(parsed.language.as_deref());
         st.front.home.set_layout(parsed.view);
         st.front.home.set_theme_spec(parsed.theme.clone());
         st.front.home.set_provider(parsed.provider);

@@ -354,103 +354,103 @@
       <h1><img src="icons/emuserver-192.png" alt="" width="40" height="40">emuserver</h1>
       <div id="login-boot" class="login-boot" role="status" aria-live="polite">
         <div class="login-boot-spinner" aria-hidden="true"></div>
-        <div id="login-boot-stage" class="login-boot-stage">Checking session...</div>
+        <div id="login-boot-stage" class="login-boot-stage" data-i18n="login.checkingSession">Checking session...</div>
         <div class="login-progress-track"><div id="login-progress-bar" class="login-progress-bar indeterminate"></div></div>
         <div id="login-boot-detail" class="login-boot-detail"></div>
       </div>
       <p id="login-wait" class="hidden"></p>
-      <button type="button" id="oidc-signin" class="hidden">Sign in</button>
+      <button type="button" id="oidc-signin" class="hidden" data-i18n="login.signIn">Sign in</button>
       <div id="key-signin" class="hidden">
-        <p id="key-intro">Enter your server key (<code>efr_...</code>) or an access key (<code>efk_...</code> / <code>efk_...@host</code>).</p>
-        <input id="key-input" type="password" placeholder="Server key (efr_...) or access key (efk_...)" autocomplete="current-password">
-        <button type="submit" id="login-submit">Sign in</button>
+        <p id="key-intro" data-i18n="login.keyIntro">Enter your server key (efr_...) or an access key (efk_... / efk_...@host).</p>
+        <input id="key-input" type="password" data-i18n-placeholder="login.keyPlaceholder" placeholder="Server key (efr_...) or access key (efk_...)" autocomplete="current-password">
+        <button type="submit" id="login-submit" data-i18n="login.signIn">Sign in</button>
       </div>
       <div id="login-status" class="login-status hidden" role="status" aria-live="polite">
         <span class="login-spinner" aria-hidden="true"></span>
-        <span id="login-status-text">Signing in...</span>
+        <span id="login-status-text" data-i18n="login.signingIn">Signing in...</span>
       </div>
-      <button type="button" id="login-again" class="quiet hidden">Sign out</button>
+      <button type="button" id="login-again" class="quiet hidden" data-i18n="login.signOut">Sign out</button>
       <div id="login-error"></div>
     </form>
   </div>
 
   <div id="ended-overlay" class="hidden" role="alertdialog" aria-modal="true" aria-labelledby="ended-title" aria-describedby="ended-reason">
     <div class="login-card">
-      <h1 id="ended-title"><img src="icons/emuserver-192.png" alt="" width="40" height="40">This session has ended</h1>
+      <h1 id="ended-title"><img src="icons/emuserver-192.png" alt="" width="40" height="40"><span data-i18n="ended.title">This session has ended</span></h1>
       <p id="ended-reason"></p>
-      <p>A co-op link lets you into its session and nothing else on this server. If you have an account here, sign in.</p>
-      <button type="button" id="ended-signin">Sign in</button>
-      <button type="button" id="ended-close" class="quiet">Close</button>
+      <p data-i18n="ended.hint">A co-op link lets you into its session and nothing else on this server. If you have an account here, sign in.</p>
+      <button type="button" id="ended-signin" data-i18n="login.signIn">Sign in</button>
+      <button type="button" id="ended-close" class="quiet" data-i18n="ended.close">Close</button>
     </div>
   </div>
 
   <div id="prompt-overlay" class="hidden" style="position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:rgba(8,11,17,0.72);z-index:60;">
     <form class="login-card" id="prompt-form">
-      <h1 id="prompt-title" style="font-size:19px;">Input</h1>
+      <h1 id="prompt-title" style="font-size:19px;" data-i18n="prompt.title">Input</h1>
       <p id="prompt-label" style="margin-bottom:14px;"></p>
       <input id="prompt-input" type="text" autocomplete="off">
       <div style="display:flex;gap:10px;margin-top:14px;">
-        <button type="button" id="prompt-cancel" style="margin-top:0;background:#202736;color:#d6deeb;">Cancel</button>
-        <button type="submit" id="prompt-ok" style="margin-top:0;">OK</button>
+        <button type="button" id="prompt-cancel" style="margin-top:0;background:#202736;color:#d6deeb;" data-i18n="prompt.cancel">Cancel</button>
+        <button type="submit" id="prompt-ok" style="margin-top:0;" data-i18n="prompt.ok">OK</button>
       </div>
     </form>
   </div>
 
   <div id="key-modal-overlay" class="hidden" style="position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:rgba(8,11,17,0.78);z-index:62;">
     <form class="login-card key-modal-card" id="key-modal-form" style="width:min(480px,94vw);max-height:90vh;overflow-y:auto;">
-      <h1 style="font-size:19px;">Create App Key</h1>
-      <p style="margin-bottom:14px;">Configure permissions for a scoped app or web key under your signed-in profile (shown once).</p>
+      <h1 style="font-size:19px;" data-i18n="keyModal.title">Create App Key</h1>
+      <p style="margin-bottom:14px;" data-i18n="keyModal.intro">Configure permissions for a scoped app or web key under your signed-in profile (shown once).</p>
       <div class="key-modal-grid">
         <div>
-          <label for="km-name">Key label</label>
-          <input id="km-name" type="text" placeholder="Steam Deck / Living Room TV" autocomplete="off">
+          <label for="km-name" data-i18n="keyModal.label">Key label</label>
+          <input id="km-name" type="text" data-i18n-placeholder="keyModal.labelPlaceholder" placeholder="Steam Deck / Living Room TV" autocomplete="off">
         </div>
         <div class="key-modal-row">
           <div>
-            <label for="km-role">Role</label>
+            <label for="km-role" data-i18n="keyModal.role">Role</label>
             <select id="km-role">
-              <option value="user">User</option>
-              <option value="kids">Kids</option>
-              <option value="admin">Admin</option>
+              <option value="user" data-i18n="keyModal.roleUser">User</option>
+              <option value="kids" data-i18n="keyModal.roleKids">Kids</option>
+              <option value="admin" data-i18n="keyModal.roleAdmin">Admin</option>
             </select>
           </div>
           <div>
-            <label for="km-client">Client target</label>
+            <label for="km-client" data-i18n="keyModal.clientTarget">Client target</label>
             <select id="km-client">
-              <option value="any">App and Web</option>
-              <option value="app">App only</option>
-              <option value="web">Web only</option>
+              <option value="any" data-i18n="keyModal.clientAny">App and Web</option>
+              <option value="app" data-i18n="keyModal.clientApp">App only</option>
+              <option value="web" data-i18n="keyModal.clientWeb">Web only</option>
             </select>
           </div>
         </div>
         <div class="key-modal-checks">
-          <label><input id="km-stream" type="checkbox" checked> Allow streaming</label>
-          <label><input id="km-download" type="checkbox" checked> Allow library downloads</label>
-          <label><input id="km-multiplayer" type="checkbox" checked> Co-op / Multiplayer</label>
-          <label><input id="km-save-sync" type="checkbox" checked> Save sync</label>
-          <label><input id="km-can-issue" type="checkbox"> Can create own keys</label>
+          <label><input id="km-stream" type="checkbox" checked> <span data-i18n="keyModal.allowStream">Allow streaming</span></label>
+          <label><input id="km-download" type="checkbox" checked> <span data-i18n="keyModal.allowDownload">Allow library downloads</span></label>
+          <label><input id="km-multiplayer" type="checkbox" checked> <span data-i18n="keyModal.allowMultiplayer">Co-op / Multiplayer</span></label>
+          <label><input id="km-save-sync" type="checkbox" checked> <span data-i18n="keyModal.allowSaveSync">Save sync</span></label>
+          <label><input id="km-can-issue" type="checkbox"> <span data-i18n="keyModal.canIssue">Can create own keys</span></label>
         </div>
         <div>
-          <label for="km-systems">Allowed systems (comma-separated folder IDs, blank = all)</label>
+          <label for="km-systems" data-i18n="keyModal.allowedSystems">Allowed systems (comma-separated folder IDs, blank = all)</label>
           <input id="km-systems" type="text" placeholder="nes, snes, gba" autocomplete="off">
         </div>
         <div id="km-kids-box" class="hidden key-modal-grid">
-          <label style="margin-bottom:0;">Kids capabilities</label>
+          <label style="margin-bottom:0;" data-i18n="keyModal.kidsCaps">Kids capabilities</label>
           <div class="key-modal-checks">
-            <label><input id="km-kids-states" type="checkbox" checked> Save states</label>
-            <label><input id="km-kids-delete" type="checkbox"> Save delete</label>
-            <label><input id="km-kids-favs" type="checkbox"> Edit kids list</label>
-            <label><input id="km-kids-settings" type="checkbox"> Settings</label>
+            <label><input id="km-kids-states" type="checkbox" checked> <span data-i18n="keyModal.kidsStates">Save states</span></label>
+            <label><input id="km-kids-delete" type="checkbox"> <span data-i18n="keyModal.kidsDelete">Save delete</span></label>
+            <label><input id="km-kids-favs" type="checkbox"> <span data-i18n="keyModal.kidsFavs">Edit kids list</span></label>
+            <label><input id="km-kids-settings" type="checkbox"> <span data-i18n="keyModal.kidsSettings">Settings</span></label>
           </div>
         </div>
         <div>
-          <label for="km-expires">Expiry in days (optional, blank = never)</label>
-          <input id="km-expires" type="number" min="1" placeholder="e.g. 30" autocomplete="off">
+          <label for="km-expires" data-i18n="keyModal.expiry">Expiry in days (optional, blank = never)</label>
+          <input id="km-expires" type="number" min="1" data-i18n-placeholder="keyModal.expiryPlaceholder" placeholder="e.g. 30" autocomplete="off">
         </div>
       </div>
       <div style="display:flex;gap:10px;margin-top:16px;">
-        <button type="button" id="km-cancel" class="quiet" style="margin-top:0;">Cancel</button>
-        <button type="submit" id="km-create" style="margin-top:0;">Create Key</button>
+        <button type="button" id="km-cancel" class="quiet" style="margin-top:0;" data-i18n="keyModal.cancel">Cancel</button>
+        <button type="submit" id="km-create" style="margin-top:0;" data-i18n="keyModal.create">Create Key</button>
       </div>
     </form>
   </div>

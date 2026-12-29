@@ -20,6 +20,14 @@ import {
 import { StreamWorker } from "./stream-client.js";
 import { MangoHud } from "./mango-hud.js";
 import { RoomMedia, RoomSocket } from "./room-media.js";
+import {
+  t,
+  applyDom,
+  browserLocaleHint,
+  syncLocaleFromSettingsText,
+} from "./i18n.js";
+
+applyDom();
 
 const mangoHud = new MangoHud(document.getElementById("mango-hud"));
 
@@ -80,7 +88,7 @@ function showBootProgress(stage, percent = null, detail = "") {
   }
 }
 
-function setLoginBusy(busy, text = "Signing in...") {
+function setLoginBusy(busy, text = t("login.signingIn")) {
   if (busy) {
     showBootProgress(text, null, "");
   } else {
@@ -354,7 +362,7 @@ addEventListener("error", () => {
   toldPanic = true;
   const why = decoder.decode(new Uint8Array(uiMemory.buffer, ui.ef_panic_ptr(), length).slice());
   console.error("[emuserver] the page stopped:", why);
-  toast("This page stopped. Reload it, please.");
+  toast(t("toast.pageStopped"));
 });
 
 function readOutBytes(len) {
@@ -487,7 +495,7 @@ function lockOut(reason) {
   lockedOut = true;
   linkedRoom = null;
   stopRoomMedia();
-  endedReason.textContent = reason || "You left the co-op session.";
+  endedReason.textContent = reason || t("ended.defaultReason");
   const others = ["cpu-canvas", "bar-canvas", "picker-canvas", "mango-hud"].map((id) => document.getElementById(id));
   for (const el of [feCanvas, gameCanvas, touchCanvas, ...others]) el?.classList.add("hidden");
   loginOverlay.classList.add("hidden");
@@ -503,7 +511,7 @@ endedClose.addEventListener("click", () => {
   window.close();
   // A tab that a script did not open stays open.
   setTimeout(() => {
-    endedClose.textContent = "You can close this tab now";
+    endedClose.textContent = t("ended.canCloseTab");
     endedClose.disabled = true;
   }, 200);
 });
@@ -994,7 +1002,7 @@ function tellRescanStatus(data) {
 
 async function runServerRescan() {
   tellRescanStatus({ status: "scanning", message: "Rescanning server folders..." });
-  toast("Rescanning server folders...");
+  toast(t("toast.rescanning"));
   try {
     const res = await apiJson("api/server/rescan", { method: "POST" });
     tellRescanStatus({
@@ -1093,7 +1101,7 @@ async function dispatchFrontAction(raw) {
       }),
     });
     await refreshServerInfo();
-    toast("Added to kids");
+    toast(t("toast.addedKids"));
   } else if (msg.action === "server_kids_remove_game") {
     await apiJson("api/kids/games", {
       method: "DELETE",
@@ -1105,7 +1113,7 @@ async function dispatchFrontAction(raw) {
       }),
     });
     await refreshServerInfo();
-    toast("Removed from kids");
+    toast(t("toast.removedKids"));
   } else if (msg.action === "server_dismiss_key") {
     lastCreatedKey = null;
     lastCreatedQr = null;
@@ -1118,21 +1126,21 @@ async function dispatchFrontAction(raw) {
   } else if (msg.action === "server_clear_cache") {
     await clearAllCaches();
     await refreshServerInfo();
-    toast("Cleared local browser cache");
+    toast(t("toast.clearedCache"));
   } else if (msg.action === "cancel_loading") {
     if (activeGame && isLoading) exitGame();
   } else if (msg.action === "server_save_qr") {
     const asked = writeUtf8(JSON.stringify(msg));
     const length = ui.ef_qr_png(asked.ptr, asked.len);
     asked.free();
-    if (!length) return toast("There is no picture of it");
+    if (!length) return toast(t("toast.noPicture"));
     const name = (msg.name || "key").replace(/[^\p{L}\p{N} _-]/gu, "").trim() || "key";
     const link = document.createElement("a");
     link.href = URL.createObjectURL(new Blob([readOutBytes(length).slice()], { type: "image/png" }));
     link.download = `emuforge ${name}.png`;
     link.click();
     setTimeout(() => URL.revokeObjectURL(link.href), 60000);
-    toast("Whoever has this picture can sign in with it");
+    toast(t("toast.qrWarning"));
   } else if (msg.action === "server_core_channel") {
     await apiJson(`api/cores/${encodeURIComponent(msg.id)}/channel`, {
       method: "PUT",
@@ -1174,7 +1182,7 @@ async function dispatchFrontAction(raw) {
         path: docPath,
         is_summary: isSummary,
         ok: false,
-        error: err?.message || "Failed to load documentation",
+        error: err?.message || t("toast.docsFailed"),
         cache: "",
       };
     }
@@ -1186,7 +1194,7 @@ async function dispatchFrontAction(raw) {
     }
   } else if (msg.action === "server_copy") {
     if (msg.text && navigator.clipboard) {
-      navigator.clipboard.writeText(msg.text).then(() => toast(msg.message || "Copied to clipboard")).catch(() => {});
+      navigator.clipboard.writeText(msg.text).then(() => toast(msg.message || t("toast.copied"))).catch(() => {});
     }
   } else if (msg.action === "server_create_profile") {
     const { action: _action, ...payload } = msg;
@@ -1206,7 +1214,7 @@ async function dispatchFrontAction(raw) {
       if (navigator.clipboard) navigator.clipboard.writeText(lastCreatedQr).catch(() => {});
     }
     await refreshServerInfo();
-    toast("Profile created and login key generated");
+    toast(t("toast.profileCreated"));
   } else if (msg.action === "server_regenerate_profile_key") {
     const res = await apiJson(`api/server/profiles/${encodeURIComponent(msg.id)}/regenerate-key`, {
       method: "POST",
@@ -1220,13 +1228,13 @@ async function dispatchFrontAction(raw) {
       if (navigator.clipboard) navigator.clipboard.writeText(lastCreatedQr).catch(() => {});
     }
     await refreshServerInfo();
-    toast("Profile login key regenerated");
+    toast(t("toast.keyRegenerated"));
   } else if (msg.action === "server_revoke_profile_keys") {
     const res = await apiJson(`api/server/profiles/${encodeURIComponent(msg.id)}/keys`, {
       method: "DELETE",
     });
     await refreshServerInfo();
-    toast(`Revoked ${res.revoked ?? 0} key(s)`);
+    toast(t("toast.keysRevoked", { count: res.revoked ?? 0 }));
   } else if (msg.action === "server_delete_profile") {
     await apiJson(`api/server/profiles/${encodeURIComponent(msg.id)}`, { method: "DELETE" });
     await refreshServerInfo();
@@ -1263,7 +1271,7 @@ async function dispatchFrontAction(raw) {
     await apiJson(`api/server/keys/${encodeURIComponent(msg.id)}`, { method: "DELETE" });
     await refreshServerInfo();
   } else if (msg.action === "server_refresh_signin") {
-    await refreshSignin().catch(() => toast("Sign in with the server key or your account to see this"));
+    await refreshSignin().catch(() => toast(t("toast.signInRequired")));
   } else if (msg.action === "server_edit_signin") {
     const setting = (await refreshSignin()).settings[msg.key];
     if (!setting) return;
@@ -1300,7 +1308,7 @@ async function dispatchFrontAction(raw) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
       });
-      toast("Profile updated");
+      toast(t("toast.profileUpdated"));
     }
     await refreshServerInfo();
   } else if (msg.action === "server_signout") {
@@ -1517,7 +1525,7 @@ async function saveStreamSlot(slot) {
   }
   await refreshSlots();
   if (isPaused) menuTold(`Saved slot ${slot}`);
-  else toast(`Saved slot ${slot}`);
+  else toast(t("toast.savedSlot", { slot }));
 }
 
 async function loadStreamSlot(slot) {
@@ -1537,7 +1545,7 @@ async function loadStreamSlot(slot) {
     throw new Error(err.error || `Load state failed (${res.status})`);
   }
   if (isPaused) menuTold(`Loaded slot ${slot}`);
-  else toast(`Loaded slot ${slot}`);
+  else toast(t("toast.loadedSlot", { slot }));
 }
 
 async function loadSlot(slot) {
@@ -1719,13 +1727,14 @@ async function insertDisc(gameId, before) {
   ui.ef_played(id.ptr, id.len);
   id.free();
   fetch(`api/plays/${encodeURIComponent(gameId)}`, { method: "POST", credentials: "same-origin" }).catch(() => {});
-  toast(`${name} is in the drive`);
+  toast(t("toast.discLoaded", { name }));
 }
 
 async function syncDirtyState() {
   const sLen = ui.ef_take_settings();
   if (sLen > 0) {
     const text = decoder.decode(readOutBytes(sLen));
+    syncLocaleFromSettingsText(text);
     clearTimeout(settingsSaveTimer);
     settingsSaveTimer = setTimeout(() => {
       fetch("api/settings", {
@@ -1784,7 +1793,7 @@ function keepFiles(changed) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(files),
     }).catch(() => null);
-    if (!res?.ok) toast("Your settings were not kept on the server");
+    if (!res?.ok) toast(t("toast.settingsNotSaved"));
   }, 250);
 }
 
@@ -1959,12 +1968,12 @@ async function executeHotkey(action) {
       break;
     case "screenshot":
       takeScreenshot();
-      toast("Screenshot saved");
+      toast(t("toast.screenshotSaved"));
       break;
     case "fast_forward_toggle":
       fastForward = !fastForward;
       syncFastForward();
-      toast(fastForward ? "Fast forward: ON" : "Fast forward: OFF");
+      toast(fastForward ? t("toast.fastForwardOn") : t("toast.fastForwardOff"));
       break;
     case "fullscreen":
       applyAppSetting("fullscreen", !document.fullscreenElement);
@@ -1983,7 +1992,7 @@ async function executeHotkey(action) {
           mangoHud.setMode(next);
           worker?.setStatsActive?.(next !== "Off");
           syncDirtyState();
-          toast(`Stats overlay: ${next}`);
+          toast(t("toast.statsOverlay", { mode: next }));
         }
       }
       break;
@@ -2899,7 +2908,7 @@ async function initAudio(sampleRate) {
     if (audioCtx.state === "suspended") await audioCtx.resume();
   } catch (e) {
     console.warn("there is no sound:", e);
-    toast("There is no sound in this browser");
+    toast(t("toast.noSound"));
   }
 }
 
@@ -2962,7 +2971,7 @@ async function uploadSave(gameId, kind, bytes, note = "auto") {
       else if (note !== "auto") toast(msg);
     }
   } catch (e) {
-    toast(`Save failed: ${e.message}`);
+    toast(t("toast.saveFailed", { error: e.message }));
   }
 }
 
@@ -3292,7 +3301,7 @@ function roomHeard(room, text) {
     openRoomGame(room, msg.room.game);
   } else if (msg.type === "state") {
     const game = msg.room.game;
-    if (msg.room.changing && !room.changing) toast("Starting the next game...");
+    if (msg.room.changing && !room.changing) toast(t("toast.startingNextGame"));
     room.changing = Boolean(msg.room.changing);
     if (game.generation !== room.generation) {
       room.generation = game.generation;
@@ -3306,7 +3315,7 @@ function roomHeard(room, text) {
     room.ws.close();
     if (!room.ticket && signedIn) {
       exitGame("");
-      toast(msg.reason || "Request denied");
+      toast(msg.reason || t("toast.requestDenied"));
     } else if (activeGame || !signedIn) {
       exitGame(msg.reason);
     }
@@ -3653,9 +3662,22 @@ async function bringPersonsFiles() {
   };
   // The files come first: the shortcuts are written into them.
   if (files) give(JSON.stringify(files), ui.ef_set_files);
-  if (settings?.text) give(settings.text, ui.ef_set_settings);
+  if (settings?.text) {
+    give(settings.text, ui.ef_set_settings);
+    syncLocaleFromSettingsText(settings.text);
+  }
   if (hotkeys?.text) give(hotkeys.text, ui.ef_set_hotkeys);
 }
+
+function syncBrowserLocale() {
+  applyDom();
+  if (!ui || typeof ui.ef_set_locale !== "function") return;
+  const bytes = writeUtf8(browserLocaleHint());
+  ui.ef_set_locale(bytes.ptr, bytes.len);
+  bytes.free();
+  requestDraw();
+}
+window.addEventListener("languagechange", syncBrowserLocale);
 
 // A room's link (`#room=<id>&invite=<token>`) that the page was opened with, for after it starts.
 let linkedRoom = null;
@@ -3663,12 +3685,12 @@ let linkedRoom = null;
 let signedIn = false;
 
 async function fetchWasmWithProgress(url) {
-  showBootProgress("Downloading interface (0%)...", 0, "Connecting...");
+  showBootProgress(t("boot.downloadingPct", { pct: 0 }), 0, t("boot.connecting"));
   const res = await fetch(url, { credentials: "same-origin" });
   if (!res.ok) throw new Error(`Failed to load ${url} (HTTP ${res.status})`);
   const total = Number(res.headers.get("content-length")) || 0;
   if (!res.body || typeof res.body.getReader !== "function") {
-    showBootProgress("Downloading interface...", null, total ? fmtBytes(total) : "");
+    showBootProgress(t("boot.downloading"), null, total ? fmtBytes(total) : "");
     return new Uint8Array(await res.arrayBuffer());
   }
   const reader = res.body.getReader();
@@ -3683,12 +3705,12 @@ async function fetchWasmWithProgress(url) {
       if (total > 0) {
         const pct = Math.min(100, Math.round((received / total) * 100));
         showBootProgress(
-          `Downloading interface (${pct}%)...`,
+          t("boot.downloadingPct", { pct }),
           pct,
           `${fmtBytes(received)} / ${fmtBytes(total)}`,
         );
       } else {
-        showBootProgress("Downloading interface...", null, fmtBytes(received));
+        showBootProgress(t("boot.downloading"), null, fmtBytes(received));
       }
     }
   }
@@ -3711,7 +3733,7 @@ async function bootFrontend(guest = false) {
       window.location.replace(window.location.pathname);
       return;
     }
-    showBootProgress("Syncing library...", null, "Refreshing games and permissions");
+    showBootProgress(t("boot.syncingLibrary"), null, t("boot.refreshingGames"));
     await refreshLibrary();
     connectEvents();
     hideLogin();
@@ -3720,17 +3742,18 @@ async function bootFrontend(guest = false) {
   started = true;
   try {
     const wasmBytes = await fetchWasmWithProgress("emuserver_web.wasm");
-    showBootProgress("Compiling interface...", null, "Preparing WebAssembly module");
+    showBootProgress(t("boot.compiling"), null, t("boot.preparingWasm"));
     await nextPaint();
     const { instance } = await WebAssembly.instantiate(wasmBytes, {});
     ui = instance.exports;
     uiMemory = ui.memory;
 
-    showBootProgress("Initializing graphics...", null, "Setting up canvas and shaders");
+    showBootProgress(t("boot.initGraphics"), null, t("boot.setupCanvas"));
     await nextPaint();
     syncClock();
     const { w, h, dpr, touch } = viewport();
     ui.ef_init(w, h, dpr, touch ? 1 : 0);
+    syncBrowserLocale();
     probeDecodes();
     const gpu = chooseDrawing();
     resizeCanvas();
@@ -3744,9 +3767,9 @@ async function bootFrontend(guest = false) {
     attachInputListeners();
     signedIn = !guest;
     if (!guest) {
-      showBootProgress("Loading profile files...", null, "Restoring settings and controls");
+      showBootProgress(t("boot.loadingProfile"), null, t("boot.restoringSettings"));
       await bringPersonsFiles();
-      showBootProgress("Syncing library...", null, "Loading games, cores, and permissions");
+      showBootProgress(t("boot.syncingLibrary"), null, t("boot.loadingGames"));
       await refreshLibrary();
       connectEvents();
     }
@@ -3769,10 +3792,10 @@ loginForm.addEventListener("submit", async (e) => {
   loginError.textContent = "";
   const entered = keyInput.value.trim();
   if (!entered) {
-    loginError.textContent = "Enter a server key or access key.";
+    loginError.textContent = t("login.enterKeyError");
     return;
   }
-  showBootProgress("Verifying server key...", null, "Authenticating with server");
+  showBootProgress(t("login.verifyingServerKey"), null, t("login.authenticatingServer"));
   try {
     const res = await fetch("api/auth/login", {
       method: "POST",
@@ -3846,7 +3869,7 @@ window.__emuserver = {
       rootAsked = true;
       history.replaceState(null, "", window.location.pathname + window.location.search);
     }
-    showBootProgress("Checking session...", null, "");
+    showBootProgress(t("login.checkingSession"), null, "");
     await loadSigninConfig();
     // Support QR auto-sign-in via URL fragment (#key=efk_...) without sending the secret in HTTP logs.
     if (window.location.hash && window.location.hash.includes("key=")) {
@@ -3854,7 +3877,7 @@ window.__emuserver = {
       if (m) {
         const key = decodeURIComponent(m[1]).trim();
         history.replaceState(null, "", window.location.pathname + window.location.search);
-        showBootProgress("Verifying access key...", null, "Authenticating pairing link");
+        showBootProgress(t("login.verifyingAccessKey"), null, t("login.authenticatingPairing"));
         const loginRes = await fetch("api/auth/login", {
           method: "POST",
           credentials: "same-origin",
@@ -3867,7 +3890,7 @@ window.__emuserver = {
         }
         const said = await loginRes.json().catch(() => ({}));
         showLogin();
-        loginError.textContent = said.message || said.error || "Access key is invalid or expired.";
+        loginError.textContent = said.message || said.error || t("login.invalidKeyError");
         return;
       }
     }

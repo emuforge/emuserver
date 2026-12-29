@@ -45,6 +45,7 @@ Browsers want HTTPS, or this computer, for gamepads, for clipboards and for soun
 
 ```sh
 cargo test -p emuserver                       # the server over HTTP and HTTPS, and the app's screens against it
+node tools/check-i18n.mjs                     # verify 16-locale key and placeholder parity for web chrome
 python3 tools/browser-check.py --roms FOLDER  # the page in Chromium (needs Playwright for Python)
 python3 tools/signin-check.py                 # signing in on the page, with a made-up provider
 ```
