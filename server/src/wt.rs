@@ -800,9 +800,6 @@ async fn run_session_bridge(
                             match ctrl_reader.message() {
                                 Ok(Some(Framed { kind, mark, data })) => {
                                     // Client reports how many bulk frames it already delivered.
-                                    while kept.front().is_some_and(|f| f.number.wrapping_sub(mark) as i32 >= 0 && f.number != mark) {
-                                        break;
-                                    }
                                     kept.retain(|f| (f.number.wrapping_sub(mark) as i32) >= 0);
 
                                     match kind {
