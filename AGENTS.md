@@ -25,3 +25,13 @@ before changing web chrome, WASM bindings, or server endpoints.
   cargo check -p emuserver-web --target wasm32-unknown-unknown
   cargo test -p emuserver
   ```
+
+## Sibling repository pins (`deps.txt`)
+
+- Locally `emuserver` builds against the sibling `../forge` and `../frontend`
+  checkouts, while CI runs `tools/deps.sh` and checks out the exact commits
+  pinned in `deps.txt`.
+- Whenever an `emuserver` change relies on new commits in `../forge` or
+  `../frontend` (or ships updated frontend WASM UI), push those sibling repos
+  first and run `tools/deps.sh --update` so `deps.txt` pins the new commits in
+  the same `emuserver` commit before pushing.
