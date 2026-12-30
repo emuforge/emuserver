@@ -177,7 +177,9 @@ impl SessionSaves {
             let mut last_sha = None;
             let mut last_meta = None;
             if let Some(bytes) = card.initial.as_deref().filter(|b| !b.is_empty()) {
-                let path = session_dir.join("cards").join(format!("port{}.sav", card.slot));
+                let path = session_dir
+                    .join("cards")
+                    .join(format!("port{}.sav", card.slot));
                 if let Some(parent) = path.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
@@ -203,7 +205,10 @@ impl SessionSaves {
                         last_sha = Some(sha256_hex(bytes));
                     }
                 }
-                FilesTrack { kind: FilesKind::XboxTitle(title_id.clone()), last_sha }
+                FilesTrack {
+                    kind: FilesKind::XboxTitle(title_id.clone()),
+                    last_sha,
+                }
             }
             StagedFiles::Directory { subdir, initial } => {
                 let mut last_sha = None;
@@ -213,7 +218,10 @@ impl SessionSaves {
                         last_sha = Some(sha256_hex(bytes));
                     }
                 }
-                FilesTrack { kind: FilesKind::Directory(subdir.clone()), last_sha }
+                FilesTrack {
+                    kind: FilesKind::Directory(subdir.clone()),
+                    last_sha,
+                }
             }
         });
 
@@ -256,7 +264,10 @@ impl SessionSaves {
         }
 
         for card in &mut self.cards {
-            let path = self.session_dir.join("cards").join(format!("port{}.sav", card.slot));
+            let path = self
+                .session_dir
+                .join("cards")
+                .join(format!("port{}.sav", card.slot));
             let meta = file_meta(&path);
             let Some(meta) = meta else { continue };
             if !force_check && card.last_meta == Some(meta) {
@@ -419,7 +430,10 @@ impl Streams {
                 return Err((404, "stream session not found".into()));
             };
             if entry.summary.host_profile_id != profile_id && !is_admin {
-                return Err((403, "only the session host can change multiplayer visibility".into()));
+                return Err((
+                    403,
+                    "only the session host can change multiplayer visibility".into(),
+                ));
             }
             entry.summary.multiplayer = multiplayer;
             entry.summary.clone()
@@ -445,8 +459,7 @@ impl Streams {
         let play_session = format!("stream-{id}");
         let socket_path = self.run_dir.join(format!("stream-{id}.sock"));
         let session_dir = self.run_dir.join(format!("session-{id}"));
-        std::fs::create_dir_all(&session_dir)
-            .map_err(|e| format!("create session dir: {e}"))?;
+        std::fs::create_dir_all(&session_dir).map_err(|e| format!("create session dir: {e}"))?;
 
         // Persist core shader/JIT/program caches (such as n64emu's `shaders/` and `hot/`, and
         // nx2emu's `programs/`) across ephemeral streaming sessions so games do not recompile
@@ -488,7 +501,8 @@ impl Streams {
         let ss_bool = |k: &str| {
             ss.get(k).and_then(|v| {
                 v.as_bool().or_else(|| {
-                    v.as_str().map(|s| matches!(s.trim(), "1" | "on" | "On" | "true" | "True"))
+                    v.as_str()
+                        .map(|s| matches!(s.trim(), "1" | "on" | "On" | "true" | "True"))
                 })
             })
         };
@@ -528,7 +542,11 @@ impl Streams {
             cmd.arg("--encoder").arg(mapped);
         }
         if let Some(rc) = ss_str("stream_rate_control") {
-            let mapped = if rc.eq_ignore_ascii_case("crf") { "crf" } else { "cbr" };
+            let mapped = if rc.eq_ignore_ascii_case("crf") {
+                "crf"
+            } else {
+                "cbr"
+            };
             cmd.arg("--rate-control").arg(mapped);
         }
         if let Some(raw) = ss_str("stream_bitrate") {
@@ -537,10 +555,10 @@ impl Streams {
                 None => cmd.arg("--bitrate").arg("auto"),
             };
         }
-        if let Some(crf) = ss
-            .get("stream_crf")
-            .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
-        {
+        if let Some(crf) = ss.get("stream_crf").and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+        }) {
             cmd.arg("--crf").arg(crf.clamp(10, 51).to_string());
         }
         if ss_bool("stream_fullcolor") == Some(true) {
@@ -553,7 +571,8 @@ impl Streams {
             cmd.arg("--turbo");
         }
         if let Some(mt) = ss_bool("stream_cpu_threads") {
-            cmd.arg("--cpu-threads").arg(if mt { "true" } else { "false" });
+            cmd.arg("--cpu-threads")
+                .arg(if mt { "true" } else { "false" });
         }
         if let Some(scale) = ss_str("stream_scale") {
             cmd.arg("--stream-scale").arg(scale);
@@ -762,7 +781,10 @@ impl Streams {
         let parsed: Value = serde_json::from_slice(&resp_body).unwrap_or_default();
         if parsed["ok"] != true {
             let _ = std::fs::remove_file(&tmp_path);
-            let err = parsed["error"].as_str().unwrap_or("failed to save state").to_owned();
+            let err = parsed["error"]
+                .as_str()
+                .unwrap_or("failed to save state")
+                .to_owned();
             return Err((500, err));
         }
         let bytes = std::fs::read(&tmp_path).map_err(|e| (500, format!("read state file: {e}")))?;
@@ -800,7 +822,10 @@ impl Streams {
         }
         let parsed: Value = serde_json::from_slice(&resp_body).unwrap_or_default();
         if parsed["ok"] != true {
-            let err = parsed["error"].as_str().unwrap_or("failed to load state").to_owned();
+            let err = parsed["error"]
+                .as_str()
+                .unwrap_or("failed to load state")
+                .to_owned();
             return Err((500, err));
         }
         Ok(parsed["loaded"].as_bool().unwrap_or(true))
@@ -826,8 +851,12 @@ impl Streams {
 
     /// Stops every session that a profile started.
     pub fn stop_of(&self, profile_id: &str) {
-        let theirs: Vec<String> =
-            self.lock().values().filter(|e| e.summary.host_profile_id == profile_id).map(|e| e.summary.id.clone()).collect();
+        let theirs: Vec<String> = self
+            .lock()
+            .values()
+            .filter(|e| e.summary.host_profile_id == profile_id)
+            .map(|e| e.summary.id.clone())
+            .collect();
         for id in theirs {
             let _ = self.stop(&id, profile_id, false);
         }
@@ -1050,8 +1079,11 @@ async fn unix_http_send(
         .await
         .map_err(|e| format!("connect {}: {e}", sock_path.display()))?;
     let payload = json_body.unwrap_or(&[]);
-    let content_type =
-        if json_body.is_some() { "Content-Type: application/json\r\n" } else { "" };
+    let content_type = if json_body.is_some() {
+        "Content-Type: application/json\r\n"
+    } else {
+        ""
+    };
     let req = format!(
         "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{content_type}Content-Length: {}\r\n\r\n",
         payload.len()
@@ -1088,11 +1120,19 @@ async fn unix_http_send(
 /// session and may change it for all, so what gets there is only what a player's own client says:
 /// that it is there, what it got, and what it is missing. The stream's settings go through the game's
 /// socket, which knows who may change them.
-fn of_a_player(message: &str) -> bool {
+pub(crate) fn of_a_player(message: &str) -> bool {
     let word = message.split([',', ' ']).next().unwrap_or("");
     matches!(
         word,
-        "_pad" | "_frag" | "START_VIDEO" | "START_AUDIO" | "LOST_FRAME" | "REQUEST_KEYFRAME" | "CLIENT_FRAME_ACK"
+        "_ping"
+            | "_pong"
+            | "_pad"
+            | "_frag"
+            | "START_VIDEO"
+            | "START_AUDIO"
+            | "LOST_FRAME"
+            | "REQUEST_KEYFRAME"
+            | "CLIENT_FRAME_ACK"
     ) && message.len() <= 200
 }
 
@@ -1108,14 +1148,16 @@ pub async fn proxy_unix_ws(
         return;
     };
     let url = format!("ws://localhost{upstream_path}");
-    let mut req = match tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(url) {
-        Ok(r) => r,
-        Err(_) => return,
-    };
+    let mut req =
+        match tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(url) {
+            Ok(r) => r,
+            Err(_) => return,
+        };
     if let Some(proto) = protocol
         && let Ok(val) = http::HeaderValue::from_str(&proto)
     {
-        req.headers_mut().insert(http::header::SEC_WEBSOCKET_PROTOCOL, val);
+        req.headers_mut()
+            .insert(http::header::SEC_WEBSOCKET_PROTOCOL, val);
     }
     let Ok((upstream_ws, _)) = tokio_tungstenite::client_async(req, unix).await else {
         return;
@@ -1189,7 +1231,10 @@ impl RateLimiter {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if map.len() >= 4096 && !map.contains_key(key) {
-            map.retain(|_, hits| hits.back().is_some_and(|t| now.duration_since(*t) <= window));
+            map.retain(|_, hits| {
+                hits.back()
+                    .is_some_and(|t| now.duration_since(*t) <= window)
+            });
         }
         let queue = map.entry(key.to_owned()).or_default();
         while queue
@@ -1213,7 +1258,9 @@ fn pack_title_folders(root: &Path, title_id: &str) -> io::Result<Option<Vec<u8>>
     let mut files = Vec::new();
     for part in ["UDATA", "TDATA"] {
         let part_dir = root.join(part);
-        let Ok(entries) = std::fs::read_dir(&part_dir) else { continue };
+        let Ok(entries) = std::fs::read_dir(&part_dir) else {
+            continue;
+        };
         for entry in entries.flatten() {
             let name = entry.file_name();
             if name.to_string_lossy().eq_ignore_ascii_case(title_id)
@@ -1297,7 +1344,10 @@ fn unpack_dir_files(root: &Path, bytes: &[u8]) -> io::Result<()> {
         }
         std::fs::write(&dest, data)?;
         let when = UNIX_EPOCH + Duration::from_secs(at.max(0) as u64);
-        let _ = std::fs::File::options().write(true).open(&dest).and_then(|f| f.set_modified(when));
+        let _ = std::fs::File::options()
+            .write(true)
+            .open(&dest)
+            .and_then(|f| f.set_modified(when));
     }
     Ok(())
 }
@@ -1306,9 +1356,9 @@ fn unpack_dir_files(root: &Path, bytes: &[u8]) -> io::Result<()> {
 fn unpack_title_folders(root: &Path, title_id: &str, bytes: &[u8]) -> io::Result<()> {
     let prefixes = [format!("UDATA/{title_id}/"), format!("TDATA/{title_id}/")];
     for (path, at, data) in tar_read(bytes)? {
-        let allowed = prefixes.iter().any(|p| {
-            path.len() > p.len() && path[..p.len()].eq_ignore_ascii_case(p)
-        });
+        let allowed = prefixes
+            .iter()
+            .any(|p| path.len() > p.len() && path[..p.len()].eq_ignore_ascii_case(p));
         if !allowed {
             return Err(io::Error::other("save archive contains an unexpected path"));
         }
@@ -1318,7 +1368,10 @@ fn unpack_title_folders(root: &Path, title_id: &str, bytes: &[u8]) -> io::Result
         }
         std::fs::write(&dest, data)?;
         let when = UNIX_EPOCH + Duration::from_secs(at.max(0) as u64);
-        let _ = std::fs::File::options().write(true).open(&dest).and_then(|f| f.set_modified(when));
+        let _ = std::fs::File::options()
+            .write(true)
+            .open(&dest)
+            .and_then(|f| f.set_modified(when));
     }
     Ok(())
 }
@@ -1332,7 +1385,10 @@ fn tar_put(all: &mut Vec<u8>, path: &str, at: i64, bytes: &[u8]) -> io::Result<(
     } else {
         let long = || io::Error::other(format!("{path}: path too long for tar header"));
         let from = path.len() - 101;
-        from + path[from..].find('/').filter(|at| from + at <= 155).ok_or_else(long)?
+        from + path[from..]
+            .find('/')
+            .filter(|at| from + at <= 155)
+            .ok_or_else(long)?
     };
     let name = if split == 0 { path } else { &path[split + 1..] };
     let mut field = |at: usize, text: &[u8]| head[at..at + text.len()].copy_from_slice(text);
@@ -1363,11 +1419,17 @@ fn tar_read(mut all: &[u8]) -> io::Result<Vec<(String, i64, &[u8])>> {
         }
         let text = |from: usize, to: usize| {
             let field = head[from..to].split(|&b| b == 0).next().unwrap_or_default();
-            std::str::from_utf8(field).map(str::trim).map_err(|_| wrong())
+            std::str::from_utf8(field)
+                .map(str::trim)
+                .map_err(|_| wrong())
         };
         let number = |from, to| i64::from_str_radix(text(from, to)?, 8).map_err(|_| wrong());
         let (name, before) = (text(0, 100)?, text(345, 500)?);
-        let path = if before.is_empty() { name.into() } else { format!("{before}/{name}") };
+        let path = if before.is_empty() {
+            name.into()
+        } else {
+            format!("{before}/{name}")
+        };
         let safe = !path.is_empty()
             && !path.contains('\\')
             && path.split('/').all(|part| !["", ".", ".."].contains(&part));
@@ -1376,7 +1438,9 @@ fn tar_read(mut all: &[u8]) -> io::Result<Vec<(String, i64, &[u8])>> {
             return Err(wrong());
         }
         files.push((path, number(136, 147)?, &rest[..size]));
-        all = rest.get(size.next_multiple_of(TAR_BLOCK)..).unwrap_or_default();
+        all = rest
+            .get(size.next_multiple_of(TAR_BLOCK)..)
+            .unwrap_or_default();
     }
     Err(wrong())
 }
@@ -1387,10 +1451,25 @@ mod tests {
 
     #[test]
     fn a_player_says_what_it_got_and_changes_nothing_of_the_stream() {
-        for fine in ["_pad,1", "_frag,1", "START_VIDEO", "LOST_FRAME 7", "REQUEST_KEYFRAME", "CLIENT_FRAME_ACK 4 0 1.0 99"] {
+        for fine in [
+            "_pad,1",
+            "_frag,1",
+            "START_VIDEO",
+            "LOST_FRAME 7",
+            "REQUEST_KEYFRAME",
+            "CLIENT_FRAME_ACK 4 0 1.0 99",
+        ] {
             assert!(of_a_player(fine), "{fine}");
         }
-        for not in ["SETTINGS,{\"video_bitrate\":1}", "STOP_VIDEO", "STOP_AUDIO", "cmd,id", "r,8x8", "vb,1", ""] {
+        for not in [
+            "SETTINGS,{\"video_bitrate\":1}",
+            "STOP_VIDEO",
+            "STOP_AUDIO",
+            "cmd,id",
+            "r,8x8",
+            "vb,1",
+            "",
+        ] {
             assert!(!of_a_player(not), "{not}");
         }
     }
@@ -1421,7 +1500,10 @@ mod tests {
             let session = summary(listed);
             assert!(may_attach(&session, "host", false));
             assert!(may_attach(&session, "other", true), "an admin");
-            assert!(!may_attach(&session, "other", false), "a profile of the server");
+            assert!(
+                !may_attach(&session, "other", false),
+                "a profile of the server"
+            );
             assert!(!may_attach(&session, "", false), "nobody");
         }
     }
@@ -1433,7 +1515,9 @@ mod tests {
         let saved: SavedLog = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&saved);
         let on_save: SaveCallback = Arc::new(move |_profile, game, kind, _emu, _sess, bytes| {
-            sink.lock().unwrap().push((game.to_owned(), kind, bytes.to_vec()));
+            sink.lock()
+                .unwrap()
+                .push((game.to_owned(), kind, bytes.to_vec()));
         });
 
         let card1_init = vec![0xAA; 64];
@@ -1447,14 +1531,25 @@ mod tests {
             true,
             None,
             &[
-                StagedCard { slot: 1, save_key: "ps2-card1".into(), initial: Some(card1_init.clone()) },
-                StagedCard { slot: 2, save_key: "ps2-card2".into(), initial: None },
+                StagedCard {
+                    slot: 1,
+                    save_key: "ps2-card1".into(),
+                    initial: Some(card1_init.clone()),
+                },
+                StagedCard {
+                    slot: 2,
+                    save_key: "ps2-card2".into(),
+                    initial: None,
+                },
             ],
             None,
         );
 
         // Pre-staged card1 exists on disk before the core starts; card2 is absent.
-        assert_eq!(std::fs::read(dir.path().join("cards/port1.sav")).unwrap(), card1_init);
+        assert_eq!(
+            std::fs::read(dir.path().join("cards/port1.sav")).unwrap(),
+            card1_init
+        );
         assert!(!dir.path().join("cards/port2.sav").exists());
 
         // Unchanged card does not trigger a redundant save.
@@ -1482,7 +1577,10 @@ mod tests {
         let xb_saved: SavedLog = Arc::new(Mutex::new(Vec::new()));
         let xb_sink = Arc::clone(&xb_saved);
         let xb_cb: SaveCallback = Arc::new(move |_p, game, kind, _e, _s, bytes| {
-            xb_sink.lock().unwrap().push((game.to_owned(), kind, bytes.to_vec()));
+            xb_sink
+                .lock()
+                .unwrap()
+                .push((game.to_owned(), kind, bytes.to_vec()));
         });
         let mut xb_tracker = SessionSaves::stage(
             xb_dir.path().to_path_buf(),
@@ -1494,9 +1592,14 @@ mod tests {
             true,
             None,
             &[],
-            Some(&StagedFiles::XboxTitle { title_id: "4d530002".into(), initial: None }),
+            Some(&StagedFiles::XboxTitle {
+                title_id: "4d530002".into(),
+                initial: None,
+            }),
         );
-        let udata_file = xb_dir.path().join("hdd/Partition1/UDATA/4d530002/0001/save.bin");
+        let udata_file = xb_dir
+            .path()
+            .join("hdd/Partition1/UDATA/4d530002/0001/save.bin");
         std::fs::create_dir_all(udata_file.parent().unwrap()).unwrap();
         std::fs::write(&udata_file, b"halo-save").unwrap();
         xb_tracker.persist(&xb_cb, true);
@@ -1520,10 +1623,18 @@ mod tests {
             true,
             None,
             &[],
-            Some(&StagedFiles::XboxTitle { title_id: "4d530002".into(), initial: Some(archive) }),
+            Some(&StagedFiles::XboxTitle {
+                title_id: "4d530002".into(),
+                initial: Some(archive),
+            }),
         );
         assert_eq!(
-            std::fs::read(xb_dir2.path().join("hdd/Partition1/UDATA/4d530002/0001/save.bin")).unwrap(),
+            std::fs::read(
+                xb_dir2
+                    .path()
+                    .join("hdd/Partition1/UDATA/4d530002/0001/save.bin")
+            )
+            .unwrap(),
             b"halo-save"
         );
 
@@ -1532,7 +1643,10 @@ mod tests {
         let nx_saved: SavedLog = Arc::new(Mutex::new(Vec::new()));
         let nx_sink = Arc::clone(&nx_saved);
         let nx_cb: SaveCallback = Arc::new(move |_p, game, kind, _e, _s, bytes| {
-            nx_sink.lock().unwrap().push((game.to_owned(), kind, bytes.to_vec()));
+            nx_sink
+                .lock()
+                .unwrap()
+                .push((game.to_owned(), kind, bytes.to_vec()));
         });
         let mut nx_tracker = SessionSaves::stage(
             nx_dir.path().to_path_buf(),
@@ -1544,7 +1658,10 @@ mod tests {
             true,
             None,
             &[],
-            Some(&StagedFiles::Directory { subdir: "saves".into(), initial: None }),
+            Some(&StagedFiles::Directory {
+                subdir: "saves".into(),
+                initial: None,
+            }),
         );
         let nx_file = nx_dir.path().join("saves/0100000000010000/slot0.dat");
         std::fs::create_dir_all(nx_file.parent().unwrap()).unwrap();
@@ -1568,7 +1685,10 @@ mod tests {
             true,
             None,
             &[],
-            Some(&StagedFiles::Directory { subdir: "saves".into(), initial: Some(nx_archive) }),
+            Some(&StagedFiles::Directory {
+                subdir: "saves".into(),
+                initial: Some(nx_archive),
+            }),
         );
         assert_eq!(
             std::fs::read(nx_dir2.path().join("saves/0100000000010000/slot0.dat")).unwrap(),
@@ -1628,7 +1748,11 @@ mod tests {
             "stream-ephemeral".into(),
             false,
             Some(b"untrusted"),
-            &[StagedCard { slot: 1, save_key: "ps2-card1".into(), initial: Some(vec![0xAA; 64]) }],
+            &[StagedCard {
+                slot: 1,
+                save_key: "ps2-card1".into(),
+                initial: Some(vec![0xAA; 64]),
+            }],
             None,
         );
         assert!(!dir.path().join("cards/port1.sav").exists());

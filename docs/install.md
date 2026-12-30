@@ -144,6 +144,8 @@ databases are written to while it runs.
 | `EMUSERVER_BAN_SECONDS` | How long an address that guesses keys is [banned](internet.md#bans): an hour, without it. |
 | `EMUSERVER_CORE_DOWNLOADS` | `off`: no emulators are downloaded, and those in `/config/own-cores` are used. |
 | `EMUSERVER_STREAM_CPU` | `true`: streams are encoded on the CPU even where there is a GPU. |
+| `EMUSERVER_WEBTRANSPORT` | `true`: enables the opt-in QUIC/HTTP/3 WebTransport UDP streaming listener (publish `8443:8443/udp`). |
+| `EMUSERVER_WEBTRANSPORT_PORT` | Optional explicit UDP port for WebTransport (enables WebTransport and advertises this port to clients). |
 | `CLOUDFLARED_TOKEN`, `CLOUDFLARED_QUICK_TUNNEL` | Built-in [Cloudflare Tunnel](tunnels.md#cloudflare-tunnel) for CGNAT breakout. |
 | `TAILSCALE_AUTHKEY`, `TAILSCALE_HOSTNAME`, `TAILSCALE_FUNNEL` | Built-in [Tailscale](tunnels.md#tailscale) HTTPS Serve / Funnel for CGNAT breakout. |
 

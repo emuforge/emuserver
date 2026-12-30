@@ -30,19 +30,34 @@ pub async fn gate(State(state): State<Arc<AppState>>, request: Request, next: Ne
     net::tell_of_a_stranger(&state.proxies, headers);
     let path = request.uri().path();
     let api = path.starts_with("/api/");
-    let changes = !matches!(*request.method(), Method::GET | Method::HEAD | Method::OPTIONS);
+    let changes = !matches!(
+        *request.method(),
+        Method::GET | Method::HEAD | Method::OPTIONS
+    );
     let socket = headers.contains_key(header::UPGRADE);
     // A page cannot send a key in `Authorization` to another site; a cookie goes by itself.
     let bearer = auth::bearer(headers).is_some();
     let answer = if let Some(left) = accounts::banned(&state, headers) {
-        let mut answer = refused(StatusCode::FORBIDDEN, "too many wrong keys came from this address");
-        answer.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(left));
+        let mut answer = refused(
+            StatusCode::FORBIDDEN,
+            "too many wrong keys came from this address",
+        );
+        answer
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from(left));
         answer
     } else if (changes || socket) && !bearer && net::of_another_site(headers) {
-        refused(StatusCode::FORBIDDEN, "a page of another site asked for this")
+        refused(
+            StatusCode::FORBIDDEN,
+            "a page of another site asked for this",
+        )
     } else if api
         && changes
-        && !matches!(path, "/api/auth/login" | "/api/auth/logout")
+        && !matches!(
+            path,
+            "/api/auth/login" | "/api/auth/logout" | "/api/webtransport/probe"
+        )
+        && !(path.starts_with("/api/rooms/") && path.ends_with("/webtransport"))
         && accounts::identify_any(&state, headers).is_none()
     {
         refused(StatusCode::UNAUTHORIZED, "unauthorized")
@@ -56,10 +71,22 @@ pub async fn gate(State(state): State<Arc<AppState>>, request: Request, next: Ne
 /// elsewhere for a page of this server's, or this server's page for a part of another's.
 fn guarded(mut answer: Response, api: bool) -> Response {
     let headers = answer.headers_mut();
-    let policy = if api { "default-src 'none'; frame-ancestors 'none'" } else { "frame-ancestors 'self'" };
-    headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(policy));
-    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    headers.entry(header::REFERRER_POLICY).or_insert(HeaderValue::from_static("same-origin"));
+    let policy = if api {
+        "default-src 'none'; frame-ancestors 'none'"
+    } else {
+        "frame-ancestors 'self'"
+    };
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(policy),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers
+        .entry(header::REFERRER_POLICY)
+        .or_insert(HeaderValue::from_static("same-origin"));
     answer
 }
 
@@ -87,10 +114,17 @@ pub fn end_all_of(state: &AppState, profile_id: &str, why: &str) {
 
 /// Runs the open socket of somebody who signed in until it closes, or the way in that opened it is
 /// gone. A room ends the sockets of whoever is in it itself ([`crate::rooms::gone`]).
-pub async fn while_good(state: Arc<AppState>, who: Option<AuthIdentity>, socket: impl Future<Output = ()>) {
+pub async fn while_good(
+    state: Arc<AppState>,
+    who: Option<AuthIdentity>,
+    socket: impl Future<Output = ()>,
+) {
     let mut gone = state.live.gone();
     let ended = async {
-        while who.as_ref().is_none_or(|who| auth::still_good(&state.db(), who, now_secs())) {
+        while who
+            .as_ref()
+            .is_none_or(|who| auth::still_good(&state.db(), who, now_secs()))
+        {
             if gone.changed().await.is_err() {
                 std::future::pending::<()>().await;
             }

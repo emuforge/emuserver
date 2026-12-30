@@ -27,7 +27,7 @@ function parseBool(v) {
 export class StreamWorker {
   // `paths` are the addresses of the stream's socket and the game's, under the page.
   // `alone()` says whether nobody else is with the player: only then does the menu hold the game.
-  constructor(stream, { paths, onStatus, onStats, onFrame, onSound, onVolume, alone = () => true, invite = null, isHost = true }) {
+  constructor(stream, { paths, onStatus, onStats, onFrame, onSound, onVolume, onTransport, alone = () => true, invite = null, isHost = true, transport = "websockets" }) {
     this.alone = alone;
     this.stream = stream;
     this.paths = paths;
@@ -36,8 +36,11 @@ export class StreamWorker {
     this.onFrame = onFrame;
     this.onSound = onSound;
     this.onVolume = onVolume;
+    this.onTransport = onTransport;
     this.invite = invite;
     this.isHost = isHost;
+    this.requestedTransport = transport === "webtransport" ? "webtransport" : "websockets";
+    this.transport = this.requestedTransport;
     this.onmessage = null;
     this.closed = false;
     this.nextRpcId = 1;
@@ -59,6 +62,9 @@ export class StreamWorker {
       type: "connect",
       wasm: new URL(MODULE, document.baseURI).href,
       media: this.#wsUrl(paths.media),
+      wtOffer: paths.wtOffer ? this.#httpUrl(paths.wtOffer) : null,
+      wtLine: paths.wtLine ? this.#wsUrl(paths.wtLine) : null,
+      transport: this.requestedTransport,
       game: this.#wsUrl(paths.game),
     });
   }
@@ -66,6 +72,12 @@ export class StreamWorker {
   // Gives the worker a line straight to the stream's sound player.
   soundPort(port) {
     this.worker.postMessage({ type: "pcmPort", port }, [port]);
+  }
+
+  #httpUrl(path) {
+    const url = new URL(path, document.baseURI);
+    if (this.invite) url.searchParams.set("invite", this.invite);
+    return url.href;
   }
 
   #wsUrl(path) {
@@ -93,6 +105,9 @@ export class StreamWorker {
     } else if (msg.type === "stuck") {
       this.stuck = msg.format;
       this.onStuck?.();
+    } else if (msg.type === "transport") {
+      this.transport = msg.transport;
+      this.onTransport?.(msg.transport);
     } else if (msg.type === "sound") {
       this.onSound?.(msg.pcm);
     } else if (msg.type === "game") {
@@ -191,6 +206,7 @@ export class StreamWorker {
     this.#send({ type: "ping", at: now });
     this.onStats?.({
       codec: counts.codec,
+      transport: this.transport,
       clientFps: Math.round(shown),
       latest: {
         ...(this.server || {}),
@@ -213,6 +229,12 @@ export class StreamWorker {
     if (id === "stream_volume") {
       this.volume = Math.max(0, Math.min(100, Number(value) || 0)) / 100;
       this.onVolume?.(this.volume);
+    } else if (id === "stream_transport") {
+      const want = String(value || "").toLowerCase() === "webtransport" ? "webtransport" : "websockets";
+      if (want !== this.requestedTransport) {
+        this.requestedTransport = want;
+        this.worker.postMessage({ type: "switch_transport", transport: want });
+      }
     }
     else if (id === "stream_stats_overlay") this.setStatsActive(value !== "Off");
     else if (id === "stream_antialiasing") this.antiAliasing = parseBool(value);

@@ -24,14 +24,15 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::pin::pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::extract::ws::{Message as AxumMsg, WebSocket, close_code};
 use forge_stream::game::{FromGame, PLAYERS, ToGame};
 use forge_stream::room::{
-    FromRoom, Game, Knock, Line, Links, MAX_LINE, Member, Role, RoomState, ToRoom,
-    MEDIA_VIDEO, decode_client_frame, decode_server_frame, prefix_sender,
+    FromRoom, Game, Knock, Line, Links, MAX_LINE, MEDIA_VIDEO, Member, Role, RoomState, ToRoom,
+    decode_client_frame, decode_server_frame, prefix_sender,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
@@ -103,7 +104,11 @@ impl Times {
             &mut times.alone,
         ];
         for (time, text) in all.into_iter().zip(set.split(',')) {
-            if let Some(chosen) = text.trim().parse().ok().and_then(|s| Duration::try_from_secs_f32(s).ok())
+            if let Some(chosen) = text
+                .trim()
+                .parse()
+                .ok()
+                .and_then(|s| Duration::try_from_secs_f32(s).ok())
                 && !chosen.is_zero()
             {
                 *time = chosen;
@@ -126,20 +131,32 @@ fn in_words(time: Duration) -> String {
 /// Text from outside as a room shows it: without what draws nothing or turns the line around.
 fn clean(text: &str) -> String {
     let hidden = |c: char| {
-        c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+        c.is_control()
+            || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
     };
-    let text: String = text.chars().map(|c| if hidden(c) { ' ' } else { c }).collect();
+    let text: String = text
+        .chars()
+        .map(|c| if hidden(c) { ' ' } else { c })
+        .collect();
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// A name as a room shows it; empty when there is nothing to show.
 fn clean_name(name: &str) -> String {
-    clean(name).chars().take(NAME_MAX).collect::<String>().trim_end().to_owned()
+    clean(name)
+        .chars()
+        .take(NAME_MAX)
+        .collect::<String>()
+        .trim_end()
+        .to_owned()
 }
 
 /// What starts a game for a room: the game's id and the room's host, giving the new stream.
 pub type Launcher = Arc<
-    dyn Fn(String, Host) -> std::pin::Pin<Box<dyn Future<Output = Result<StreamSummary, String>> + Send>>
+    dyn Fn(
+            String,
+            Host,
+        ) -> std::pin::Pin<Box<dyn Future<Output = Result<StreamSummary, String>> + Send>>
         + Send
         + Sync,
 >;
@@ -161,7 +178,12 @@ impl Host {
     /// The encoder their stream settings start a game's stream in.
     #[must_use]
     pub fn encoder(&self) -> &'static str {
-        forge_stream::caps::encoder_named(self.stream_settings.get("stream_encoder").and_then(|v| v.as_str()).unwrap_or(""))
+        forge_stream::caps::encoder_named(
+            self.stream_settings
+                .get("stream_encoder")
+                .and_then(|v| v.as_str())
+                .unwrap_or(""),
+        )
     }
 }
 
@@ -249,7 +271,10 @@ struct Outbox(Arc<OutQueue>);
 struct Inbox(Arc<OutQueue>);
 
 fn outbox() -> (Outbox, Inbox) {
-    let q = Arc::new(OutQueue { items: Mutex::default(), notify: Notify::new() });
+    let q = Arc::new(OutQueue {
+        items: Mutex::default(),
+        notify: Notify::new(),
+    });
     (Outbox(Arc::clone(&q)), Inbox(q))
 }
 
@@ -260,7 +285,10 @@ impl Outbox {
             return;
         }
         if g.items.len() - g.media >= TEXT_QUEUE {
-            *g = Queued { closed: true, ..Queued::default() };
+            *g = Queued {
+                closed: true,
+                ..Queued::default()
+            };
         } else {
             g.items.push_back(Out::Text(text));
         }
@@ -270,8 +298,14 @@ impl Outbox {
 
     fn send_binary(&self, bytes: Arc<[u8]>) -> bool {
         let mut g = self.0.lock();
-        let camera = decode_server_frame(&bytes).filter(|f| f.1 == MEDIA_VIDEO).map(|f| (f.0, f.2 & 1 == 1));
-        let most = if camera.is_some() { VIDEO_QUEUE } else { MEDIA_QUEUE };
+        let camera = decode_server_frame(&bytes)
+            .filter(|f| f.1 == MEDIA_VIDEO)
+            .map(|f| (f.0, f.2 & 1 == 1));
+        let most = if camera.is_some() {
+            VIDEO_QUEUE
+        } else {
+            MEDIA_QUEUE
+        };
         let full = g.media >= most || g.media_bytes + bytes.len() > MEDIA_QUEUE_BYTES;
         if let Some((sender, key)) = camera {
             if full {
@@ -337,7 +371,13 @@ struct Meter {
 
 impl Meter {
     fn new(window: Duration, messages: u32, bytes: usize) -> Self {
-        Self { since: Instant::now(), messages: 0, bytes: 0, window, most: (messages, bytes) }
+        Self {
+            since: Instant::now(),
+            messages: 0,
+            bytes: 0,
+            window,
+            most: (messages, bytes),
+        }
     }
 
     fn takes(&mut self, bytes: usize) -> bool {
@@ -381,7 +421,9 @@ struct PendingKnock {
 }
 
 fn now_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
 }
 
 /// Why someone may not come in, and until when.
@@ -538,7 +580,10 @@ impl Room {
     #[must_use]
     pub fn ticketed(&self, ticket: &str) -> Option<(Member, watch::Receiver<()>)> {
         let inner = self.lock();
-        let person = inner.people.iter().find(|p| constant_time_eq(p.ticket.as_bytes(), ticket.as_bytes()))?;
+        let person = inner
+            .people
+            .iter()
+            .find(|p| constant_time_eq(p.ticket.as_bytes(), ticket.as_bytes()))?;
         Some((person.member.clone(), person.here.subscribe()))
     }
 
@@ -564,7 +609,8 @@ impl Room {
             inner.admitted.get(profile).copied()
         };
         // One whose host is away, with nobody in it, is only theirs to come back to.
-        let shown = inner.listed && multiplayer && !(inner.paused.is_some() && inner.people.is_empty());
+        let shown =
+            inner.listed && multiplayer && !(inner.paused.is_some() && inner.people.is_empty());
         if inner.ended || !(yours == Some(Role::Host) || shown) {
             return None;
         }
@@ -589,7 +635,9 @@ impl Room {
     }
 
     fn knocks_message(inner: &Inner) -> FromRoom {
-        FromRoom::Knocks { knocks: inner.knocks.iter().map(|k| k.knock.clone()).collect() }
+        FromRoom::Knocks {
+            knocks: inner.knocks.iter().map(|k| k.knock.clone()).collect(),
+        }
     }
 
     fn send_knocks(inner: &Inner) {
@@ -651,13 +699,18 @@ impl Room {
 
     /// Whether someone in it is its host.
     fn hosted_by(&self, id: u32) -> bool {
-        self.lock().people.iter().any(|p| p.member.id == id && p.member.role == Role::Host)
+        self.lock()
+            .people
+            .iter()
+            .any(|p| p.member.id == id && p.member.role == Role::Host)
     }
 
     /// Tells one person something in words.
     fn tell(inner: &Inner, id: u32, text: impl Into<String>) {
         if let Some(person) = inner.people.iter().find(|p| p.member.id == id) {
-            person.out.send_text(FromRoom::Notice { text: text.into() }.to_text());
+            person
+                .out
+                .send_text(FromRoom::Notice { text: text.into() }.to_text());
         }
     }
 
@@ -690,15 +743,24 @@ impl Room {
             id,
             name,
             role,
-            client: who.client.chars().filter(char::is_ascii_alphanumeric).take(8).collect(),
+            client: who
+                .client
+                .chars()
+                .filter(char::is_ascii_alphanumeric)
+                .take(8)
+                .collect(),
             plays: None,
             stuck: None,
             camera: false,
             mic: false,
+            transport: None,
         };
         let (out, rx) = outbox();
         let host_seated = inner.state.seats.iter().flatten().any(|held| {
-            inner.people.iter().any(|p| p.member.id == *held && p.member.role == Role::Host)
+            inner
+                .people
+                .iter()
+                .any(|p| p.member.id == *held && p.member.role == Role::Host)
         });
         let seat = match role {
             Role::Host if !host_seated => inner.state.free_seat(),
@@ -743,10 +805,18 @@ impl Room {
         self.changed(&mut inner);
         Self::notice(&inner, joined);
         if role == Role::Player && seat.is_none() {
-            Self::tell(&inner, id, "Every seat is taken: you watch until one is free.");
+            Self::tell(
+                &inner,
+                id,
+                "Every seat is taken: you watch until one is free.",
+            );
         }
         if inner.paused.is_some() {
-            Self::tell(&inner, id, "The host is away. The game goes on when they are back.");
+            Self::tell(
+                &inner,
+                id,
+                "The host is away. The game goes on when they are back.",
+            );
         }
         Ok((id, rx))
     }
@@ -777,14 +847,23 @@ impl Room {
         let id = format!("k{}", inner.next_knock);
         inner.next_knock += 1;
         let clean_name = clean_name(name);
-        let display_name = if clean_name.is_empty() { format!("User {}", inner.next_knock) } else { clean_name };
+        let display_name = if clean_name.is_empty() {
+            format!("User {}", inner.next_knock)
+        } else {
+            clean_name
+        };
         let wants = match wants {
             Role::Player => Role::Player,
             Role::Host | Role::Viewer => Role::Viewer,
         };
         let (tx, rx) = oneshot::channel();
         inner.knocks.push(PendingKnock {
-            knock: Knock { id: id.clone(), name: display_name, wants, since: now_ms() },
+            knock: Knock {
+                id: id.clone(),
+                name: display_name,
+                wants,
+                since: now_ms(),
+            },
             profile_id: profile_id.to_owned(),
             reply: tx,
         });
@@ -804,7 +883,9 @@ impl Room {
     /// Someone left: their seats are free again. Whether they were its host, and no other is in it.
     pub fn leave(&self, id: u32) -> bool {
         let mut inner = self.lock();
-        let Some(at) = inner.people.iter().position(|p| p.member.id == id) else { return false };
+        let Some(at) = inner.people.iter().position(|p| p.member.id == id) else {
+            return false;
+        };
         let person = inner.people.remove(at);
         let freed = inner.state.seats_of(id);
         for seat in &mut inner.state.seats {
@@ -815,14 +896,22 @@ impl Room {
         if inner.state.speaker == Some(id) {
             inner.state.speaker = None;
         }
-        if person.member.role == Role::Host && !inner.people.iter().any(|p| p.member.role == Role::Host) {
+        if person.member.role == Role::Host
+            && !inner.people.iter().any(|p| p.member.role == Role::Host)
+        {
             inner.host_gone = Some(Instant::now());
         }
         self.changed(&mut inner);
         Self::notice(&inner, format!("{} has left the room.", person.member.name));
         if !freed.is_empty() {
             let name = &person.member.name;
-            Self::notice(&inner, format!("{name} disconnected and was unassigned from {}.", gamepads(&freed)));
+            Self::notice(
+                &inner,
+                format!(
+                    "{name} disconnected and was unassigned from {}.",
+                    gamepads(&freed)
+                ),
+            );
         }
         person.member.role == Role::Host && inner.host_gone.is_some()
     }
@@ -830,7 +919,12 @@ impl Room {
     /// What someone asks of the room. A game to change to is given back, for the caller to start.
     pub fn hear(&self, id: u32, ask: ToRoom) -> Option<String> {
         let mut inner = self.lock();
-        let Some(me) = inner.people.iter().find(|p| p.member.id == id).map(|p| p.member.clone()) else {
+        let Some(me) = inner
+            .people
+            .iter()
+            .find(|p| p.member.id == id)
+            .map(|p| p.member.clone())
+        else {
             return None;
         };
         if ask.host_only() && me.role != Role::Host {
@@ -843,12 +937,24 @@ impl Room {
                 if text.is_empty() {
                     return None;
                 }
-                if !inner.people.iter_mut().find(|p| p.member.id == id).is_some_and(|p| p.chat.takes(0)) {
+                if !inner
+                    .people
+                    .iter_mut()
+                    .find(|p| p.member.id == id)
+                    .is_some_and(|p| p.chat.takes(0))
+                {
                     Self::tell(&inner, id, "That was a lot of lines: wait a few seconds.");
                     return None;
                 }
                 let reply_to = reply_to.filter(|r| inner.chat.iter().any(|l| l.id == *r));
-                let line = Line { id: inner.next_line, at: now_ms(), from: id, name: me.name, text, reply_to };
+                let line = Line {
+                    id: inner.next_line,
+                    at: now_ms(),
+                    from: id,
+                    name: me.name,
+                    text,
+                    reply_to,
+                };
                 inner.next_line += 1;
                 inner.chat.push_back(line.clone());
                 while inner.chat.len() > CHAT_KEPT {
@@ -858,9 +964,10 @@ impl Room {
             }
             ToRoom::Name { name } => {
                 let name = clean_name(&name);
-                if let (false, Some(person)) =
-                    (name.is_empty(), inner.people.iter_mut().find(|p| p.member.id == id))
-                {
+                if let (false, Some(person)) = (
+                    name.is_empty(),
+                    inner.people.iter_mut().find(|p| p.member.id == id),
+                ) {
                     let old = std::mem::replace(&mut person.member.name, name.clone());
                     self.changed(&mut inner);
                     if old != name {
@@ -901,7 +1008,10 @@ impl Room {
                         }
                         inner.state.seats[seat] = Some(member);
                         self.changed(&mut inner);
-                        Self::notice(&inner, format!("Gamepad {} was assigned to {name}.", seat + 1));
+                        Self::notice(
+                            &inner,
+                            format!("Gamepad {} was assigned to {name}.", seat + 1),
+                        );
                     }
                     None => {
                         let freed = inner.state.seats_of(member);
@@ -912,23 +1022,43 @@ impl Room {
                         }
                         self.changed(&mut inner);
                         if !freed.is_empty() {
-                            Self::notice(&inner, format!("{name} was unassigned from {}.", gamepads(&freed)));
+                            Self::notice(
+                                &inner,
+                                format!("{name} was unassigned from {}.", gamepads(&freed)),
+                            );
                         }
                     }
                 }
             }
             ToRoom::Decodes { plays, stuck } => {
                 use forge_stream::caps::{format_named, format_of};
-                let plays: Vec<String> =
-                    plays.iter().take(8).map(|p| forge_stream::caps::encoder_named(p).to_owned()).collect();
+                let plays: Vec<String> = plays
+                    .iter()
+                    .take(8)
+                    .map(|p| forge_stream::caps::encoder_named(p).to_owned())
+                    .collect();
                 let stuck = stuck.map(|format| {
                     let (encoder, full_color) = format_of(&format);
                     format_named(encoder, full_color)
                 });
                 if let Some(person) = inner.people.iter_mut().find(|p| p.member.id == id)
-                    && (person.member.plays.as_ref() != Some(&plays) || person.member.stuck != stuck)
+                    && (person.member.plays.as_ref() != Some(&plays)
+                        || person.member.stuck != stuck)
                 {
                     (person.member.plays, person.member.stuck) = (Some(plays), stuck);
+                    self.changed(&mut inner);
+                }
+            }
+            ToRoom::Transport { transport } => {
+                let normalized = match transport.as_str() {
+                    "webtransport" => Some("webtransport".to_owned()),
+                    "websockets" => Some("websockets".to_owned()),
+                    _ => None,
+                };
+                if let Some(person) = inner.people.iter_mut().find(|p| p.member.id == id)
+                    && person.member.transport != normalized
+                {
+                    person.member.transport = normalized;
                     self.changed(&mut inner);
                 }
             }
@@ -940,16 +1070,27 @@ impl Room {
                 }
             }
             ToRoom::Release { seat } => {
-                let Some(holder) = inner.state.seats.get(seat).copied().flatten() else { return None };
+                let Some(holder) = inner.state.seats.get(seat).copied().flatten() else {
+                    return None;
+                };
                 inner.state.seats[seat] = None;
-                let name = inner.people.iter().find(|p| p.member.id == holder).map(|p| p.member.name.clone());
+                let name = inner
+                    .people
+                    .iter()
+                    .find(|p| p.member.id == holder)
+                    .map(|p| p.member.name.clone());
                 self.changed(&mut inner);
                 if let Some(name) = name {
-                    Self::notice(&inner, format!("{name} was unassigned from Gamepad {}.", seat + 1));
+                    Self::notice(
+                        &inner,
+                        format!("{name} was unassigned from Gamepad {}.", seat + 1),
+                    );
                 }
             }
             ToRoom::Speaker { member } => {
-                if member.is_some_and(|m| inner.state.member(m).is_none()) || inner.state.speaker == member {
+                if member.is_some_and(|m| inner.state.member(m).is_none())
+                    || inner.state.speaker == member
+                {
                     return None;
                 }
                 inner.state.speaker = member;
@@ -959,7 +1100,9 @@ impl Room {
                 if member == id {
                     return None;
                 }
-                let Some(person) = inner.people.iter().find(|p| p.member.id == member) else { return None };
+                let Some(person) = inner.people.iter().find(|p| p.member.id == member) else {
+                    return None;
+                };
                 let reason = "The host removed you from the room".to_owned();
                 person.out.send_text(FromRoom::Ended { reason }.to_text());
                 let (profile, by_link) = (person.profile.clone(), person.by_link);
@@ -967,16 +1110,30 @@ impl Room {
                     inner.admitted.remove(&profile);
                     let until = Instant::now() + self.times.kicked;
                     let why = "The host removed you from this room.";
-                    inner.refused.insert(profile, Refused { until, why, removed: true });
+                    inner.refused.insert(
+                        profile,
+                        Refused {
+                            until,
+                            why,
+                            removed: true,
+                        },
+                    );
                 }
                 // The link that let them in is still theirs: the room gets others.
                 if by_link && let (Ok(play), Ok(watch)) = (random_hex(16), random_hex(16)) {
                     inner.links = Links { play, watch };
-                    let text = FromRoom::Links { links: inner.links.clone() }.to_text();
+                    let text = FromRoom::Links {
+                        links: inner.links.clone(),
+                    }
+                    .to_text();
                     for host in inner.people.iter().filter(|p| p.member.role == Role::Host) {
                         host.out.send_text(text.clone());
                     }
-                    Self::tell(&inner, id, "The room has new links; the old ones let no one in.");
+                    Self::tell(
+                        &inner,
+                        id,
+                        "The room has new links; the old ones let no one in.",
+                    );
                 }
                 drop(inner);
                 self.leave(member);
@@ -1006,7 +1163,14 @@ impl Room {
                     None => {
                         let until = Instant::now() + self.times.denied;
                         let why = "The host said no this time.";
-                        inner.refused.insert(pending.profile_id, Refused { until, why, removed: false });
+                        inner.refused.insert(
+                            pending.profile_id,
+                            Refused {
+                                until,
+                                why,
+                                removed: false,
+                            },
+                        );
                         let _ = pending.reply.send(Err(why.into()));
                     }
                 }
@@ -1023,7 +1187,12 @@ impl Room {
             }
             ToRoom::End => {
                 inner.ended = true;
-                Self::broadcast(&inner, &FromRoom::Ended { reason: format!("{} ended the room", me.name) });
+                Self::broadcast(
+                    &inner,
+                    &FromRoom::Ended {
+                        reason: format!("{} ended the room", me.name),
+                    },
+                );
             }
         }
         None
@@ -1041,7 +1210,10 @@ impl Inner {
         let now = Instant::now();
         self.refused.retain(|_, refused| refused.until > now);
         let Refused { until, why, .. } = self.refused.get(profile)?;
-        Some(format!("{why} You can ask again in {}.", in_words(*until - now)))
+        Some(format!(
+            "{why} You can ask again in {}.",
+            in_words(*until - now)
+        ))
     }
 }
 
@@ -1063,6 +1235,7 @@ pub struct Rooms {
     times: Times,
     asked: RateLimiter,
     bell: Arc<Notify>,
+    webtransport: AtomicBool,
 }
 
 impl Rooms {
@@ -1076,7 +1249,23 @@ impl Rooms {
             times,
             asked: RateLimiter::default(),
             bell: Arc::default(),
+            webtransport: AtomicBool::new(false),
         })
+    }
+
+    /// Marks whether this server currently offers WebTransport (UDP) streaming.
+    pub fn set_webtransport(&self, enabled: bool) {
+        self.webtransport.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Whether `invite` matches an active room's play or watch invite token.
+    #[must_use]
+    pub fn has_invite(&self, invite: &str) -> bool {
+        if invite.is_empty() {
+            return false;
+        }
+        let rooms: Vec<Arc<Room>> = self.lock().values().cloned().collect();
+        rooms.into_iter().any(|r| r.invited(invite).is_some())
     }
 
     /// Waits until the list of live rooms may be another one.
@@ -1107,7 +1296,14 @@ impl Rooms {
         game_id: &str,
         solo_only: bool,
     ) -> Result<Arc<Room>, String> {
-        let room = self.make(stream, host, listed && !solo_only, open && !solo_only, game_id, solo_only)?;
+        let room = self.make(
+            stream,
+            host,
+            listed && !solo_only,
+            open && !solo_only,
+            game_id,
+            solo_only,
+        )?;
         self.lock().insert(room.id.clone(), Arc::clone(&room));
         self.bell.notify_one();
         // Its host is to come in, and its game may have ended before there was a room to end.
@@ -1137,6 +1333,7 @@ impl Rooms {
             listed,
             encoder: Some(host.encoder().to_owned()),
             speaker: None,
+            webtransport: self.webtransport.load(Ordering::Relaxed),
             ..RoomState::default()
         };
         Ok(Arc::new(Room {
@@ -1161,7 +1358,10 @@ impl Rooms {
                 next_id: 1,
                 next_knock: 1,
                 next_line: 1,
-                links: Links { play: random_hex(16)?, watch: random_hex(16)? },
+                links: Links {
+                    play: random_hex(16)?,
+                    watch: random_hex(16)?,
+                },
                 listed,
                 open,
                 ended: false,
@@ -1171,8 +1371,12 @@ impl Rooms {
 
     /// Ends a new room unless its host comes in time.
     fn expect_host(self: &Arc<Self>, room: &Arc<Room>) {
-        let Some(since) = room.lock().host_gone else { return };
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
+        let Some(since) = room.lock().host_gone else {
+            return;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
         let (rooms, room) = (Arc::clone(self), Arc::clone(room));
         runtime.spawn(async move {
             tokio::time::sleep(rooms.times.host).await;
@@ -1190,9 +1394,16 @@ impl Rooms {
     /// may play with others. No invitation is in it.
     #[must_use]
     pub fn listed_for(&self, profile_id: &str, multiplayer: bool) -> Vec<Listed> {
-        let mut list: Vec<Listed> =
-            self.lock().values().filter_map(|r| r.listed_for(profile_id, multiplayer)).collect();
-        list.sort_by(|a, b| a.running_for.cmp(&b.running_for).then_with(|| a.id.cmp(&b.id)));
+        let mut list: Vec<Listed> = self
+            .lock()
+            .values()
+            .filter_map(|r| r.listed_for(profile_id, multiplayer))
+            .collect();
+        list.sort_by(|a, b| {
+            a.running_for
+                .cmp(&b.running_for)
+                .then_with(|| a.id.cmp(&b.id))
+        });
         list
     }
 
@@ -1221,7 +1432,12 @@ impl Rooms {
                 inner.knocks.retain(|k| k.profile_id != profile_id);
                 Room::send_knocks(&inner);
                 let theirs = |p: &&Person| p.profile.as_deref() == Some(profile_id);
-                inner.people.iter().filter(theirs).map(|p| p.member.id).collect()
+                inner
+                    .people
+                    .iter()
+                    .filter(theirs)
+                    .map(|p| p.member.id)
+                    .collect()
             };
             for id in theirs {
                 self.leave(&room, id);
@@ -1235,7 +1451,10 @@ impl Rooms {
             return;
         }
         let ending = matches!(ask, ToRoom::End);
-        let seats = matches!(ask, ToRoom::Sit { .. } | ToRoom::Seat { .. } | ToRoom::Release { .. } | ToRoom::Kick { .. });
+        let seats = matches!(
+            ask,
+            ToRoom::Sit { .. } | ToRoom::Seat { .. } | ToRoom::Release { .. } | ToRoom::Kick { .. }
+        );
         if let Some(game_id) = room.hear(id, ask) {
             self.change_game(room, game_id);
         }
@@ -1259,7 +1478,9 @@ impl Rooms {
     /// [`Times::alone`].
     async fn keep(&self, room: &Arc<Room>) {
         let mut turns = room.turns.subscribe();
-        let Some(since) = room.lock().host_gone else { return };
+        let Some(since) = room.lock().host_gone else {
+            return;
+        };
         let away = |inner: &Inner| inner.host_gone == Some(since) && !inner.ended;
         loop {
             let (stream, paused, alone) = {
@@ -1267,7 +1488,11 @@ impl Rooms {
                 if !away(&inner) {
                     return;
                 }
-                (inner.stream.id.clone(), inner.paused.clone(), inner.people.is_empty())
+                (
+                    inner.stream.id.clone(),
+                    inner.paused.clone(),
+                    inner.people.is_empty(),
+                )
             };
             if (alone || paused.is_some()) && paused.as_ref() != Some(&stream) {
                 let _pausing = room.pausing.lock().await;
@@ -1291,7 +1516,12 @@ impl Rooms {
                 }
                 continue;
             }
-            let until = since + if paused.is_some() { self.times.alone } else { self.times.host };
+            let until = since
+                + if paused.is_some() {
+                    self.times.alone
+                } else {
+                    self.times.host
+                };
             tokio::select! {
                 () = tokio::time::sleep_until(until.into()) => {
                     if away(&room.lock()) {
@@ -1307,15 +1537,25 @@ impl Rooms {
     /// Calls the control interface of the room's game, and waits for its answer, for a moment.
     /// Whether one came.
     async fn control(&self, room: &Arc<Room>, call: &str) -> bool {
-        let Some(socket) = room.socket(&self.streams) else { return false };
-        let asked = ToGame::Control { id: json!("room"), call: json!({ "call": call }) };
+        let Some(socket) = room.socket(&self.streams) else {
+            return false;
+        };
+        let asked = ToGame::Control {
+            id: json!("room"),
+            call: json!({ "call": call }),
+        };
         let answered = async {
             let unix = tokio::net::UnixStream::connect(&socket).await.ok()?;
-            let (mut ws, _) = tokio_tungstenite::client_async("ws://localhost/api/game", unix).await.ok()?;
+            let (mut ws, _) = tokio_tungstenite::client_async("ws://localhost/api/game", unix)
+                .await
+                .ok()?;
             ws.send(TungMsg::Text(asked.to_text().into())).await.ok()?;
             while let Some(Ok(message)) = ws.next().await {
                 if let TungMsg::Text(text) = message
-                    && matches!(FromGame::parse(text.as_str()), Some(FromGame::ControlReply { .. }))
+                    && matches!(
+                        FromGame::parse(text.as_str()),
+                        Some(FromGame::ControlReply { .. })
+                    )
                 {
                     let _ = ws.close(None).await;
                     return Some(());
@@ -1323,7 +1563,11 @@ impl Rooms {
             }
             None
         };
-        let answered = tokio::time::timeout(Duration::from_secs(5), answered).await.ok().flatten().is_some();
+        let answered = tokio::time::timeout(Duration::from_secs(5), answered)
+            .await
+            .ok()
+            .flatten()
+            .is_some();
         if !answered {
             log::warn!("room {}: its game did not answer to {call}", room.id);
         }
@@ -1332,14 +1576,22 @@ impl Rooms {
 
     /// Tells the game which controllers are plugged in: where a seat is held.
     pub fn plug(&self, room: &Arc<Room>) {
-        let Some(socket) = room.socket(&self.streams) else { return };
+        let Some(socket) = room.socket(&self.streams) else {
+            return;
+        };
         let players = room.plugged();
         tokio::spawn(async move {
-            let Ok(unix) = tokio::net::UnixStream::connect(&socket).await else { return };
-            let Ok((mut ws, _)) = tokio_tungstenite::client_async("ws://localhost/api/game", unix).await else {
+            let Ok(unix) = tokio::net::UnixStream::connect(&socket).await else {
                 return;
             };
-            let _ = ws.send(TungMsg::Text(ToGame::Plug { players }.to_text().into())).await;
+            let Ok((mut ws, _)) =
+                tokio_tungstenite::client_async("ws://localhost/api/game", unix).await
+            else {
+                return;
+            };
+            let _ = ws
+                .send(TungMsg::Text(ToGame::Plug { players }.to_text().into()))
+                .await;
             let _ = ws.close(None).await;
         });
     }
@@ -1396,7 +1648,12 @@ impl Rooms {
             let mut inner = room.lock();
             if !inner.ended {
                 inner.ended = true;
-                Room::broadcast(&inner, &FromRoom::Ended { reason: reason.into() });
+                Room::broadcast(
+                    &inner,
+                    &FromRoom::Ended {
+                        reason: reason.into(),
+                    },
+                );
             }
             inner.people.clear();
             for pending in inner.knocks.drain(..) {
@@ -1425,7 +1682,12 @@ impl Rooms {
             {
                 let mut inner = room.lock();
                 inner.ended = true;
-                Room::broadcast(&inner, &FromRoom::Ended { reason: "The game ended".into() });
+                Room::broadcast(
+                    &inner,
+                    &FromRoom::Ended {
+                        reason: "The game ended".into(),
+                    },
+                );
                 inner.people.clear();
                 for pending in inner.knocks.drain(..) {
                     let _ = pending.reply.send(Err("The game ended".into()));
@@ -1439,7 +1701,9 @@ impl Rooms {
 
 /// Says why someone does not get in, and closes their socket.
 async fn turn_away(mut socket: WebSocket, reason: String) {
-    let _ = socket.send(AxumMsg::Text(FromRoom::Ended { reason }.to_text().into())).await;
+    let _ = socket
+        .send(AxumMsg::Text(FromRoom::Ended { reason }.to_text().into()))
+        .await;
     let _ = socket.send(AxumMsg::Close(None)).await;
 }
 
@@ -1451,16 +1715,29 @@ pub async fn shut_socket(socket: WebSocket, reason: String) {
 /// **Someone waits at the door**: the host is asked, and lets them in or not. They go on to
 /// [`room_socket`] on the same socket, or hear why not: the host said no or did not answer, or
 /// the room ended. The host's card goes when they stop waiting.
-pub async fn knock_socket(rooms: Arc<Rooms>, room: Arc<Room>, mut socket: WebSocket, who: Comer, wants: Role) {
+pub async fn knock_socket(
+    rooms: Arc<Rooms>,
+    room: Arc<Room>,
+    mut socket: WebSocket,
+    who: Comer,
+    wants: Role,
+) {
     let profile = who.profile.clone().unwrap_or_default();
     let (knock_id, mut answer) = match room.knock(&profile, &who.name, wants) {
         Ok(k) => k,
         Err(reason) => return turn_away(socket, reason).await,
     };
-    let knocking = Knocking { room: Arc::clone(&room), id: knock_id };
+    let knocking = Knocking {
+        room: Arc::clone(&room),
+        id: knock_id,
+    };
     let times = rooms.times;
     let text = format!("Waiting for {} to let you in", room.host.name);
-    if socket.send(AxumMsg::Text(FromRoom::Waiting { text }.to_text().into())).await.is_err() {
+    if socket
+        .send(AxumMsg::Text(FromRoom::Waiting { text }.to_text().into()))
+        .await
+        .is_err()
+    {
         return;
     }
     let mut patience = pin!(tokio::time::sleep(times.knock));
@@ -1495,11 +1772,21 @@ pub async fn knock_socket(rooms: Arc<Rooms>, room: Arc<Room>, mut socket: WebSoc
 
 /// Runs someone's room socket: what the room says goes out, and what they ask comes in, until
 /// they leave, are sent away, or show no sign of life.
-pub async fn room_socket(rooms: Arc<Rooms>, room: Arc<Room>, socket: WebSocket, who: Comer, coming: Coming) {
+pub async fn room_socket(
+    rooms: Arc<Rooms>,
+    room: Arc<Room>,
+    socket: WebSocket,
+    who: Comer,
+    coming: Coming,
+) {
     let hosts = coming == Coming::Host;
     let joined = {
         // Its game is not paused while its host comes in.
-        let _pausing = if hosts { Some(room.pausing.lock().await) } else { None };
+        let _pausing = if hosts {
+            Some(room.pausing.lock().await)
+        } else {
+            None
+        };
         if hosts && room.lock().paused.is_some() {
             rooms.control(&room, "resume").await;
         }
@@ -1529,7 +1816,13 @@ pub async fn room_socket(rooms: Arc<Rooms>, room: Arc<Room>, socket: WebSocket, 
         }
         let _ = sink.send(AxumMsg::Close(None)).await;
     });
-    let mut here = Here { rooms, room, id, writer: writer.abort_handle(), lost: false };
+    let mut here = Here {
+        rooms,
+        room,
+        id,
+        writer: writer.abort_handle(),
+        lost: false,
+    };
     let (rooms, room) = (&here.rooms, &here.room);
     let mut asks = Meter::new(Duration::from_secs(10), 120, 256 * 1024);
     let mut media = Meter::new(Duration::from_secs(1), 240, 2 * 1024 * 1024);
@@ -1553,7 +1846,9 @@ pub async fn room_socket(rooms: Arc<Rooms>, room: Arc<Room>, socket: WebSocket, 
             }
             // A client that is done closes with no code. A page that is closed or loaded again, and
             // a proxy that stops, give another one.
-            Ok(Some(Ok(AxumMsg::Close(frame)))) => break frame.is_some_and(|f| f.code != close_code::NORMAL),
+            Ok(Some(Ok(AxumMsg::Close(frame)))) => {
+                break frame.is_some_and(|f| f.code != close_code::NORMAL);
+            }
             Ok(Some(Err(_)) | None) | Err(_) => break true,
             Ok(Some(Ok(_))) => {}
         }
@@ -1562,7 +1857,10 @@ pub async fn room_socket(rooms: Arc<Rooms>, room: Arc<Room>, socket: WebSocket, 
     let (rooms, room) = (Arc::clone(rooms), Arc::clone(room));
     drop((here, stream));
     if hosts && lost {
-        let keeping = Keeping { rooms: &rooms, room: &room };
+        let keeping = Keeping {
+            rooms: &rooms,
+            room: &room,
+        };
         rooms.keep(&room).await;
         std::mem::forget(keeping);
     }
@@ -1628,9 +1926,21 @@ impl Drop for Knocking {
 fn admit(state: &RoomState, member: &Member, message: ToGame) -> Option<ToGame> {
     let host = member.role == Role::Host;
     match message {
-        ToGame::Input { player, buttons, axes, pressure, triggers } => {
+        ToGame::Input {
+            player,
+            buttons,
+            axes,
+            pressure,
+            triggers,
+        } => {
             let port = state.port_of(member.id, player)?;
-            Some(ToGame::Input { player: port, buttons, axes, pressure, triggers })
+            Some(ToGame::Input {
+                player: port,
+                buttons,
+                axes,
+                pressure,
+                triggers,
+            })
         }
         ToGame::Pointer { .. } | ToGame::Keys { .. } => {
             (host || !state.seats_of(member.id).is_empty()).then_some(message)
@@ -1642,9 +1952,7 @@ fn admit(state: &RoomState, member: &Member, message: ToGame) -> Option<ToGame> 
         | ToGame::View { .. }
         | ToGame::Bitrate { .. }
         | ToGame::Stream { .. }
-        | ToGame::Quit => {
-            host.then_some(message)
-        }
+        | ToGame::Quit => host.then_some(message),
     }
 }
 
@@ -1652,8 +1960,15 @@ fn admit(state: &RoomState, member: &Member, message: ToGame) -> Option<ToGame> 
 fn told(state: &RoomState, member: &Member, message: FromGame) -> Option<FromGame> {
     match message {
         FromGame::Rumble { player, low, high } => {
-            let local = state.seats_of(member.id).iter().position(|&seat| seat == player)?;
-            Some(FromGame::Rumble { player: local, low, high })
+            let local = state
+                .seats_of(member.id)
+                .iter()
+                .position(|&seat| seat == player)?;
+            Some(FromGame::Rumble {
+                player: local,
+                low,
+                high,
+            })
         }
         other => Some(other),
     }
@@ -1668,8 +1983,11 @@ pub async fn game_socket(
     client: WebSocket,
     socket: PathBuf,
 ) {
-    let Ok(unix) = tokio::net::UnixStream::connect(&socket).await else { return };
-    let Ok((upstream, _)) = tokio_tungstenite::client_async("ws://localhost/api/game", unix).await else {
+    let Ok(unix) = tokio::net::UnixStream::connect(&socket).await else {
+        return;
+    };
+    let Ok((upstream, _)) = tokio_tungstenite::client_async("ws://localhost/api/game", unix).await
+    else {
         return;
     };
     let (mut c_sink, mut c_stream) = client.split();
@@ -1683,7 +2001,9 @@ pub async fn game_socket(
                 }
                 continue;
             };
-            let Ok(parsed) = serde_json::from_str::<ToGame>(text.as_str()) else { continue };
+            let Ok(parsed) = serde_json::from_str::<ToGame>(text.as_str()) else {
+                continue;
+            };
             if member.role == Role::Host
                 && let ToGame::Stream { id, value } = &parsed
                 && id == "stream_encoder"
@@ -1691,7 +2011,10 @@ pub async fn game_socket(
                 room.set_encoder(forge_stream::caps::encoder_named(value));
             }
             if let Some(allowed) = admit(&state(), &member, parsed)
-                && u_sink.send(TungMsg::Text(allowed.to_text().into())).await.is_err()
+                && u_sink
+                    .send(TungMsg::Text(allowed.to_text().into()))
+                    .await
+                    .is_err()
             {
                 break;
             }
@@ -1749,30 +2072,52 @@ mod tests {
             stuck: None,
             camera: false,
             mic: false,
+            transport: None,
         }
     }
 
     fn state() -> RoomState {
         RoomState {
             seats: [Some(1), Some(2), Some(1), None],
-            members: vec![member(1, Role::Host), member(2, Role::Player), member(3, Role::Viewer)],
+            members: vec![
+                member(1, Role::Host),
+                member(2, Role::Player),
+                member(3, Role::Viewer),
+            ],
             ..RoomState::default()
         }
     }
 
     fn input(player: usize) -> ToGame {
         let (pressure, triggers) = (vec![7], Some([8, 9]));
-        ToGame::Input { player, buttons: 1, axes: [0; 4], pressure, triggers }
+        ToGame::Input {
+            player,
+            buttons: 1,
+            axes: [0; 4],
+            pressure,
+            triggers,
+        }
     }
 
     #[test]
     fn a_players_controller_drives_their_seat_and_no_other() {
         let state = state();
         let guest = member(2, Role::Player);
-        assert_eq!(admit(&state, &guest, input(0)), Some(input(1)), "with all that it holds");
-        assert_eq!(admit(&state, &guest, input(1)), None, "a second pad has no seat");
+        assert_eq!(
+            admit(&state, &guest, input(0)),
+            Some(input(1)),
+            "with all that it holds"
+        );
+        assert_eq!(
+            admit(&state, &guest, input(1)),
+            None,
+            "a second pad has no seat"
+        );
         let host = member(1, Role::Host);
-        assert!(matches!(admit(&state, &host, input(1)), Some(ToGame::Input { player: 2, .. })));
+        assert!(matches!(
+            admit(&state, &host, input(1)),
+            Some(ToGame::Input { player: 2, .. })
+        ));
     }
 
     #[test]
@@ -1780,22 +2125,44 @@ mod tests {
         let state = state();
         let viewer = member(3, Role::Viewer);
         assert_eq!(admit(&state, &viewer, input(0)), None);
-        let pointer = ToGame::Pointer { x: 1, y: 1, left: true, right: false, on_screen: true };
+        let pointer = ToGame::Pointer {
+            x: 1,
+            y: 1,
+            left: true,
+            right: false,
+            on_screen: true,
+        };
         assert_eq!(admit(&state, &viewer, pointer.clone()), None);
         let guest = member(2, Role::Player);
         assert!(admit(&state, &guest, pointer).is_some());
         assert_eq!(admit(&state, &guest, ToGame::Quit), None);
-        let view = ToGame::View { width: 10, height: 10, pixel_ratio: 1.0 };
-        assert_eq!(admit(&state, &guest, view.clone()), None, "the stream is sized for the host");
+        let view = ToGame::View {
+            width: 10,
+            height: 10,
+            pixel_ratio: 1.0,
+        };
+        assert_eq!(
+            admit(&state, &guest, view.clone()),
+            None,
+            "the stream is sized for the host"
+        );
         assert!(admit(&state, &member(1, Role::Host), view).is_some());
         let plug = ToGame::Plug { players: [true; 4] };
-        assert_eq!(admit(&state, &member(1, Role::Host), plug), None, "the room plugs them");
+        assert_eq!(
+            admit(&state, &member(1, Role::Host), plug),
+            None,
+            "the room plugs them"
+        );
     }
 
     #[test]
     fn rumble_reaches_the_controller_of_its_seat() {
         let state = state();
-        let rumble = |player| FromGame::Rumble { player, low: 1.0, high: 0.0 };
+        let rumble = |player| FromGame::Rumble {
+            player,
+            low: 1.0,
+            high: 0.0,
+        };
         let host = member(1, Role::Host);
         assert_eq!(told(&state, &host, rumble(2)), Some(rumble(1)));
         assert_eq!(told(&state, &member(2, Role::Player), rumble(2)), None);
@@ -1803,7 +2170,11 @@ mod tests {
 
     fn test_rooms() -> (Arc<Rooms>, tempfile::TempDir) {
         let dir = tempfile::tempdir().expect("tempdir");
-        let streams = Streams::new(dir.path().to_path_buf(), Arc::new(|_, _, _, _, _, _| {}), Arc::new(|| {}));
+        let streams = Streams::new(
+            dir.path().to_path_buf(),
+            Arc::new(|_, _, _, _, _, _| {}),
+            Arc::new(|| {}),
+        );
         let launcher: Launcher = Arc::new(|_, _| Box::pin(async { Err("unused".into()) }));
         (Rooms::new(streams, launcher, Times::default()), dir)
     }
@@ -1833,18 +2204,30 @@ mod tests {
             hardware: false,
             zero_copy: false,
         };
-        let room = rooms.make(stream, host, listed, false, "g1", false).expect("a room");
+        let room = rooms
+            .make(stream, host, listed, false, "g1", false)
+            .expect("a room");
         rooms.lock().insert(room.id.clone(), Arc::clone(&room));
         room
     }
 
     /// Someone who came by a link.
     fn guest(name: &str) -> Comer {
-        Comer { profile: None, name: name.into(), client: "web".into(), by_link: true }
+        Comer {
+            profile: None,
+            name: name.into(),
+            client: "web".into(),
+            by_link: true,
+        }
     }
 
     fn profile(id: &str) -> Comer {
-        Comer { profile: Some(id.into()), name: id.into(), client: "app".into(), by_link: false }
+        Comer {
+            profile: Some(id.into()),
+            name: id.into(),
+            client: "app".into(),
+            by_link: false,
+        }
     }
 
     fn heard(rx: &Inbox) -> Vec<FromRoom> {
@@ -1873,14 +2256,30 @@ mod tests {
         let (k1, mut a1) = room.knock("p1", "Alice", Role::Player).expect("a knock");
         let waiting = knocking(&heard(&rx)).expect("the host is asked");
         assert_eq!((waiting.len(), waiting[0].wants), (1, Role::Player));
-        room.hear(host, ToRoom::Admit { knock: k1, role: Some(Role::Player) });
+        room.hear(
+            host,
+            ToRoom::Admit {
+                knock: k1,
+                role: Some(Role::Player),
+            },
+        );
         assert_eq!(a1.try_recv().expect("an answer"), Ok(Role::Player));
 
         // One who asked to play may be let in to watch, and asks again to play.
         let (k2, mut a2) = room.knock("p2", "Bob", Role::Player).expect("a knock");
-        room.hear(host, ToRoom::Admit { knock: k2, role: Some(Role::Viewer) });
+        room.hear(
+            host,
+            ToRoom::Admit {
+                knock: k2,
+                role: Some(Role::Viewer),
+            },
+        );
         assert_eq!(a2.try_recv().expect("an answer"), Ok(Role::Viewer));
-        assert_eq!(room.door("p1", Role::Player), Door::Open, "who was let in comes back");
+        assert_eq!(
+            room.door("p1", Role::Player),
+            Door::Open,
+            "who was let in comes back"
+        );
         assert_eq!(room.door("p2", Role::Viewer), Door::Open);
         assert_eq!(room.door("p2", Role::Player), Door::Knock);
         assert_eq!(room.door("p3", Role::Player), Door::Knock);
@@ -1893,18 +2292,36 @@ mod tests {
         let (host, _host_rx) = room.join(profile("host"), Coming::Host).expect("the host");
         let (player, _player_rx) = room.join(guest("Other"), Coming::Player).expect("a player");
         let (knock, mut answer) = room.knock("p1", "Alice", Role::Viewer).expect("a knock");
-        room.hear(player, ToRoom::Admit { knock: knock.clone(), role: Some(Role::Player) });
+        room.hear(
+            player,
+            ToRoom::Admit {
+                knock: knock.clone(),
+                role: Some(Role::Player),
+            },
+        );
         assert!(answer.try_recv().is_err(), "only the host answers");
         room.hear(host, ToRoom::Admit { knock, role: None });
         assert!(answer.try_recv().expect("an answer").is_err());
-        let Err(why) = room.knock("p1", "Alice", Role::Viewer) else { panic!("asked again at once") };
+        let Err(why) = room.knock("p1", "Alice", Role::Viewer) else {
+            panic!("asked again at once")
+        };
         assert!(why.contains("a minute"), "{why}");
         assert!(matches!(room.door("p1", Role::Player), Door::Shut(_)));
         assert_eq!(room.door("p2", Role::Player), Door::Knock, "others may ask");
-        assert_eq!(room.refusal("p1"), None, "the host may still give them a link");
-        let (alice, _alice_rx) = room.join(profile("p1"), Coming::Player).expect("by the link");
+        assert_eq!(
+            room.refusal("p1"),
+            None,
+            "the host may still give them a link"
+        );
+        let (alice, _alice_rx) = room
+            .join(profile("p1"), Coming::Player)
+            .expect("by the link");
         room.leave(alice);
-        assert_eq!(room.door("p1", Role::Player), Door::Open, "and then they come back as others do");
+        assert_eq!(
+            room.door("p1", Role::Player),
+            Door::Open,
+            "and then they come back as others do"
+        );
     }
 
     #[test]
@@ -1920,7 +2337,12 @@ mod tests {
         room.cancel_knock(&again);
         assert_eq!(knocking(&heard(&rx)), Some(Vec::new()));
         // The door holds so many and no more.
-        let _all: Vec<_> = (0..KNOCKS_MAX).map(|n| room.knock(&format!("q{n}"), "Q", Role::Player).expect("room")).collect();
+        let _all: Vec<_> = (0..KNOCKS_MAX)
+            .map(|n| {
+                room.knock(&format!("q{n}"), "Q", Role::Player)
+                    .expect("room")
+            })
+            .collect();
         assert!(room.knock("one more", "Q", Role::Player).is_err());
     }
 
@@ -1938,7 +2360,10 @@ mod tests {
         assert!(room.ticketed(&ticket).is_none());
         assert!(here.has_changed().is_err(), "their other sockets end");
         here.mark_unchanged();
-        assert!(matches!(heard(&rx).last(), Some(FromRoom::Ended { .. })), "they hear why, last");
+        assert!(
+            matches!(heard(&rx).last(), Some(FromRoom::Ended { .. })),
+            "they hear why, last"
+        );
         assert!(rx.0.lock().closed);
         assert!(matches!(room.door("p1", Role::Player), Door::Shut(_)));
         assert!(room.refusal("p1").is_some(), "a link does not help");
@@ -1948,7 +2373,11 @@ mod tests {
         let (guest, _guest_rx) = room.join(guest("Guest"), Coming::Player).expect("a guest");
         rooms.hear(&room, host, ToRoom::Kick { member: guest });
         assert!(room.invited(&before.play).is_none() && room.invited(&before.watch).is_none());
-        assert!(heard(&host_rx).iter().any(|m| matches!(m, FromRoom::Links { links } if *links == room.links())));
+        assert!(
+            heard(&host_rx)
+                .iter()
+                .any(|m| matches!(m, FromRoom::Links { links } if *links == room.links()))
+        );
     }
 
     #[test]
@@ -1956,18 +2385,36 @@ mod tests {
         let (rooms, _dir) = test_rooms();
         let solo = open(&rooms, false);
         let shared = open(&rooms, true);
-        let ids = |list: Vec<Listed>| list.into_iter().map(|r| (r.id, r.yours)).collect::<Vec<_>>();
-        assert_eq!(ids(rooms.listed_for("other", true)), [(shared.id.clone(), None)]);
-        assert_eq!(ids(rooms.listed_for("other", false)), [], "a profile that plays alone");
+        let ids = |list: Vec<Listed>| {
+            list.into_iter()
+                .map(|r| (r.id, r.yours))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ids(rooms.listed_for("other", true)),
+            [(shared.id.clone(), None)]
+        );
+        assert_eq!(
+            ids(rooms.listed_for("other", false)),
+            [],
+            "a profile that plays alone"
+        );
         let own = rooms.listed_for("host", true);
         assert_eq!(own.len(), 2);
         assert!(own.iter().all(|r| r.yours == Some(Role::Host)));
         assert_eq!(solo.door("other", Role::Player), Door::Unseen);
 
-        let (_, _host_rx) = shared.join(profile("host"), Coming::Host).expect("the host");
-        let (_, _rx) = shared.join(profile("other"), Coming::Viewer).expect("a viewer");
+        let (_, _host_rx) = shared
+            .join(profile("host"), Coming::Host)
+            .expect("the host");
+        let (_, _rx) = shared
+            .join(profile("other"), Coming::Viewer)
+            .expect("a viewer");
         let seen = rooms.listed_for("other", true).remove(0);
-        assert_eq!((seen.players, seen.people, seen.viewers, seen.seats), (1, 2, 1, PLAYERS));
+        assert_eq!(
+            (seen.players, seen.people, seen.viewers, seen.seats),
+            (1, 2, 1, PLAYERS)
+        );
         assert_eq!(seen.yours, Some(Role::Viewer));
     }
 
@@ -1979,9 +2426,15 @@ mod tests {
         while inside.len() < PEOPLE_MAX {
             inside.push(room.join(guest(""), Coming::Player).expect("a player"));
         }
-        assert_eq!(room.lock().state.seats, [Some(1), Some(2), Some(3), Some(4)]);
+        assert_eq!(
+            room.lock().state.seats,
+            [Some(1), Some(2), Some(3), Some(4)]
+        );
         let told = heard(&inside[PLAYERS].1);
-        assert!(told.iter().any(|m| matches!(m, FromRoom::Notice { text } if text.contains("Every seat"))));
+        assert!(
+            told.iter()
+                .any(|m| matches!(m, FromRoom::Notice { text } if text.contains("Every seat")))
+        );
         assert!(room.join(guest("late"), Coming::Viewer).is_err());
         assert!(room.join(profile("host"), Coming::Host).is_ok());
     }
@@ -1994,11 +2447,23 @@ mod tests {
         let room = open(&rooms, true);
         let (id, rx) = room.join(guest("A"), Coming::Viewer).expect("someone");
         for _ in 0..30 {
-            room.hear(id, ToRoom::Chat { text: "é".repeat(MAX_LINE), reply_to: None });
+            room.hear(
+                id,
+                ToRoom::Chat {
+                    text: "é".repeat(MAX_LINE),
+                    reply_to: None,
+                },
+            );
         }
         let lines: Vec<Line> = heard(&rx)
             .into_iter()
-            .filter_map(|m| if let FromRoom::Chat(line) = m { Some(line) } else { None })
+            .filter_map(|m| {
+                if let FromRoom::Chat(line) = m {
+                    Some(line)
+                } else {
+                    None
+                }
+            })
             .collect();
         assert_eq!(lines.len(), 12, "so many in ten seconds");
         assert!(lines.iter().all(|l| l.text.len() <= MAX_LINE));
@@ -2013,7 +2478,12 @@ mod tests {
         assert!(rx.0.lock().closed && rx.try_next().is_none());
         let (tx, rx) = outbox();
         let frame: Arc<[u8]> = vec![0; 200 * 1024].into();
-        assert_eq!((0..100).filter(|_| tx.send_binary(Arc::clone(&frame))).count(), 10);
+        assert_eq!(
+            (0..100)
+                .filter(|_| tx.send_binary(Arc::clone(&frame)))
+                .count(),
+            10
+        );
         assert!(rx.try_next().is_some());
         assert!(tx.send_binary(frame), "there is room again");
     }
@@ -2022,13 +2492,19 @@ mod tests {
     fn a_camera_that_lost_a_frame_goes_on_at_its_next_key_frame() {
         let (tx, rx) = outbox();
         let camera = |sender: u32, key: u8| {
-            let frame = forge_stream::room::encode_client_frame(MEDIA_VIDEO, key, &[1, 2, 3]).unwrap();
+            let frame =
+                forge_stream::room::encode_client_frame(MEDIA_VIDEO, key, &[1, 2, 3]).unwrap();
             tx.send_binary(prefix_sender(sender, &frame).into())
         };
-        let voice = forge_stream::room::encode_client_frame(forge_stream::room::MEDIA_AUDIO_OPUS, 0, &[1]).unwrap();
+        let voice =
+            forge_stream::room::encode_client_frame(forge_stream::room::MEDIA_AUDIO_OPUS, 0, &[1])
+                .unwrap();
         assert!(camera(1, 1));
         assert_eq!((0..100).filter(|_| camera(1, 0)).count(), VIDEO_QUEUE - 1);
-        assert!(tx.send_binary(prefix_sender(1, &voice).into()), "a voice still has room");
+        assert!(
+            tx.send_binary(prefix_sender(1, &voice).into()),
+            "a voice still has room"
+        );
         while rx.try_next().is_some() {}
         assert!(!camera(1, 0), "this one needs the one that was left out");
         assert!(camera(2, 0), "another camera is whole");
@@ -2052,8 +2528,16 @@ mod tests {
         while v_rx.try_next().is_some() {}
 
         // Media state broadcast.
-        room.hear(h_id, ToRoom::Media { camera: true, mic: true });
-        let Some(Out::Text(state_msg)) = v_rx.try_next() else { panic!("expected state") };
+        room.hear(
+            h_id,
+            ToRoom::Media {
+                camera: true,
+                mic: true,
+            },
+        );
+        let Some(Out::Text(state_msg)) = v_rx.try_next() else {
+            panic!("expected state")
+        };
         let Some(FromRoom::State { room: state }) = FromRoom::parse(&state_msg) else {
             panic!("expected RoomState");
         };
@@ -2069,11 +2553,21 @@ mod tests {
         )
         .expect("frame");
         assert!(room.relay_media(v_id, &frame));
-        assert!(v_rx.try_next().is_none(), "sender must not receive own frame");
-        let Some(Out::Binary(got)) = h_rx.try_next() else { panic!("expected binary") };
+        assert!(
+            v_rx.try_next().is_none(),
+            "sender must not receive own frame"
+        );
+        let Some(Out::Binary(got)) = h_rx.try_next() else {
+            panic!("expected binary")
+        };
         assert_eq!(
             forge_stream::room::decode_server_frame(&got),
-            Some((v_id, forge_stream::room::MEDIA_AUDIO_OPUS, 0, &[9, 8, 7][..]))
+            Some((
+                v_id,
+                forge_stream::room::MEDIA_AUDIO_OPUS,
+                0,
+                &[9, 8, 7][..]
+            ))
         );
 
         // Malformed / oversized frames are rejected.

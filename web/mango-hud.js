@@ -59,7 +59,7 @@ export class MangoHud {
         <span class="mh-val"><span data-k="fps">--</span><sup class="mh-sup">FPS</sup></span>
         <span class="mh-val"><span data-k="ft">--</span><sup class="mh-sup">ms</sup></span>
 
-        <span class="mh-lbl mh-amber">NET</span>
+        <span class="mh-lbl mh-amber" data-k="net_lbl">NET</span>
         <span class="mh-val"><span data-k="mbps">--</span><sup class="mh-sup">Mbps</sup></span>
         <span class="mh-val"><span data-k="rtt">--</span><sup class="mh-sup">ms</sup></span>
       </div>
@@ -171,6 +171,7 @@ export class MangoHud {
     if (data.info) this.info = data.info;
     if (typeof data.clientFps === "number") this.clientFps = data.clientFps;
     if (data.codec) this.codec = data.codec;
+    if (data.transport) this.transport = data.transport;
     // Fallback frametime sample when requestVideoFrameCallback is unavailable or canvas sink is active.
     if (!this.vfcReceiving && this.mode === "Detailed") {
       const fps = this.clientFps || this.latest?.encoded_fps || 0;
@@ -235,6 +236,7 @@ export class MangoHud {
     setAll(this.detailEl, "cpu", cpuPct !== null ? `${cpuPct}%` : "--%");
     setAll(this.detailEl, "ram", memUsedGb !== null ? `${memUsedGb}G` : "--G");
     setAll(this.detailEl, "codec_lbl", this.#shortCodec());
+    setAll(this.detailEl, "net_lbl", this.transport === "webtransport" ? "WT" : this.transport === "websockets" ? "WS" : "NET");
     setAll(this.detailEl, "fps", fps > 0 ? String(Math.round(fps)) : "--");
     setAll(this.detailEl, "ft", recentFt > 0 ? recentFt.toFixed(1) : "--");
     setAll(this.detailEl, "mbps", mbps !== null ? mbps.toFixed(2) : "--");

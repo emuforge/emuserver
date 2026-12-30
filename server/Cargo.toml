@@ -13,8 +13,9 @@ path = "src/main.rs"
 
 [dependencies]
 axum = { version = "0.8", features = ["ws"] }
-# Base64url of the JWTs and keys of an OpenID Connect provider (oidc.rs).
+# Base64url of the JWTs and keys of an OpenID Connect provider (oidc.rs) and WebTransport tickets.
 base64 = "0.22"
+bytes = "1"
 forge-app = { path = "../../forge/crates/forge-app" }
 forge-c = { path = "../../forge/crates/forge-c" }
 forge-disc = { path = "../../forge/crates/forge-disc" }
@@ -44,9 +45,16 @@ tokio-util = { version = "0.7", features = ["io"] }
 ureq = { version = "3.1", default-features = false, features = ["rustls"] }
 axum-server = { version = "0.9.2", default-features = false, features = ["tls-rustls-no-provider"] }
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+# MIT OR Apache-2.0: QUIC / HTTP/3 WebTransport server and ephemeral <14-day ECDSA certificates.
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+web-transport-proto = "0.7"
+# MPL-2.0: Selkies WebTransport wire framing and Reed-Solomon FEC parity sharding.
+selkies-wt = { git = "https://github.com/selkies-project/selkies", rev = "b069c6306790ba4ff474769853763900190f5213" }
 
 [dev-dependencies]
 wat = "1"
 zip = { version = "9.9", default-features = false, features = ["deflate"] }
 tempfile = "3"
 ureq = { version = "3.1", default-features = false }
+url = "2"

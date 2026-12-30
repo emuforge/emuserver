@@ -24,9 +24,9 @@ futures = "0.3"
 log = "0.4"
 parking_lot = "0.12"
 # MPL-2.0: Selkies, from its own repository at a pinned commit; nothing of it is kept beside emuserver.
-pcmflux = { git = "https://github.com/selkies-project/selkies", rev = "ee2d3e7ae06bc518f11f077ddf5c3c5d3d2f0e07", default-features = false, features = ["pulse"] }
-pixelflux = { git = "https://github.com/selkies-project/selkies", rev = "ee2d3e7ae06bc518f11f077ddf5c3c5d3d2f0e07", default-features = false, features = ["gpl"] }
-selkies = { git = "https://github.com/selkies-project/selkies", rev = "ee2d3e7ae06bc518f11f077ddf5c3c5d3d2f0e07" }
+pcmflux = { git = "https://github.com/selkies-project/selkies", rev = "b069c6306790ba4ff474769853763900190f5213", default-features = false, features = ["pulse"] }
+pixelflux = { git = "https://github.com/selkies-project/selkies", rev = "b069c6306790ba4ff474769853763900190f5213", default-features = false, features = ["gpl"] }
+selkies = { git = "https://github.com/selkies-project/selkies", rev = "b069c6306790ba4ff474769853763900190f5213" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
@@ -41,9 +41,9 @@ forge-state = { path = "../../forge/crates/forge-state" }
 forge-zip = { path = "../../forge/crates/forge-zip" }
 
 [patch.crates-io]
-openh264-sys2 = { git = "https://github.com/selkies-project/selkies", rev = "ee2d3e7ae06bc518f11f077ddf5c3c5d3d2f0e07" }
-rtc-dtls = { git = "https://github.com/selkies-project/selkies", rev = "ee2d3e7ae06bc518f11f077ddf5c3c5d3d2f0e07" }
-rtc-ice = { git = "https://github.com/selkies-project/selkies", rev = "ee2d3e7ae06bc518f11f077ddf5c3c5d3d2f0e07" }
-rtc-sctp = { git = "https://github.com/selkies-project/selkies", rev = "ee2d3e7ae06bc518f11f077ddf5c3c5d3d2f0e07" }
-rtc-srtp = { git = "https://github.com/selkies-project/selkies", rev = "ee2d3e7ae06bc518f11f077ddf5c3c5d3d2f0e07" }
-rtc-turn = { git = "https://github.com/selkies-project/selkies", rev = "ee2d3e7ae06bc518f11f077ddf5c3c5d3d2f0e07" }
+openh264-sys2 = { git = "https://github.com/selkies-project/selkies", rev = "b069c6306790ba4ff474769853763900190f5213" }
+rtc-dtls = { git = "https://github.com/selkies-project/selkies", rev = "b069c6306790ba4ff474769853763900190f5213" }
+rtc-ice = { git = "https://github.com/selkies-project/selkies", rev = "b069c6306790ba4ff474769853763900190f5213" }
+rtc-sctp = { git = "https://github.com/selkies-project/selkies", rev = "b069c6306790ba4ff474769853763900190f5213" }
+rtc-srtp = { git = "https://github.com/selkies-project/selkies", rev = "b069c6306790ba4ff474769853763900190f5213" }
+rtc-turn = { git = "https://github.com/selkies-project/selkies", rev = "b069c6306790ba4ff474769853763900190f5213" }

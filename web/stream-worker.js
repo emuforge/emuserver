@@ -6,6 +6,8 @@
 // for the game, as an object), `stop`. To the page: `video` (a VideoFrame, which the page closes),
 // `sound` (16-bit pairs at 48 kHz), `game` (the game's own messages, as text), `closed`.
 
+importScripts("./wt-repair.js", "./wt-socket.js");
+
 const ITEM = { none: 0, mediaText: 1, video: 2, audio: 3, reset: 4, gameText: 5, quiet: 6 };
 const POLL_MS = 25;
 // A decoder further behind than this many frames skips to the next key frame: late frames are not shown.
@@ -13,6 +15,9 @@ const MOST_QUEUED = 4;
 
 let fs = null;
 let media = null;
+let mediaEpoch = 0;
+let mediaUrls = null;
+let activeTransport = "websockets";
 let game = null;
 let video = null;
 let audio = null;
@@ -191,22 +196,25 @@ function lost(which, why) {
   self.postMessage({ type: "closed", which, reason: why });
 }
 
-async function connect(msg) {
-  const { instance } = await WebAssembly.instantiateStreaming(fetch(msg.wasm), {});
-  fs = instance.exports;
-  newVideo();
-  newAudio();
-
-  media = new WebSocket(msg.media);
-  media.binaryType = "arraybuffer";
-  media.onopen = () => {
+function wireMedia(sock, epoch, kind) {
+  if (closed || epoch !== mediaEpoch) {
+    sock.onclose = null;
+    sock.close();
+    return;
+  }
+  media = sock;
+  activeTransport = kind;
+  self.postMessage({ type: "transport", transport: kind });
+  const opened = () => {
+    if (closed || epoch !== mediaEpoch) return;
     // Advertise page-level RTT pings ahead of START_VIDEO so reverse proxies terminating
     // WebSocket protocol pings do not distort Selkies' congestion control RTT floor.
     send(media, "_ping,1");
     fs.fs_opened();
     drain();
   };
-  media.onmessage = (ev) => {
+  sock.onmessage = (ev) => {
+    if (closed || epoch !== mediaEpoch) return;
     counts.messages++;
     if (typeof ev.data === "string" && ev.data.startsWith("_ping,")) {
       send(media, `_pong,${ev.data.slice(6)}`);
@@ -226,7 +234,45 @@ async function connect(msg) {
     else fs.fs_binary(put(new Uint8Array(ev.data)), now());
     drain();
   };
-  media.onclose = () => lost("media", "The stream closed");
+  sock.onclose = () => {
+    if (epoch !== mediaEpoch) return;
+    lost("media", "The stream closed");
+  };
+  if (sock.readyState === 1) opened();
+  else sock.onopen = opened;
+}
+
+async function openMedia(wantTransport) {
+  const epoch = ++mediaEpoch;
+  if (media) {
+    media.onclose = null;
+    media.close();
+    media = null;
+  }
+  if (wantTransport === "webtransport" && mediaUrls?.wtOffer && typeof WebTransport !== "undefined") {
+    try {
+      const wt = await WebTransportSocket.open(mediaUrls.wtOffer, mediaUrls.wtLine);
+      wireMedia(wt, epoch, "webtransport");
+      return;
+    } catch (e) {
+      if (closed || epoch !== mediaEpoch) return;
+      counts.wtFallback = String(e?.message || e);
+    }
+  }
+  if (closed || epoch !== mediaEpoch) return;
+  const ws = new WebSocket(mediaUrls.media);
+  ws.binaryType = "arraybuffer";
+  wireMedia(ws, epoch, "websockets");
+}
+
+async function connect(msg) {
+  const { instance } = await WebAssembly.instantiateStreaming(fetch(msg.wasm), {});
+  fs = instance.exports;
+  newVideo();
+  newAudio();
+
+  mediaUrls = { media: msg.media, wtOffer: msg.wtOffer || null, wtLine: msg.wtLine || null };
+  openMedia(msg.transport === "webtransport" ? "webtransport" : "websockets");
 
   game = new WebSocket(msg.game);
   game.onmessage = (ev) => typeof ev.data === "string" && self.postMessage({ type: "game", text: ev.data });
@@ -262,6 +308,12 @@ self.onmessage = (ev) => {
     drain();
   } else if (msg.type === "game") {
     send(game, JSON.stringify(msg.message));
+  } else if (msg.type === "switch_transport" && fs && mediaUrls) {
+    const want = msg.transport === "webtransport" ? "webtransport" : "websockets";
+    if (want !== activeTransport) {
+      newVideo();
+      openMedia(want);
+    }
   } else if (msg.type === "pcmPort") {
     pcmPort = msg.port;
   } else if (msg.type === "stop") {

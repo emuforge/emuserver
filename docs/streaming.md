@@ -34,20 +34,25 @@ The page plays them with the app's own code, the same that the native app plays 
 
 ## Transports (WebSockets, WebTransport, WebRTC)
 
-Today, `emuserver-session` and its clients stream over **WebSockets** (`/api/websockets`, proxied over each session's
-private Unix domain socket by `emuserver`), which works over standard port `8443` and behind HTTP reverse proxies or
-CGNAT tunnels without extra UDP ports.
+By default, `emuserver-session` and its clients stream over **WebSockets** (`/api/websockets`, proxied over each
+session's private Unix domain socket by `emuserver`), which works over standard port `8443` and behind HTTP reverse
+proxies or CGNAT tunnels without extra UDP ports.
 
-`emuserver-session` tracks Selkies HEAD (`selkies-wt` and `selkies-rtc` are already present in its dependency graph),
-laying the foundation for two planned low-latency UDP transports:
-
-- **WebTransport (Phase 1):** reuses Selkies' `WsService` data plane over QUIC/HTTP/3 datagrams with FEC parity on a
-  single UDP port (`8443/udp`), with automatic fallback to WebSockets when UDP is blocked. Requires a shared `quinn`
-  HTTP/3 listener in `emuserver`, ticket/liveness routes (`/api/streams/{id}/webtransport` and `.../line`), and
-  `selkies-wt` integration in `forge-stream` and `web/stream-worker.js`.
-- **WebRTC (Phase 2):** adds ICE/STUN/TURN NAT traversal and broad browser fallback (including browsers without
-  WebTransport). Requires an `AppDisplayPlane` / `AppMediaPipeline` adapter in `selkies::ws::app` for `WebRtcService`,
-  signaling routes and TURN config in `emuserver`, and `RTCPeerConnection` / `selkies-rtc` client paths.
+- **WebTransport (opt-in, UDP):** Enable with `EMUSERVER_WEBTRANSPORT=true` (and publish `8443:8443/udp`, or set an
+  explicit `EMUSERVER_WEBTRANSPORT_PORT`). `emuserver` opens a single shared `quinn` QUIC/HTTP/3 UDP listener with an
+  auto-rotating 13-day ECDSA certificate pinned by SHA-256 hash (`serverCertificateHashes`) and bridges Selkies'
+  `WsService` data plane over unreliable QUIC datagrams with Reed-Solomon FEC parity (`selkies-wt`) for video,
+  unreliable Opus audio datagrams, and a reliable control stream.
+  - **Smoke-tested per client:** Both the browser (`POST /api/webtransport/probe`) and the native app run a real QUIC
+    + UDP datagram echo test before showing the **Transport** (`WebSockets` / `WebTransport`) option in **Streaming**
+    settings. If UDP is blocked, behind a reverse proxy or tunnel, or unsupported by the browser (such as Safari/iOS),
+    the option stays hidden and the client stays on WebSockets automatically.
+  - **Live switching and single-encode mixing:** Switching **Transport** swaps only the media connection in place
+    without restarting the game. In a co-op room, WebTransport and WebSocket participants share the exact same single
+    encode simultaneously.
+- **WebRTC (planned Phase 2):** adds ICE/STUN/TURN NAT traversal and broad browser fallback for UDP over restrictive
+  NATs. Requires an `AppDisplayPlane` / `AppMediaPipeline` adapter in `selkies::ws::app` for `WebRtcService`, signaling
+  routes and TURN config in `emuserver`, and `RTCPeerConnection` / `selkies-rtc` client paths.
 
 A frame that is the same as the one before is not sent again. A paused game or a still screen is sharpened for a moment
 and then costs nothing.
@@ -56,6 +61,9 @@ and then costs nothing.
 
 Every setting is in the menu over a streamed game, under **Streaming**, and each starts on **Auto**:
 
+- **Transport** (shown only when `EMUSERVER_WEBTRANSPORT=true` and the client passes the UDP smoke test) switches
+  this device between **WebSockets** (TCP) and **WebTransport** (low-latency QUIC/UDP with FEC) without restarting the
+  game.
 - **Stream scaling** draws the game at the size it takes on your screen, the way the app draws it in a window. The page
   tells the server the game's size on your screen in real pixels, after the **Video** settings (the shape of the
   picture, whole steps), and the server draws exactly that, with sharp pixels: whole steps stay hard-edged, and only
@@ -95,9 +103,11 @@ A streamed game can be a room that others play in, watch and talk in: [Playing t
   (`forge_app::stream`, the one rule for sizes and bitrates), and says how much of it changed. `capture.rs` stands for
   Selkies' capture, and keeps the encoder settings the game's menu chose when Selkies starts it again. Selkies comes
   from its own repository at the commit `session/Cargo.toml` pins.
-- `server/src/streams.rs`: starts and ends sessions.
-- `web/stream-worker.js` and `web/stream-client.js`: the page's worker, with the sockets and WebCodecs, and the game as
-  the page sees it.
+- `server/src/streams.rs`: starts and ends sessions. `server/src/wt.rs`: shared `quinn` QUIC/HTTP/3 WebTransport
+  listener, ephemeral 13-day ECDSA certificate rotation, UDP smoke-test probe, and `selkies-wt` FEC bridge to each
+  session's private Unix socket.
+- `web/stream-worker.js`, `web/stream-client.js`, `web/wt-repair.js`, and `web/wt-socket.js`: the page's worker, with
+  the WebSocket and WebTransport (FEC) carriers, WebCodecs, and the game as the page sees it.
 - forge's `forge-stream`: the game's and the room's messages, the stream's receiving side (`selkies`), what a
   player decodes (`caps`), and the codec string a decoder is configured with (`codecs`), for the page and the app. The frontend's `stream_play` is
   the game in the app.

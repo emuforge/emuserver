@@ -143,7 +143,8 @@ COPY --from=build /out/bin/ /usr/local/bin/
 # add local files
 COPY root/ /
 
-# ports and volumes: 8000 has no https, and is for a reverse proxy beside it
-EXPOSE 8443
+# ports and volumes: 8000 has no https, and is for a reverse proxy beside it;
+# publish 8443/udp alongside 8443/tcp when EMUSERVER_WEBTRANSPORT=true.
+EXPOSE 8443/tcp 8443/udp
 
 VOLUME /config

@@ -971,7 +971,11 @@ async function refreshLibrary() {
     apiJson("api/server/info").catch(() => null),
   ]);
   if (info) latestServerInfo = info;
-  if (caps) streamCaps = caps;
+  if (caps) {
+    streamCaps = caps;
+    if (caps.webtransport) probeWebTransport("");
+    else setWebTransportAvailable(false);
+  }
   const playableReady = ready.filter(coreCanPlayLocally);
   const playableComing = coming.filter((id) => hasHardwareGpu || !GPU_REQUIRED_WASM_CORES.has(id));
   wasmCoresById = new Map(playableReady.map((c) => [c.id, c]));
@@ -2464,6 +2468,109 @@ function sayDecodes() {
   sendRoom({ type: "decodes", stuck: (activeStream && worker?.stuck) || undefined, plays: decodedNames.filter((_, n) => decodes.codecs[n] !== false) });
 }
 
+// Tells the room which media transport this browser is using so the host sees WebSockets fallbacks.
+function sayTransport() {
+  if (!activeStream || !worker?.transport) return;
+  sendRoom({ type: "transport", transport: worker.transport });
+}
+
+let wtProbeState = null; // null | "pending" | true | false
+
+function setWebTransportAvailable(ok) {
+  wtProbeState = Boolean(ok);
+  if (ui?.ef_set_stream_webtransport) {
+    ui.ef_set_stream_webtransport(ok ? 1 : 0);
+    requestDraw();
+  }
+}
+
+async function probeWebTransport(query = "") {
+  if (wtProbeState === "pending" || typeof wtProbeState === "boolean") return wtProbeState;
+  const host = location.hostname;
+  const local = host === "localhost" || host.endsWith(".localhost") || host === "127.0.0.1" || host === "::1";
+  if (typeof WebTransport === "undefined" || (location.protocol !== "https:" && !local)) {
+    setWebTransportAvailable(false);
+    return false;
+  }
+  wtProbeState = "pending";
+  let ok = false;
+  let transport = null;
+  try {
+    const offerUrl = new URL(`api/webtransport/probe${query}`, document.baseURI);
+    const resp = await fetch(offerUrl, { method: "POST", credentials: "same-origin" });
+    if (resp.ok && resp.status !== 204) {
+      const offer = await resp.json();
+      if (offer?.ticket && Array.isArray(offer.hashes) && offer.hashes.length) {
+        const target = new URL(offerUrl);
+        target.protocol = "https:";
+        if (typeof offer.port === "number" && offer.port > 0) target.port = String(offer.port);
+        target.pathname = `/${offer.ticket}`;
+        target.search = "";
+        const hexToBytes = (hex) => {
+          const out = new Uint8Array(hex.length / 2);
+          for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+          return out;
+        };
+        transport = new WebTransport(target.href, {
+          serverCertificateHashes: offer.hashes.map((h) => ({ algorithm: "sha-256", value: hexToBytes(h) })),
+        });
+        const readyTimer = setTimeout(() => { try { transport.close(); } catch {} }, 2000);
+        try {
+          await transport.ready;
+        } finally {
+          clearTimeout(readyTimer);
+        }
+        try {
+          transport.datagrams.incomingHighWaterMark = 4096;
+        } catch {}
+        const writer = transport.datagrams.writable.getWriter();
+        const reader = transport.datagrams.readable.getReader();
+        const ping = new Uint8Array([0x0b]);
+        let replies = 0;
+        ok = await new Promise((resolve) => {
+          let done = false;
+          const finish = (v) => {
+            if (done) return;
+            done = true;
+            clearTimeout(t);
+            resolve(v);
+          };
+          const t = setTimeout(() => finish(false), 1400);
+          (async () => {
+            try {
+              while (!done) {
+                const { value, done: ended } = await reader.read();
+                if (ended) return finish(false);
+                if (value && value.byteLength >= 1 && value[0] === 0x0b && ++replies >= 5) return finish(true);
+              }
+            } catch {
+              finish(false);
+            }
+          })();
+          (async () => {
+            try {
+              for (let i = 0; i < 8 && !done; i++) {
+                await writer.write(ping);
+                await new Promise((r) => setTimeout(r, 20));
+              }
+            } catch {
+              finish(false);
+            }
+          })();
+        });
+        try { reader.releaseLock(); } catch {}
+        try { writer.releaseLock(); } catch {}
+      }
+    }
+  } catch {
+    ok = false;
+  } finally {
+    try { transport?.close(); } catch {}
+  }
+  setWebTransportAvailable(ok);
+  return ok;
+}
+
 async function probeDecodes() {
   const probes = readOutJson(ui.ef_stream_probes()) || [];
   decodedNames = probes.map(([name]) => name);
@@ -3447,7 +3554,15 @@ function roomHeard(room, text) {
       suggested.free();
     }
     if (msg.type === "welcome") ui.ef_bar_utc_offset(-new Date().getTimezoneOffset());
-    if (msg.type === "welcome") sayDecodes();
+    if (msg.type === "welcome") {
+      sayDecodes();
+      sayTransport();
+      if (msg.room?.webtransport) {
+        probeWebTransport(`?room=${encodeURIComponent(room.id)}&ticket=${encodeURIComponent(msg.ticket)}`);
+      } else {
+        setWebTransportAvailable(false);
+      }
+    }
     // The host's theme is the room's: its guests see the room as the host does.
     if (msg.type === "welcome" && msg.links) {
       const len = ui.ef_theme_lines();
@@ -3531,22 +3646,32 @@ function attachStreamSession(req, summary, invite, isHost) {
   const room = activeRoom;
   const roomId = room && encodeURIComponent(room.id);
   const ticket = room && encodeURIComponent(room.ticket);
+  const wantWt = wtProbeState === true
+    && String(req?.stream_settings?.stream_transport || "").toLowerCase() === "webtransport";
   const sw = new StreamWorker(summary, {
     paths: room
       ? {
           media: `api/rooms/${roomId}/media?ticket=${ticket}`,
+          wtOffer: `api/rooms/${roomId}/webtransport?ticket=${ticket}`,
+          wtLine: `api/rooms/${roomId}/webtransport/line`,
           game: `api/rooms/${roomId}/game?ticket=${ticket}`,
           save: isHost ? `api/streams/${id}/save` : null,
           end: isHost ? `api/rooms/${roomId}` : null,
         }
       : {
           media: `api/streams/${id}/ws`,
+          wtOffer: `api/streams/${id}/webtransport`,
+          wtLine: `api/streams/${id}/webtransport/line`,
           game: `api/streams/${id}/game`,
           save: `api/streams/${id}/save`,
           end: `api/streams/${id}`,
         },
     invite,
     isHost,
+    transport: wantWt ? "webtransport" : "websockets",
+    onTransport() {
+      if (worker === sw) sayTransport();
+    },
     onStatus(status) {
       if (status.shape > 0) coreAspect = status.shape;
       if (status.square > 0) squareAspect = status.square;

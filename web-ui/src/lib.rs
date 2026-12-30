@@ -7,21 +7,21 @@ mod overlay;
 
 use std::cell::RefCell;
 use std::path::Path;
-use std::sync::{Arc, Mutex, PoisonError};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use forge_app::clock::Instant;
-use forge_app::hotkeys::{HotkeyAction, HotkeyTracker, Hotkeys};
-use forge_app::standalone::Waker;
-use forge_app::ui_gpu::{UiBatches, UiFrame};
 use forge_app::control::Control;
+use forge_app::hotkeys::{HotkeyAction, HotkeyTracker, Hotkeys};
 use forge_app::mirror::Game;
 use forge_app::shell::{
     Button, DisplayMetrics, DragPhase, Ended, GameMenu, Held, InputSource, MenuFlow, PadSnapshot,
     Point, Touch, Touched, View,
 };
+use forge_app::standalone::Waker;
 use forge_app::touch_controls::canonical_system;
+use forge_app::ui_gpu::{UiBatches, UiFrame};
 use frontend::core_settings::{resolve_launch_controls, resolve_launch_touch};
 use frontend::draw::{Canvas, Text};
 use frontend::front::Front;
@@ -108,18 +108,24 @@ impl WebState {
     /// The same, for what can end the menu or change the disc: the page does that. `false` when the
     /// menu is not open.
     fn menu_hears(&mut self, hear: impl FnOnce(&mut InGame, &mut Running) -> MenuFlow) -> bool {
-        let Some(flow) = self.menu(hear) else { return false };
+        let Some(flow) = self.menu(hear) else {
+            return false;
+        };
         let menu = self.front.home.in_game();
         let (disc, path) = (menu.disc(), menu.disc_put_in().cloned());
         let stream_changes = menu.take_stream_changes();
         let room_asks = menu.take_room_asks();
         let copy = menu.take_copy();
-        let Some(game) = self.game.as_mut() else { return true };
+        let Some(game) = self.game.as_mut() else {
+            return true;
+        };
         for ask in room_asks {
-            game.actions.push(serde_json::json!({ "action": "room", "message": ask }));
+            game.actions
+                .push(serde_json::json!({ "action": "room", "message": ask }));
         }
         if let Some(text) = copy {
-            game.actions.push(serde_json::json!({ "action": "copy", "text": text }));
+            game.actions
+                .push(serde_json::json!({ "action": "copy", "text": text }));
         }
         for (id, value) in stream_changes {
             game.actions.push(serde_json::json!({
@@ -141,7 +147,9 @@ impl WebState {
 
     /// The player does not want the game that is loading.
     fn cancel_loading(&mut self) {
-        self.front.pending_actions.push(r#"{"action":"cancel_loading"}"#.into());
+        self.front
+            .pending_actions
+            .push(r#"{"action":"cancel_loading"}"#.into());
     }
 
     /// Pushes current viewport scale, safe-area insets, touch mode, and theme preference into the
@@ -165,7 +173,10 @@ impl WebState {
         self.touch_id = None;
         if self.touch_dragging {
             self.touch_dragging = false;
-            if self.menu(|menu, game| menu.drag(DragPhase::End, (0.0, 0.0), game)).is_none() {
+            if self
+                .menu(|menu, game| menu.drag(DragPhase::End, (0.0, 0.0), game))
+                .is_none()
+            {
                 let _ = self.front.drag(DragPhase::End, (0.0, 0.0));
             }
         } else if self.touch_gesture.cancel()
@@ -264,7 +275,10 @@ pub extern "C" fn ef_panic_len() -> usize {
 /// See [`ef_panic_len`].
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_panic_ptr() -> *const u8 {
-    PANIC.lock().unwrap_or_else(PoisonError::into_inner).as_ptr()
+    PANIC
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ptr()
 }
 
 /// Initializes the full emuforge `Front` view in `emuserver` mode.
@@ -530,7 +544,11 @@ pub extern "C" fn ef_set_server_info(ptr: *const u8, len: usize) {
                 item.created_at = k.created_at;
                 item.last_used = k.last_used;
                 item.expires_at = k.expires_at;
-                item.state = if k.state.is_empty() { "active".into() } else { k.state };
+                item.state = if k.state.is_empty() {
+                    "active".into()
+                } else {
+                    k.state
+                };
                 item.role = role;
                 item.can_issue_keys = can_issue_keys;
                 item.is_profile_key = k.is_profile_key;
@@ -677,7 +695,9 @@ pub extern "C" fn ef_set_settings(ptr: *const u8, len: usize) {
         if let Some(meta) = st.front.home.meta_mut() {
             meta.set_sgdb_options(parsed.sgdb_options());
         }
-        st.front.home.set_arcade(parsed.arcade_provider, parsed.arcade_art);
+        st.front
+            .home
+            .set_arcade(parsed.arcade_provider, parsed.arcade_art);
         st.front.home.set_regions(parsed.regions.clone());
         st.front.home.set_favorites(parsed.favorites.clone());
         st.front.home.search_limit_to_tab = parsed.search_limit_to_tab;
@@ -724,7 +744,9 @@ pub extern "C" fn ef_take_hotkeys() -> usize {
 pub extern "C" fn ef_poll_game_hotkeys(mask: u32, connected: u32) -> usize {
     with_state(|st| {
         let masks: &[u32] = if connected != 0 { &[mask] } else { &[] };
-        let poll = st.hotkey_tracker.poll_masks(&st.hotkeys, masks, forge_app::clock::Instant::now());
+        let poll =
+            st.hotkey_tracker
+                .poll_masks(&st.hotkeys, masks, forge_app::clock::Instant::now());
         let triggered: Vec<&'static str> = poll.triggered.iter().map(|a| a.key()).collect();
         let val = serde_json::json!({
             "triggered": triggered,
@@ -742,7 +764,8 @@ pub extern "C" fn ef_poll_game_hotkeys(mask: u32, connected: u32) -> usize {
 pub extern "C" fn ef_hotkey_for_key(code_ptr: *const u8, code_len: usize, alt: u32) -> usize {
     let code = read_str(code_ptr, code_len);
     with_state(|st| {
-        let action: Option<&'static str> = if alt != 0 && (code == "Enter" || code == "NumpadEnter") {
+        let action: Option<&'static str> = if alt != 0 && (code == "Enter" || code == "NumpadEnter")
+        {
             Some("fullscreen")
         } else if code == "Escape" {
             Some("menu")
@@ -810,7 +833,9 @@ enum RoomsTold {
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_rooms_tell(ptr: *const u8, len: usize) {
     use frontend::live_rooms::Asking;
-    let Ok(told) = serde_json::from_str(read_str(ptr, len)) else { return };
+    let Ok(told) = serde_json::from_str(read_str(ptr, len)) else {
+        return;
+    };
     with_state(|st| {
         let home = &mut st.front.home;
         let changed = match told {
@@ -937,7 +962,9 @@ pub extern "C" fn ef_set_games(ptr: *const u8, len: usize) {
         return;
     };
     with_state(|st| {
-        st.front.home.set_remote_entries(games.iter().filter_map(RemoteGame::entry).collect());
+        st.front
+            .home
+            .set_remote_entries(games.iter().filter_map(RemoteGame::entry).collect());
         st.front.mark_changed();
     });
 }
@@ -954,7 +981,9 @@ pub extern "C" fn ef_meta_connected() {
 /// What the server's metadata worker said, as JSON.
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_meta_tell(ptr: *const u8, len: usize) -> u32 {
-    let Ok(tell) = serde_json::from_str::<Tell>(read_str(ptr, len)) else { return 0 };
+    let Ok(tell) = serde_json::from_str::<Tell>(read_str(ptr, len)) else {
+        return 0;
+    };
     with_state(|st| st.remote.teller.tell(tell));
     1
 }
@@ -1014,10 +1043,16 @@ pub extern "C" fn ef_saves_came(ptr: *const u8, len: usize) {
         all: Vec<SavedGame>,
         error: Option<String>,
     }
-    let Ok(came) = serde_json::from_str::<Came>(read_str(ptr, len)) else { return };
+    let Ok(came) = serde_json::from_str::<Came>(read_str(ptr, len)) else {
+        return;
+    };
     with_state(|st| match came.file {
-        Some(file) => st.front.saves_came(&file, came.error.map_or(Ok(came.saves), Err)),
-        None => st.front.all_saves_came(came.error.map_or(Ok(came.all), Err)),
+        Some(file) => st
+            .front
+            .saves_came(&file, came.error.map_or(Ok(came.saves), Err)),
+        None => st
+            .front
+            .all_saves_came(came.error.map_or(Ok(came.all), Err)),
     });
 }
 
@@ -1028,7 +1063,10 @@ pub extern "C" fn ef_inspect() -> usize {
     with_state(|st| {
         let mut out = forge_app::ui_inspect::UiRecorder::new();
         let size = st.size;
-        if st.menu(|menu, game| menu.inspect(size, game, &mut out)).is_none() {
+        if st
+            .menu(|menu, game| menu.inspect(size, game, &mut out))
+            .is_none()
+        {
             st.front.inspect(size, &mut out);
         }
         let display = DisplayMetrics {
@@ -1037,7 +1075,11 @@ pub extern "C" fn ef_inspect() -> usize {
             touch: st.touch,
             dark_mode: None,
         };
-        st.out_buf = out.finish(st.size, display).to_json(None, true).to_string().into_bytes();
+        st.out_buf = out
+            .finish(st.size, display)
+            .to_json(None, true)
+            .to_string()
+            .into_bytes();
         st.out_buf.len()
     })
 }
@@ -1046,7 +1088,10 @@ pub extern "C" fn ef_inspect() -> usize {
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_emulator_icon(ptr: *const u8, len: usize) -> usize {
     let id = read_str(ptr, len);
-    let icon = frontend::SYSTEMS.iter().find(|s| s.emulator_id() == Some(id)).and_then(|s| s.icon_png());
+    let icon = frontend::SYSTEMS
+        .iter()
+        .find(|s| s.emulator_id() == Some(id))
+        .and_then(|s| s.icon_png());
     with_state(|st| {
         st.out_buf = icon.unwrap_or_default();
         st.out_buf.len()
@@ -1063,8 +1108,14 @@ pub extern "C" fn ef_qr_png(ptr: *const u8, len: usize) -> usize {
         name: String,
         browser: bool,
     }
-    let Ok(wanted) = serde_json::from_str::<Wanted>(read_str(ptr, len)) else { return 0 };
-    let what = if wanted.browser { "Scan to open the games in a browser" } else { "Scan with the emuforge app: Pair with a Server" };
+    let Ok(wanted) = serde_json::from_str::<Wanted>(read_str(ptr, len)) else {
+        return 0;
+    };
+    let what = if wanted.browser {
+        "Scan to open the games in a browser"
+    } else {
+        "Scan with the emuforge app: Pair with a Server"
+    };
     let png = frontend::qr::picture(&wanted.text, [what, &wanted.name]);
     with_state(|st| {
         st.out_buf = png.unwrap_or_default();
@@ -1111,9 +1162,16 @@ pub extern "C" fn ef_game_comes(ptr: *const u8, len: usize) -> usize {
         #[serde(default)]
         streamed: bool,
     }
-    let Ok(comes) = serde_json::from_str::<Comes>(read_str(ptr, len)) else { return 0 };
+    let Ok(comes) = serde_json::from_str::<Comes>(read_str(ptr, len)) else {
+        return 0;
+    };
     with_state(|st| {
-        let game = Game { id: comes.id, title: comes.title, frame_rate: 60.0, changes_discs: false };
+        let game = Game {
+            id: comes.id,
+            title: comes.title,
+            frame_rate: 60.0,
+            changes_discs: false,
+        };
         let mut running = match Running::new(comes.hello, &game, &comes.system, comes.streamed) {
             Ok(running) => running,
             Err(e) => {
@@ -1153,15 +1211,28 @@ pub extern "C" fn ef_game_runs(ptr: *const u8, len: usize) {
         #[serde(default)]
         info: serde_json::Value,
     }
-    let Ok(Runs { id, title, frame_rate, changes_discs, info }) =
-        serde_json::from_str(read_str(ptr, len))
+    let Ok(Runs {
+        id,
+        title,
+        frame_rate,
+        changes_discs,
+        info,
+    }) = serde_json::from_str(read_str(ptr, len))
     else {
         return;
     };
     with_state(|st| {
         if let Some(running) = st.game.as_mut() {
             // The core said what it is before, so this is as good.
-            let _ = running.runs(&Game { id, title, frame_rate, changes_discs }, &info);
+            let _ = running.runs(
+                &Game {
+                    id,
+                    title,
+                    frame_rate,
+                    changes_discs,
+                },
+                &info,
+            );
         }
     });
 }
@@ -1170,9 +1241,13 @@ pub extern "C" fn ef_game_runs(ptr: *const u8, len: usize) {
 /// `[[buttons, [axes], [lt, rt]], ...]`.
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_game_input(ptr: *const u8, len: usize) -> usize {
-    let Ok(held) = serde_json::from_str(read_str(ptr, len)) else { return 0 };
+    let Ok(held) = serde_json::from_str(read_str(ptr, len)) else {
+        return 0;
+    };
     with_state(|st| {
-        let Some(running) = st.game.as_mut() else { return 0 };
+        let Some(running) = st.game.as_mut() else {
+            return 0;
+        };
         let players: Vec<_> = running
             .players(&held)
             .into_iter()
@@ -1187,7 +1262,9 @@ pub extern "C" fn ef_game_input(ptr: *const u8, len: usize) -> usize {
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_picture_shader(which: u32) -> usize {
     with_state(|st| {
-        st.out_buf = forge_app::picture::shaders()[usize::from(which != 0)].clone().into_bytes();
+        st.out_buf = forge_app::picture::shaders()[usize::from(which != 0)]
+            .clone()
+            .into_bytes();
         st.out_buf.len()
     })
 }
@@ -1205,9 +1282,17 @@ pub extern "C" fn ef_game_place(
 ) -> usize {
     with_state(|st| {
         let (insets, menu_open) = (st.insets, st.menu_open);
-        let Some(running) = st.game.as_mut() else { return 0 };
-        let place =
-            running.place((window_width, window_height), (width, height), core, square, insets, menu_open);
+        let Some(running) = st.game.as_mut() else {
+            return 0;
+        };
+        let place = running.place(
+            (window_width, window_height),
+            (width, height),
+            core,
+            square,
+            insets,
+            menu_open,
+        );
         st.out_buf = place.iter().flat_map(|at| at.to_le_bytes()).collect();
         st.out_buf.len()
     })
@@ -1232,8 +1317,17 @@ pub extern "C" fn ef_game_touch(
             return 0;
         }
         let insets = st.insets;
-        let Some(running) = st.game.as_mut() else { return 0 };
-        running.touch_event(phase, id, (x, y), (window_width, window_height), insets, (core, square))
+        let Some(running) = st.game.as_mut() else {
+            return 0;
+        };
+        running.touch_event(
+            phase,
+            id,
+            (x, y),
+            (window_width, window_height),
+            insets,
+            (core, square),
+        )
     })
 }
 
@@ -1244,7 +1338,9 @@ pub extern "C" fn ef_game_controller(ptr: *const u8, len: usize) -> u32 {
     let hint = read_str(ptr, len);
     let hint = (!hint.is_empty()).then_some(hint);
     with_state(|st| {
-        let Some(running) = st.game.as_mut() else { return 0 };
+        let Some(running) = st.game.as_mut() else {
+            return 0;
+        };
         u32::from(running.set_controller_hint(hint))
     })
 }
@@ -1267,8 +1363,12 @@ pub extern "C" fn ef_game_touch_tap(game_width: u32, game_height: u32) -> usize 
         if st.menu_open || st.loading.is_some() {
             return 0;
         }
-        let Some(running) = st.game.as_mut() else { return 0 };
-        let Some(val) = running.poll_touch_tap((game_width, game_height)) else { return 0 };
+        let Some(running) = st.game.as_mut() else {
+            return 0;
+        };
+        let Some(val) = running.poll_touch_tap((game_width, game_height)) else {
+            return 0;
+        };
         st.out_buf = val.to_string().into_bytes();
         st.out_buf.len()
     })
@@ -1286,7 +1386,9 @@ pub extern "C" fn ef_touch_overlay(
 ) -> usize {
     with_state(|st| {
         let (insets, menu_open) = (st.insets, st.menu_open);
-        let Some(running) = st.game.as_mut() else { return 0 };
+        let Some(running) = st.game.as_mut() else {
+            return 0;
+        };
         let Some(val) = running.update_touch_overlay(
             (window_width, window_height),
             insets,
@@ -1305,10 +1407,14 @@ pub extern "C" fn ef_touch_overlay(
 /// Opens the app's own menu over the game, which is held.
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_menu_open(ptr: *const u8, len: usize) {
-    let Ok(opening) = serde_json::from_str(read_str(ptr, len)) else { return };
+    let Ok(opening) = serde_json::from_str(read_str(ptr, len)) else {
+        return;
+    };
     with_state(|st| {
         st.cancel_touch();
-        let Some(running) = st.game.as_mut() else { return };
+        let Some(running) = st.game.as_mut() else {
+            return;
+        };
         running.clear_touch();
         running.opens(&opening);
         let menu = st.front.home.in_game();
@@ -1331,7 +1437,9 @@ pub extern "C" fn ef_room_heard(ptr: *const u8, len: usize) -> usize {
         #[serde(default)]
         games: Vec<(String, String)>,
     }
-    let Ok(heard) = serde_json::from_str::<Heard>(read_str(ptr, len)) else { return 0 };
+    let Ok(heard) = serde_json::from_str::<Heard>(read_str(ptr, len)) else {
+        return 0;
+    };
     with_state(|st| {
         let menu = st.front.home.in_game();
         let mut beep = false;
@@ -1339,7 +1447,8 @@ pub extern "C" fn ef_room_heard(ptr: *const u8, len: usize) -> usize {
             forge_stream::room::FromRoom::Welcome { ref room, .. } => {
                 let id = room.id.clone();
                 let address = |token: &str| format!("{}#room={id}&invite={token}", heard.address);
-                let Some((mut view, _)) = frontend::room_menu::RoomView::welcome(heard.message, address)
+                let Some((mut view, _)) =
+                    frontend::room_menu::RoomView::welcome(heard.message, address)
                 else {
                     return 0;
                 };
@@ -1367,7 +1476,9 @@ pub extern "C" fn ef_room_heard(ptr: *const u8, len: usize) -> usize {
         {
             st.front.home.set_room_theme(room.state.theme.as_deref());
         }
-        st.out_buf = serde_json::json!({ "toast": toast, "beep": beep }).to_string().into_bytes();
+        st.out_buf = serde_json::json!({ "toast": toast, "beep": beep })
+            .to_string()
+            .into_bytes();
         st.out_buf.len()
     })
 }
@@ -1388,9 +1499,21 @@ fn sync_picker(st: &mut WebState) {
     } else if !open && st.front.home.picker_open() {
         st.front.home.close_picker();
     }
-    let playing = st.front.home.in_game().room().map(|room| room.state.game.id.clone());
-    if let Some(game_id) = st.front.home.take_picked().filter(|id| Some(id) != playing.as_ref()) {
-        st.bar_does.push(frontend::room_ui::UiDoes::Room(forge_stream::room::ToRoom::ChangeGame { game_id }));
+    let playing = st
+        .front
+        .home
+        .in_game()
+        .room()
+        .map(|room| room.state.game.id.clone());
+    if let Some(game_id) = st
+        .front
+        .home
+        .take_picked()
+        .filter(|id| Some(id) != playing.as_ref())
+    {
+        st.bar_does.push(frontend::room_ui::UiDoes::Room(
+            forge_stream::room::ToRoom::ChangeGame { game_id },
+        ));
         st.bar.close_games();
         st.front.home.close_picker();
     }
@@ -1424,7 +1547,11 @@ fn draw_picker(st: &mut WebState, pixels: &mut [u8], size: (u32, u32), area: fro
 
 /// Whether the room shows over the game: one started for co-op, or one that others joined.
 fn bar_shows(st: &mut WebState) -> bool {
-    st.front.home.in_game().room().is_some_and(|room| room.state.listed || room.state.members.len() > 1)
+    st.front
+        .home
+        .in_game()
+        .room()
+        .is_some_and(|room| room.state.listed || room.state.members.len() > 1)
 }
 
 /// Whether any pixel of two rows of the same length differs. Never inlined: by itself it is compiled to
@@ -1432,7 +1559,10 @@ fn bar_shows(st: &mut WebState) -> bool {
 #[inline(never)]
 fn differs(a: &[u8], b: &[u8]) -> bool {
     let word = |c: &[u8]| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]);
-    a.chunks_exact(4).zip(b.chunks_exact(4)).fold(0, |acc, (a, b)| acc | (word(a) ^ word(b))) != 0
+    a.chunks_exact(4)
+        .zip(b.chunks_exact(4))
+        .fold(0, |acc, (a, b)| acc | (word(a) ^ word(b)))
+        != 0
 }
 
 /// Draws the room's UI at the window's size and the page's pixel ratio when it changed, and gives how many
@@ -1443,7 +1573,11 @@ pub extern "C" fn ef_bar_draw(width: u32, height: u32, scale: f32) -> usize {
     with_state(|st| {
         let shows = bar_shows(st);
         st.bar.set_scale(scale);
-        if st.bar.wants_art() && st.art_at.is_none_or(|at| at.elapsed() >= std::time::Duration::from_millis(400)) {
+        if st.bar.wants_art()
+            && st
+                .art_at
+                .is_none_or(|at| at.elapsed() >= std::time::Duration::from_millis(400))
+        {
             st.art_at = Some(forge_app::clock::Instant::now());
             if let Some(room) = st.front.home.in_game().room().cloned() {
                 let art = st.front.home.room_art(&[room.state.game.id.clone()]);
@@ -1454,7 +1588,8 @@ pub extern "C" fn ef_bar_draw(width: u32, height: u32, scale: f32) -> usize {
         let home_moves = st.front.home.picker_open()
             && !st.picker_gpu
             && (View::changed(&st.front.home)
-                || View::next(&st.front.home).is_some_and(|at| at <= forge_app::clock::Instant::now()));
+                || View::next(&st.front.home)
+                    .is_some_and(|at| at <= forge_app::clock::Instant::now()));
         let ((dw, dh), was) = st.bar_drawn;
         let resized = (dw, dh) != (width, height);
         if !resized && was == shows && (!shows || (!st.bar.changed() && !home_moves)) {
@@ -1484,7 +1619,10 @@ pub extern "C" fn ef_bar_draw(width: u32, height: u32, scale: f32) -> usize {
             }
         }
         let empty = vec![0; stride];
-        let first = pixels.chunks_exact(stride).position(|row| differs(row, &empty)).unwrap_or(rows);
+        let first = pixels
+            .chunks_exact(stride)
+            .position(|row| differs(row, &empty))
+            .unwrap_or(rows);
         st.bar_now = (pixels, first);
         let (now, before) = (&st.bar_now.0, &st.bar_before.0);
         let changed = |&row: &usize| {
@@ -1521,7 +1659,9 @@ pub extern "C" fn ef_bar_pointer(x: f32, y: f32, kind: u32) -> u32 {
         if !bar_shows(st) {
             return 0;
         }
-        let Some(room) = st.front.home.in_game().room().cloned() else { return 0 };
+        let Some(room) = st.front.home.in_game().room().cloned() else {
+            return 0;
+        };
         let what = match kind {
             0 => Pointer::Down,
             2 => Pointer::Up,
@@ -1536,10 +1676,15 @@ pub extern "C" fn ef_bar_pointer(x: f32, y: f32, kind: u32) -> u32 {
                 Pointer::Down => {
                     let now = forge_app::clock::Instant::now();
                     let double = st.picker_click.is_some_and(|(when, was)| {
-                        now.duration_since(when) < Duration::from_millis(400) && (was.0 - x).hypot(was.1 - y) < 6.0
+                        now.duration_since(when) < Duration::from_millis(400)
+                            && (was.0 - x).hypot(was.1 - y) < 6.0
                     });
                     st.picker_click = Some((now, (x, y)));
-                    let how = if double { Point::DoubleClick } else { Point::Click };
+                    let how = if double {
+                        Point::DoubleClick
+                    } else {
+                        Point::Click
+                    };
                     let _ = View::point(&mut st.front.home, local, how);
                 }
                 Pointer::Up => {}
@@ -1575,7 +1720,9 @@ pub extern "C" fn ef_bar_inset() -> u32 {
 pub extern "C" fn ef_bar_next_ms() -> u32 {
     with_state(|st| {
         st.bar.next().map_or(0, |at| {
-            at.saturating_duration_since(forge_app::clock::Instant::now()).as_millis().clamp(1, 60_000) as u32
+            at.saturating_duration_since(forge_app::clock::Instant::now())
+                .as_millis()
+                .clamp(1, 60_000) as u32
         })
     })
 }
@@ -1660,13 +1807,17 @@ pub extern "C" fn ef_bar_text(ptr: *const u8, len: usize) {
 /// A button for the room's UI, by its code ([`Button`]'s place).
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_bar_press(code: u32) {
-    let Some(button) = btn_from_code(code) else { return };
+    let Some(button) = btn_from_code(code) else {
+        return;
+    };
     with_state(|st| {
         if st.front.home.picker_open() && button != Button::Start {
             let _ = View::press(&mut st.front.home, button);
             return;
         }
-        let Some(room) = st.front.home.in_game().room().cloned() else { return };
+        let Some(room) = st.front.home.in_game().room().cloned() else {
+            return;
+        };
         let does = st.bar.press(button, &room);
         st.bar_does.extend(does);
     });
@@ -1735,14 +1886,26 @@ pub extern "C" fn ef_bar_live_tiles() -> usize {
 /// "mic": id, "cams": [...], "cam": id}`, with the chosen ones' ids (empty: the system's choice).
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_bar_devices(ptr: *const u8, len: usize) {
-    let Ok(said) = serde_json::from_str::<serde_json::Value>(read_str(ptr, len)) else { return };
+    let Ok(said) = serde_json::from_str::<serde_json::Value>(read_str(ptr, len)) else {
+        return;
+    };
     let text = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_owned();
     let list = |key: &str| {
         (said[key].as_array().into_iter().flatten())
-            .map(|d| frontend::room_ui::Device { id: text(&d["id"]), name: text(&d["name"]) })
+            .map(|d| frontend::room_ui::Device {
+                id: text(&d["id"]),
+                name: text(&d["name"]),
+            })
             .collect()
     };
-    with_state(|st| st.bar.set_devices(list("mics"), &text(&said["mic"]), list("cams"), &text(&said["cam"])));
+    with_state(|st| {
+        st.bar.set_devices(
+            list("mics"),
+            &text(&said["mic"]),
+            list("cams"),
+            &text(&said["cam"]),
+        )
+    });
 }
 
 /// Sets whether a room member is currently speaking (`speaking != 0`).
@@ -1811,9 +1974,13 @@ pub extern "C" fn ef_menu_close() {
 /// The states that the server has in the slots: those whose pictures are still to come.
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_menu_slots(ptr: *const u8, len: usize) -> usize {
-    let Ok(kept) = serde_json::from_str(read_str(ptr, len)) else { return 0 };
+    let Ok(kept) = serde_json::from_str(read_str(ptr, len)) else {
+        return 0;
+    };
     with_state(|st| {
-        let Some(running) = st.game.as_mut() else { return 0 };
+        let Some(running) = st.game.as_mut() else {
+            return 0;
+        };
         st.out_buf = serde_json::to_vec(&running.slots_are(kept)).unwrap_or_default();
         st.menu(|menu, game| menu.slots_changed(game));
         st.out_buf.len()
@@ -1822,7 +1989,13 @@ pub extern "C" fn ef_menu_slots(ptr: *const u8, len: usize) -> usize {
 
 /// The picture of such a state, by the server's number of it.
 #[unsafe(no_mangle)]
-pub extern "C" fn ef_menu_slot_picture(id: f64, ptr: *const u8, len: usize, width: u32, height: u32) {
+pub extern "C" fn ef_menu_slot_picture(
+    id: f64,
+    ptr: *const u8,
+    len: usize,
+    width: u32,
+    height: u32,
+) {
     let rgba = read_bytes(ptr, len).to_vec();
     if rgba.len() != width as usize * height as usize * 4 {
         return;
@@ -1855,8 +2028,13 @@ pub extern "C" fn ef_menu_disc_is(disc: u32) {
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_menu_take_actions() -> usize {
     with_state(|st| {
-        let actions = st.game.as_mut().map(|game| std::mem::take(&mut game.actions));
-        let Some(actions) = actions.filter(|actions| !actions.is_empty()) else { return 0 };
+        let actions = st
+            .game
+            .as_mut()
+            .map(|game| std::mem::take(&mut game.actions));
+        let Some(actions) = actions.filter(|actions| !actions.is_empty()) else {
+            return 0;
+        };
         st.out_buf = serde_json::to_vec(&actions).unwrap_or_default();
         st.out_buf.len()
     })
@@ -1895,9 +2073,15 @@ pub extern "C" fn ef_changed() -> u32 {
             u32::from(st.loading_changed)
         } else if st.menu_open {
             st.menu_hears(|menu, game| menu.turn(game));
-            u32::from(st.menu(|menu, _| menu.tick() | menu.changed()).unwrap_or_default())
+            u32::from(
+                st.menu(|menu, _| menu.tick() | menu.changed())
+                    .unwrap_or_default(),
+            )
         } else {
-            let due = st.front.next().is_some_and(|at| at <= Instant::now() + EARLY);
+            let due = st
+                .front
+                .next()
+                .is_some_and(|at| at <= Instant::now() + EARLY);
             if st.woken.swap(false, Ordering::Relaxed) || due {
                 let _ = st.front.woken();
             }
@@ -1930,7 +2114,9 @@ pub extern "C" fn ef_is_software(ptr: *const u8, len: usize) -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_ui_shader(which: u32) -> usize {
     with_state(|st| {
-        st.out_buf = forge_app::ui_gpu::shaders()[usize::from(which != 0)].clone().into_bytes();
+        st.out_buf = forge_app::ui_gpu::shaders()[usize::from(which != 0)]
+            .clone()
+            .into_bytes();
         st.out_buf.len()
     })
 }
@@ -1978,8 +2164,20 @@ pub extern "C" fn ef_stream_decodes(ptr: *const u8, len: usize) {
         codecs: [Option<bool>; 4],
         full_color: [Option<bool>; 4],
     }
-    let Ok(answers) = serde_json::from_str::<Answers>(read_str(ptr, len)) else { return };
-    frontend::core_settings::set_stream_decodes(forge_stream::caps::Decodes::from_answers(answers.codecs, answers.full_color));
+    let Ok(answers) = serde_json::from_str::<Answers>(read_str(ptr, len)) else {
+        return;
+    };
+    frontend::core_settings::set_stream_decodes(forge_stream::caps::Decodes::from_answers(
+        answers.codecs,
+        answers.full_color,
+    ));
+    with_state(|st| st.front.mark_changed());
+}
+
+/// Records whether both server and browser passed the WebTransport (UDP) smoke test (`1` = available).
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_set_stream_webtransport(on: u32) {
+    frontend::core_settings::set_stream_webtransport_available(on != 0);
     with_state(|st| st.front.mark_changed());
 }
 
@@ -1999,7 +2197,9 @@ pub extern "C" fn ef_picker_gpu(on: u32) {
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_picker_rect() -> usize {
     with_state(|st| {
-        let Some(r) = st.bar.picker().filter(|_| st.front.home.picker_open()) else { return 0 };
+        let Some(r) = st.bar.picker().filter(|_| st.front.home.picker_open()) else {
+            return 0;
+        };
         st.out_buf = serde_json::to_vec(&[r.x, r.y, r.w, r.h]).unwrap_or_default();
         st.out_buf.len()
     })
@@ -2012,7 +2212,8 @@ pub extern "C" fn ef_picker_changed() -> u32 {
         let home = &st.front.home;
         u32::from(
             home.picker_open()
-                && (View::changed(home) || View::next(home).is_some_and(|at| at <= forge_app::clock::Instant::now())),
+                && (View::changed(home)
+                    || View::next(home).is_some_and(|at| at <= forge_app::clock::Instant::now())),
         )
     })
 }
@@ -2045,7 +2246,8 @@ pub extern "C" fn ef_frame_drawn() {
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_draw() -> *const u8 {
     with_state(|st| {
-        st.rgba.resize(st.size.0 as usize * st.size.1 as usize * 4, 0);
+        st.rgba
+            .resize(st.size.0 as usize * st.size.1 as usize * 4, 0);
         if let Some(loading) = &st.loading {
             let theme = st.front.home.active_theme();
             let mut canvas = Canvas::new(&mut st.rgba, st.size);
@@ -2105,7 +2307,9 @@ pub extern "C" fn ef_pad_rest() {
 /// Delivers a standard gamepad/keyboard navigation button press (`0..14`).
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_press(code: u32) {
-    let Some(btn) = btn_from_code(code) else { return };
+    let Some(btn) = btn_from_code(code) else {
+        return;
+    };
     with_state(|st| {
         if st.menu_hears(|menu, game| menu.press(btn, game)) {
             return;
@@ -2221,7 +2425,10 @@ pub extern "C" fn ef_touch(phase: u32, id: i32, x: f64, y: f64) -> u32 {
                     return 0;
                 }
                 if st.touch_dragging {
-                    if st.menu(|menu, game| menu.drag(DragPhase::Move, at, game)).is_none() {
+                    if st
+                        .menu(|menu, game| menu.drag(DragPhase::Move, at, game))
+                        .is_none()
+                    {
                         let _ = st.front.drag(DragPhase::Move, at);
                     }
                     return 1;
@@ -2249,7 +2456,10 @@ pub extern "C" fn ef_touch(phase: u32, id: i32, x: f64, y: f64) -> u32 {
                 st.touch_id = None;
                 if st.touch_dragging {
                     st.touch_dragging = false;
-                    if st.menu(|menu, game| menu.drag(DragPhase::End, at, game)).is_none() {
+                    if st
+                        .menu(|menu, game| menu.drag(DragPhase::End, at, game))
+                        .is_none()
+                    {
                         let _ = st.front.drag(DragPhase::End, at);
                     }
                     return 1;
@@ -2270,9 +2480,7 @@ pub extern "C" fn ef_touch(phase: u32, id: i32, x: f64, y: f64) -> u32 {
                         1
                     }
                     Touched::ScrollEnd => {
-                        if st.loading.is_none()
-                            && st.menu(|menu, _| menu.scroll_end()).is_none()
-                        {
+                        if st.loading.is_none() && st.menu(|menu, _| menu.scroll_end()).is_none() {
                             st.front.scroll_end();
                         }
                         1
@@ -2287,14 +2495,15 @@ pub extern "C" fn ef_touch(phase: u32, id: i32, x: f64, y: f64) -> u32 {
                 st.touch_id = None;
                 if st.touch_dragging {
                     st.touch_dragging = false;
-                    if st.menu(|menu, game| menu.drag(DragPhase::End, at, game)).is_none() {
+                    if st
+                        .menu(|menu, game| menu.drag(DragPhase::End, at, game))
+                        .is_none()
+                    {
                         let _ = st.front.drag(DragPhase::End, at);
                     }
                     1
                 } else if st.touch_gesture.cancel() {
-                    if st.loading.is_none()
-                        && st.menu(|menu, _| menu.scroll_end()).is_none()
-                    {
+                    if st.loading.is_none() && st.menu(|menu, _| menu.scroll_end()).is_none() {
                         st.front.scroll_end();
                     }
                     1
@@ -2350,7 +2559,13 @@ pub extern "C" fn ef_captured_pad(ptr: *const u8, len: usize) {
 /// Returns `1` when the view is actively capturing text input.
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_typing() -> u32 {
-    with_state(|st| if st.menu_open { 0 } else { u32::from(st.front.typing()) })
+    with_state(|st| {
+        if st.menu_open {
+            0
+        } else {
+            u32::from(st.front.typing())
+        }
+    })
 }
 
 /// Whether the player wants the whole screen (2), or no longer (1), since the last time (0).
@@ -2405,7 +2620,9 @@ pub extern "C" fn ef_set_server_streaming(enabled: u32) {
 /// Sets the exact native emulator IDs the connected server can stream (JSON array of strings).
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_set_server_stream_cores(ptr: *const u8, len: usize) {
-    let Ok(list) = serde_json::from_str::<Vec<String>>(read_str(ptr, len)) else { return };
+    let Ok(list) = serde_json::from_str::<Vec<String>>(read_str(ptr, len)) else {
+        return;
+    };
     let next: std::collections::HashSet<String> = list.into_iter().collect();
     with_state(|st| {
         if st.front.home.server_stream_cores != next {
@@ -2420,7 +2637,9 @@ pub extern "C" fn ef_set_server_stream_cores(ptr: *const u8, len: usize) {
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_cycle_stream_stats() -> usize {
     with_state(|st| {
-        let Some(game) = st.game.as_ref() else { return 0 };
+        let Some(game) = st.game.as_ref() else {
+            return 0;
+        };
         let next = st.front.home.in_game().cycle_stream_stats(game);
         st.out_buf = next.into_bytes();
         st.out_buf.len()
@@ -2453,14 +2672,19 @@ pub extern "C" fn ef_take_launch() -> usize {
         else {
             return 0;
         };
-        let game_id = remote::id_of(Path::new(&path)).unwrap_or_default().to_owned();
+        let game_id = remote::id_of(Path::new(&path))
+            .unwrap_or_default()
+            .to_owned();
         let system = frontend::SYSTEMS
             .get(sys_idx)
             .map_or("", |s| s.folder)
             .to_owned();
         let discs = (st.front.home.discs_of(Path::new(&path)).into_iter())
             .filter_map(|(name, at)| {
-                Some(LaunchDisc { game_id: remote::id_of(&at)?.to_owned(), name })
+                Some(LaunchDisc {
+                    game_id: remote::id_of(&at)?.to_owned(),
+                    name,
+                })
             })
             .collect();
         let profile_key = st
@@ -2549,8 +2773,17 @@ pub extern "C" fn ef_take_wanted_images() -> usize {
 
 /// A picture that was asked for: the bytes of its file, or none.
 #[unsafe(no_mangle)]
-pub extern "C" fn ef_set_image(key_ptr: *const u8, key_len: usize, data_ptr: *const u8, data_len: usize) {
+pub extern "C" fn ef_set_image(
+    key_ptr: *const u8,
+    key_len: usize,
+    data_ptr: *const u8,
+    data_len: usize,
+) {
     let file = read_str(key_ptr, key_len).to_owned();
     let bytes = read_bytes(data_ptr, data_len);
-    with_state(|st| st.remote.teller.picture(file, (!bytes.is_empty()).then_some(bytes)));
+    with_state(|st| {
+        st.remote
+            .teller
+            .picture(file, (!bytes.is_empty()).then_some(bytes))
+    });
 }

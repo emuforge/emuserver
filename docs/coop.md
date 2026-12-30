@@ -74,6 +74,12 @@ has none: `Can't decode H.265`, or `H.265 full color` where it is the full color
 game, and have no picture until the host chooses another encoder, or turns full color off, in the
 [Streaming settings](streaming.md#settings-that-set-themselves). The app and the usual browsers decode H.264, the one it starts with.
 
+When the server has [WebTransport](streaming.md#transports-websockets-webtransport-webrtc) enabled
+(`EMUSERVER_WEBTRANSPORT=true`), participants who support UDP and participants who fall back to WebSockets still share
+the same single encoded stream seamlessly. Anyone running on WebSockets is tagged `WebSockets` (or `WS`) on their tile
+and in the People list so the host can tell at a glance who is on TCP fallback (for example on a browser without
+WebTransport or a network blocking UDP).
+
 ## Webcams and voices
 
 Everyone in a room can turn on their camera and their microphone, on their own tile. The others see the camera in their
