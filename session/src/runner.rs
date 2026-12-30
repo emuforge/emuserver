@@ -943,9 +943,11 @@ pub fn run_session(
         }) as DumpSink
     });
 
-    // Attach real-time paced audio sink for `Pace::Own` cores (`xbemu`).
+    // Attach real-time paced audio sink for `Pace::Own` cores (`xbemu`, `ps2emu`, `gcemu`, `dcemu`).
     let _paced_audio = if session.pace() == Pace::Own {
-        let (_sink, feed, guard) = PacedSoundSink::start(Arc::clone(&audio), dump_audio_cb.clone());
+        let sound_rate = session.console_ref().sound_rate();
+        let (_sink, feed, guard) =
+            PacedSoundSink::start(Arc::clone(&audio), sound_rate, dump_audio_cb.clone());
         session.console().sound_feed(feed);
         session.console().run(true);
         Some(guard)
