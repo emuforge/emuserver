@@ -4,6 +4,7 @@
 
 import { GamePicture } from "./game-picture.js";
 import { InterfacePicture, realGpu } from "./interface-picture.js";
+import { createGpuPresenter, registerGpuRenderer } from "./emuforge-gpu.mjs";
 import {
   fetchCore,
   fetchRomCached,
@@ -223,6 +224,15 @@ const gameCanvas = document.getElementById("game-canvas");
 const touchCanvas = document.getElementById("touch-canvas");
 const touchCtx = touchCanvas.getContext("2d");
 let gamePicture = null;
+// Dedicated hardware WebGPU/WebGL2 presenter for GPU-accelerated WASM cores (vexemu, ps1emu, dsemu, n64emu, dcemu).
+const GPU_REQUIRED_WASM_CORES = new Set(["n64emu", "dcemu"]);
+const loadedGpuModules = new Set();
+let hasHardwareGpu = false;
+let gpuCanvas = null;
+let gpuPresenter = null;
+let gpuFrame = null;
+let gpuAt = null;
+let gpuLayoutKey = "";
 const gameToast = document.getElementById("game-toast");
 
 const encoder = new TextEncoder();
@@ -245,16 +255,20 @@ function chooseDrawing() {
       const shaders = [0, 1].map((which) => decoder.decode(readOutBytes(ui.ef_ui_shader(which))));
       onGpu = new InterfacePicture(feCanvas, shaders, {
         onBack() {
+          hasHardwareGpu = true;
           ui.ef_set_gpu(1);
           requestDraw();
         },
         onGone() {
           console.warn("emuforge: the GPU went away, so the CPU draws the interface");
+          hasHardwareGpu = false;
           onGpu = null;
           drawOnCpu();
           resizeCanvas();
+          if (signedIn && !activeGame) refreshLibrary().catch(() => {});
         },
       });
+      hasHardwareGpu = true;
       ui.ef_set_gpu(1);
       startPickerGpu(shaders);
       console.info(`emuforge: the interface is drawn on the GPU (${gpu})`);
@@ -264,6 +278,7 @@ function chooseDrawing() {
     }
   }
   console.info("emuforge: there is no GPU, so the CPU draws the interface");
+  hasHardwareGpu = false;
   drawOnCpu();
   return null;
 }
@@ -331,7 +346,7 @@ let coresById = new Map();
 let wasmCoresById = new Map();
 let gamesById = new Map();
 let lastPadSig = "";
-let streamCaps = { streaming_available: false, native_cores: [], native_core_hellos: {}, default_stream_systems: ["xbox", "n64", "ps2", "dc", "gc", "nx2"], gpu_available: false };
+let streamCaps = { streaming_available: false, native_cores: [], native_core_hellos: {}, default_stream_systems: ["xbox", "ps2", "gc", "nx2"], gpu_available: false };
 let activeStream = null;
 
 const BTN = {
@@ -497,7 +512,7 @@ function lockOut(reason) {
   stopRoomMedia();
   endedReason.textContent = reason || t("ended.defaultReason");
   const others = ["cpu-canvas", "bar-canvas", "picker-canvas", "mango-hud"].map((id) => document.getElementById(id));
-  for (const el of [feCanvas, gameCanvas, touchCanvas, ...others]) el?.classList.add("hidden");
+  for (const el of [feCanvas, gameCanvas, gpuCanvas, touchCanvas, ...others]) el?.classList.add("hidden");
   loginOverlay.classList.add("hidden");
   promptOverlay.classList.add("hidden");
   endedOverlay.classList.remove("hidden");
@@ -582,6 +597,84 @@ function ensureGameCanvasSize() {
   return [gameCanvas.width, gameCanvas.height];
 }
 
+function redrawActiveGamePicture() {
+  gamePicture?.draw();
+  layoutGpuCanvas(true);
+}
+
+function layoutGpuCanvas(reDraw = false) {
+  if (!gpuCanvas || !gpuPresenter || !gpuFrame || !ui) return;
+  const [cw, ch] = ensureGameCanvasSize();
+  const box = gameCanvas.getBoundingClientRect();
+  if (cw <= 0 || ch <= 0 || box.width <= 0 || box.height <= 0) return;
+  const dots = Math.max(1, gpuFrame.width | 0);
+  const lines = Math.max(1, gpuFrame.height | 0);
+  const square = squareAspect || dots / lines;
+  const len = ui.ef_game_place(cw, ch, dots, lines, coreAspect || 4 / 3, square);
+  const [x, y, w, h] = len ? new Int32Array(readOutBytes(len).buffer) : [0, 0, cw, ch];
+  const topPx = ch - y - h;
+  const sx = box.width / cw;
+  const sy = box.height / ch;
+  const key = `${box.left.toFixed(1)},${box.top.toFixed(1)},${cw},${ch},${x},${topPx},${w},${h}`;
+  gpuAt = { x, y: topPx, w, h };
+  if (key !== gpuLayoutKey) {
+    gpuLayoutKey = key;
+    gpuCanvas.style.left = `${box.left + x * sx}px`;
+    gpuCanvas.style.top = `${box.top + topPx * sy}px`;
+    gpuCanvas.style.width = `${w * sx}px`;
+    gpuCanvas.style.height = `${h * sy}px`;
+    gpuPresenter.resize(w, h);
+    if (reDraw) {
+      try {
+        gpuPresenter.present(gpuFrame);
+      } catch {
+        // ignore transient present error during resize
+      }
+    }
+  }
+}
+
+function snapshotGpuIfNeeded() {
+  if (!gpuPresenter || !gpuFrame) return;
+  if (!gpuPresenter._snapshotValid) {
+    try {
+      gpuPresenter.present(gpuFrame);
+      gpuPresenter.snapshot();
+    } catch {
+      // ignore if context was lost
+    }
+  }
+}
+
+async function ensureCoreGpuModule(core) {
+  if (!core?.gpu_script) return;
+  const url = `./api/cores/${encodeURIComponent(core.id)}/gpu.mjs?v=${encodeURIComponent(core.gpu_script)}`;
+  if (loadedGpuModules.has(url)) return;
+  const mod = await import(url);
+  if (typeof mod.register === "function") {
+    mod.register(registerGpuRenderer);
+  }
+  loadedGpuModules.add(url);
+}
+
+function clearGpuPresenter() {
+  if (gpuPresenter) {
+    try {
+      gpuPresenter.destroy();
+    } catch {
+      // ignore cleanup errors
+    }
+    gpuPresenter = null;
+  }
+  if (gpuCanvas) {
+    gpuCanvas.remove();
+    gpuCanvas = null;
+  }
+  gpuFrame = null;
+  gpuAt = null;
+  gpuLayoutKey = "";
+}
+
 function syncTouchOverlay(force = false) {
   if (!ui || !activeGame || isLoading || isPaused) {
     touchCanvas.classList.add("hidden");
@@ -596,7 +689,7 @@ function syncTouchOverlay(force = false) {
   if (!upd.visible) {
     const wasVisible = !touchCanvas.classList.contains("hidden");
     touchCanvas.classList.add("hidden");
-    if (wasVisible) gamePicture?.draw();
+    if (wasVisible) redrawActiveGamePicture();
     return;
   }
   const wasHidden = touchCanvas.classList.contains("hidden");
@@ -620,7 +713,7 @@ function syncTouchOverlay(force = false) {
       touchCtx.putImageData(new ImageData(pixels, r.w, r.h), r.x, r.y);
     }
   }
-  if (wasHidden) gamePicture?.draw();
+  if (wasHidden) redrawActiveGamePicture();
 }
 
 // The theme's Auto is as the person's system is, as in the app.
@@ -638,7 +731,7 @@ function resizeCanvas() {
   ui.ef_resize(w, h, dpr, touch ? 1 : 0, lightSystem.matches ? 0 : 1);
   if (activeGame && !isLoading && !isPaused) {
     ensureGameCanvasSize();
-    gamePicture?.draw();
+    redrawActiveGamePicture();
     syncStreamViewport();
     syncTouchOverlay(true);
   }
@@ -648,6 +741,19 @@ function resizeCanvas() {
 // The game's dot under a point of the page. A streamed picture is drawn at the stream's size, and the game
 // counts its own dots.
 function gameDotAt(clientX, clientY) {
+  if (gpuCanvas && !gpuCanvas.classList.contains("hidden") && gpuAt && gpuFrame) {
+    const box = gameCanvas.getBoundingClientRect();
+    if (box.width > 0 && box.height > 0 && gameCanvas.width > 0 && gameCanvas.height > 0) {
+      const x = ((clientX - box.left) / box.width) * gameCanvas.width - gpuAt.x;
+      const y = ((clientY - box.top) / box.height) * gameCanvas.height - gpuAt.y;
+      const dot = [
+        Math.floor((x / gpuAt.w) * gpuFrame.width),
+        Math.floor((y / gpuAt.h) * gpuFrame.height),
+      ];
+      return dot[0] >= 0 && dot[1] >= 0 && dot[0] < gpuFrame.width && dot[1] < gpuFrame.height ? dot : null;
+    }
+    return null;
+  }
   const dot = gamePicture?.dotAt(clientX, clientY);
   const last = gamePicture?.last;
   if (!dot || !activeStream || !last || !worker?.lastShape) return dot;
@@ -803,6 +909,14 @@ function browserPlayableSystems(readyCores, caps, info) {
   return playable;
 }
 
+function coreCanPlayLocally(core) {
+  if (!core) return false;
+  if (core.requires_gpu || GPU_REQUIRED_WASM_CORES.has(core.id)) {
+    return hasHardwareGpu;
+  }
+  return true;
+}
+
 async function refreshLibrary() {
   // What is coming is asked first: what came meanwhile is in the list.
   const [coming, ready, games, caps, info] = await Promise.all([
@@ -814,22 +928,24 @@ async function refreshLibrary() {
   ]);
   if (info) latestServerInfo = info;
   if (caps) streamCaps = caps;
-  wasmCoresById = new Map(ready.map((c) => [c.id, c]));
+  const playableReady = ready.filter(coreCanPlayLocally);
+  const playableComing = coming.filter((id) => hasHardwareGpu || !GPU_REQUIRED_WASM_CORES.has(id));
+  wasmCoresById = new Map(playableReady.map((c) => [c.id, c]));
   const allowStream = latestServerInfo?.permissions?.allow_stream !== false;
   const nativeHellos = allowStream ? (streamCaps && streamCaps.native_core_hellos) || {} : {};
-  const mergedReady = ready.map((c) => {
+  const mergedReady = playableReady.map((c) => {
     const nh = nativeHellos[c.id];
     return nh ? { ...c, hello: mergeNativeHello(c.hello, nh) } : c;
   });
-  const cores = [...coming.map((id) => ({ id, coming: true })), ...mergedReady];
+  const cores = [...playableComing.map((id) => ({ id, coming: true })), ...mergedReady];
   coresById = new Map(cores.map((c) => [c.id, c]));
   for (const [id, hello] of Object.entries(nativeHellos)) {
     if (!coresById.has(id) && hello && typeof hello === "object") {
       coresById.set(id, { id, hello, native_only: true });
     }
   }
-  const playableSystems = browserPlayableSystems(ready, streamCaps, latestServerInfo);
-  const visibleGames = playableSystems.size > 0 || !coming.length
+  const playableSystems = browserPlayableSystems(playableReady, streamCaps, latestServerInfo);
+  const visibleGames = playableSystems.size > 0 || !playableComing.length
     ? games.filter((g) => playableSystems.has(g.system))
     : games;
   gamesById = new Map(visibleGames.map((g) => [g.id, g]));
@@ -1403,6 +1519,10 @@ async function stateSlots() {
 // Saves in the first free slot. When there is none, the state is kept beside them.
 // What the game shows now, for the list of its states.
 async function captureGameThumbnail() {
+  if (gpuPresenter && gpuFrame && !gpuCanvas?.classList.contains("hidden")) {
+    snapshotGpuIfNeeded();
+    return await gpuPresenter.captureBlob(480, "image/png");
+  }
   if (!gamePicture.last) return null;
   const { width, height } = gamePicture.last;
   const small = document.createElement("canvas");
@@ -1578,6 +1698,19 @@ function takeScreenshot() {
     } catch {}
     return;
   }
+  if (gpuPresenter && gpuFrame && !gpuCanvas?.classList.contains("hidden")) {
+    snapshotGpuIfNeeded();
+    gpuPresenter.captureBlob(0, "image/png").then((blob) => {
+      if (!blob) return;
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.download = filename;
+      a.href = url;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+    }).catch(() => {});
+    return;
+  }
   if (!gamePicture.last) return;
   const a = document.createElement("a");
   a.download = filename;
@@ -1665,7 +1798,7 @@ async function doMenuAction(msg) {
       worker?.applyStreamSetting?.(msg.id, msg.value);
       break;
     case "touch_changed":
-      gamePicture?.draw();
+      redrawActiveGamePicture();
       syncTouchOverlay(true);
       break;
     case "quit":
@@ -1888,6 +2021,7 @@ function setPaused(next) {
   if (next) padRests = true;
   if (worker) worker.postMessage({ type: "pause", paused: next });
   if (next) {
+    snapshotGpuIfNeeded();
     ui?.ef_game_touch_clear();
     touchCanvas.classList.add("hidden");
     sendGameInput();
@@ -1897,8 +2031,8 @@ function setPaused(next) {
       slot: activeStateSlot,
       save: saveSize,
       size: [
-        gamePicture.last?.width || worker?.lastShape?.baseWidth || worker?.lastShape?.width || activeStream?.width || 0,
-        gamePicture.last?.height || worker?.lastShape?.baseHeight || worker?.lastShape?.height || activeStream?.height || 0,
+        gpuFrame?.width || gamePicture.last?.width || worker?.lastShape?.baseWidth || worker?.lastShape?.width || activeStream?.width || 0,
+        gpuFrame?.height || gamePicture.last?.height || worker?.lastShape?.baseHeight || worker?.lastShape?.height || activeStream?.height || 0,
       ],
     }));
     ui.ef_menu_open(opening.ptr, opening.len);
@@ -1909,7 +2043,7 @@ function setPaused(next) {
     ui.ef_menu_close();
     feCanvas.classList.add("hidden");
     feCanvas.classList.remove("over-game");
-    gamePicture?.draw();
+    redrawActiveGamePicture();
     syncStreamViewport();
     syncTouchOverlay(true);
   }
@@ -2195,6 +2329,7 @@ function setBarInset(css) {
   if (css === barInset) return;
   barInset = css;
   for (const canvas of [gameCanvas, touchCanvas]) canvas.style.height = css ? `calc(100% - ${css}px)` : "";
+  layoutGpuCanvas(true);
 }
 
 function barSay(words) {
@@ -2210,7 +2345,7 @@ function followController(controller) {
   const changed = ui.ef_game_controller(cb.ptr, cb.len);
   cb.free();
   if (changed) {
-    gamePicture?.draw();
+    redrawActiveGamePicture();
     syncTouchOverlay(true);
   }
 }
@@ -2787,7 +2922,7 @@ function attachInputListeners() {
       return true;
     }
     if (flags & 4) {
-      gamePicture?.draw();
+      redrawActiveGamePicture();
       syncTouchOverlay(true);
     }
     if (flags & 2) {
@@ -2844,7 +2979,7 @@ function applyAppSetting(id, value) {
     }
   } else if (id === "aspect" || id === "integer_scale") {
     // The menu's session has them, which says where the picture is.
-    gamePicture?.draw();
+    redrawActiveGamePicture();
     syncStreamViewport();
   } else if (id === "volume" && gainNode) {
     const v = Math.max(0, Math.min(1, Number(value) / 100));
@@ -3060,7 +3195,7 @@ function shouldStreamGame(req) {
   if (req.mode === "stream" || req.mode === "multi") return true;
   if (req.mode === "local") return !wasmCoresById.has(req.emulator_id);
   const hasWasm = wasmCoresById.has(req.emulator_id);
-  const defaultStream = new Set(streamCaps.default_stream_systems || ["xbox", "n64", "ps2", "dc", "gc", "nx2"]);
+  const defaultStream = new Set(streamCaps.default_stream_systems || ["xbox", "ps2", "gc", "nx2"]);
   return !hasWasm || defaultStream.has(req.system);
 }
 
@@ -3505,6 +3640,10 @@ async function startGame(req) {
   try {
     const core = await coreOf(req);
     if (!core) return;
+    if (!coreCanPlayLocally(core)) {
+      return exitGame(t("toast.requiresGpu"));
+    }
+    const wantsGpuPresenter = hasHardwareGpu && Boolean(core.gpu_script || core.id === "vexemu");
     const gMeta = gamesById.get(req.game_id);
     const [coreBytes, source, files, saveBytes] = await Promise.all([
       fetchCore(core, (loaded, total) => tell("core", loaded, total), signal),
@@ -3517,9 +3656,34 @@ async function startGame(req) {
         : localSaveLatest(activeProfileId(), req.game_id, "battery")
             .then((rec) => rec?.bytes || null)
             .catch(() => null),
+      wantsGpuPresenter ? ensureCoreGpuModule(core) : Promise.resolve(),
     ]);
     // The player left while it came.
     if (activeGame !== req) return;
+    clearGpuPresenter();
+    if (wantsGpuPresenter) {
+      gpuCanvas = document.createElement("canvas");
+      gpuCanvas.id = "gpu-game-canvas";
+      gpuCanvas.className = "hidden";
+      gameCanvas.after(gpuCanvas);
+      gpuPresenter = await createGpuPresenter(gpuCanvas, {
+        onFeedback(format, bytes) {
+          if (!worker || !bytes || !bytes.byteLength) return;
+          const copy = bytes.slice();
+          worker.postMessage({ type: "gpu_feedback", format, bytes: copy.buffer }, [copy.buffer]);
+        },
+      });
+      if (!gpuPresenter) {
+        clearGpuPresenter();
+        if (core.requires_gpu || GPU_REQUIRED_WASM_CORES.has(core.id)) {
+          return exitGame(t("toast.requiresGpu"));
+        }
+      }
+    }
+    if (activeGame !== req) {
+      clearGpuPresenter();
+      return;
+    }
     fetch(`api/plays/${encodeURIComponent(req.game_id)}`, { method: "POST", credentials: "same-origin" }).catch(() => {});
     saveSize = saveBytes?.byteLength || 0;
     worker = new Worker(new URL("core-worker.js", import.meta.url), { type: "module" });
@@ -3535,7 +3699,15 @@ async function startGame(req) {
         for (const [id, value] of Object.entries(chosen.page)) if (id !== "fullscreen") applyAppSetting(id, value);
         const transfer = [source.bytes, saveBytes].filter(Boolean);
         worker.postMessage(
-          { type: "start", source, saveBytes, coreSettings: chosen.core, name: gMeta?.file || req.title, files },
+          {
+            type: "start",
+            source,
+            saveBytes,
+            coreSettings: chosen.core,
+            name: gMeta?.file || req.title,
+            files,
+            gpuFormats: gpuPresenter ? gpuPresenter.supportedFormats : [],
+          },
           transfer,
         );
       } else if (msg.type === "ready") {
@@ -3555,8 +3727,35 @@ async function startGame(req) {
         ensureGameCanvasSize();
         syncTouchOverlay(true);
         await initAudio(msg.soundRate);
+      } else if (msg.type === "gpu_frame") {
+        if (msg.aspect > 0) coreAspect = msg.aspect;
+        if (gpuPresenter && gpuCanvas) {
+          if (gamePicture?.last) gamePicture.clear();
+          gpuCanvas.classList.remove("hidden");
+          gpuFrame = {
+            format: msg.format,
+            width: msg.width,
+            height: msg.height,
+            bytes: new Uint8Array(msg.packet),
+          };
+          layoutGpuCanvas(false);
+          gpuPresenter.present(gpuFrame);
+        }
+        syncTouchOverlay(false);
+        const tapLen = ui.ef_game_touch_tap(msg.width, msg.height);
+        if (tapLen > 0) {
+          const tap = readOutJson(tapLen);
+          if (tap) worker?.postMessage({ type: "pointer", dot: tap.dot, buttons: [Boolean(tap.pressed), false] });
+        }
+        if (msg.pcm && audioNode) {
+          audioNode.port.postMessage({ pcm: msg.pcm }, [msg.pcm]);
+        }
+        const from = worker;
+        requestAnimationFrame(() => from?.postMessage({ type: "shown" }));
       } else if (msg.type === "frame") {
         if (msg.aspect > 0) coreAspect = msg.aspect;
+        if (gpuCanvas) gpuCanvas.classList.add("hidden");
+        gpuFrame = null;
         gamePicture.show(new Uint8ClampedArray(msg.rgba), msg.width, msg.height);
         syncTouchOverlay(false);
         const tapLen = ui.ef_game_touch_tap(msg.width, msg.height);
@@ -3632,6 +3831,7 @@ function exitGame(errText = "") {
   ffHoldKey = false;
   blockGameInput = false;
   keyHeld.clear();
+  clearGpuPresenter();
   gameCanvas.classList.add("hidden");
   touchCanvas.classList.add("hidden");
   gamePicture?.clear();

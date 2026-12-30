@@ -2,7 +2,8 @@
 
 A game can run in your browser, or on the server with its picture and sound streamed to you. **Play** runs it in the
 browser. **Stream** runs it on the server: the browser only shows a video and sends your buttons. That is how a phone,
-an old laptop or a TV plays an Xbox, PlayStation 2, Dreamcast, GameCube, Switch 2 or N64 game, which no browser can run itself.
+an old laptop or a TV plays an Xbox, PlayStation 2, GameCube or Switch 2 game (which no browser can run itself), or
+offloads heavier 3D cores like Dreamcast and N64 when a browser has no hardware GPU or the user prefers server streaming.
 
 The streaming itself is [Selkies](https://selkies.io/), open-source low-latency streaming, built into the server as a
 library. emuserver hands it each frame and each run of sound from the emulator, and Selkies encodes and sends them.

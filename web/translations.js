@@ -110,7 +110,8 @@ export const translations = {
       "saveFailed": "Save failed: {error}",
       "startingNextGame": "Starting the next game...",
       "requestDenied": "Request denied",
-      "docsFailed": "Failed to load documentation"
+      "docsFailed": "Failed to load documentation",
+      "requiresGpu": "This emulator requires hardware GPU acceleration (WebGPU or WebGL2)"
     }
   },
   "es": {
@@ -214,7 +215,8 @@ export const translations = {
       "saveFailed": "Error al guardar: {error}",
       "startingNextGame": "Iniciando el siguiente juego...",
       "requestDenied": "Solicitud denegada",
-      "docsFailed": "No se pudo cargar la documentación"
+      "docsFailed": "No se pudo cargar la documentación",
+      "requiresGpu": "Este emulador requiere aceleración gráfica por hardware (WebGPU o WebGL2)"
     }
   },
   "pt": {
@@ -318,7 +320,8 @@ export const translations = {
       "saveFailed": "Falha ao salvar: {error}",
       "startingNextGame": "Iniciando o próximo jogo...",
       "requestDenied": "Solicitação negada",
-      "docsFailed": "Falha ao carregar documentação"
+      "docsFailed": "Falha ao carregar documentação",
+      "requiresGpu": "Este emulador requer aceleração de GPU por hardware (WebGPU ou WebGL2)"
     }
   },
   "fr": {
@@ -422,7 +425,8 @@ export const translations = {
       "saveFailed": "Échec de sauvegarde : {error}",
       "startingNextGame": "Lancement du jeu suivant...",
       "requestDenied": "Demande refusée",
-      "docsFailed": "Échec du chargement de la documentation"
+      "docsFailed": "Échec du chargement de la documentation",
+      "requiresGpu": "Cet émulateur nécessite l'accélération matérielle GPU (WebGPU ou WebGL2)"
     }
   },
   "de": {
@@ -526,7 +530,8 @@ export const translations = {
       "saveFailed": "Speichern fehlgeschlagen: {error}",
       "startingNextGame": "Nächstes Spiel wird gestartet...",
       "requestDenied": "Anfrage abgelehnt",
-      "docsFailed": "Dokumentation konnte nicht geladen werden"
+      "docsFailed": "Dokumentation konnte nicht geladen werden",
+      "requiresGpu": "Dieser Emulator erfordert Hardware-GPU-Beschleunigung (WebGPU oder WebGL2)"
     }
   },
   "it": {
@@ -630,7 +635,8 @@ export const translations = {
       "saveFailed": "Salvataggio non riuscito: {error}",
       "startingNextGame": "Avvio del gioco successivo...",
       "requestDenied": "Richiesta negata",
-      "docsFailed": "Caricamento documentazione non riuscito"
+      "docsFailed": "Caricamento documentazione non riuscito",
+      "requiresGpu": "Questo emulatore richiede l'accelerazione GPU hardware (WebGPU o WebGL2)"
     }
   },
   "nl": {
@@ -734,7 +740,8 @@ export const translations = {
       "saveFailed": "Opslaan mislukt: {error}",
       "startingNextGame": "Volgende spel starten...",
       "requestDenied": "Verzoek geweigerd",
-      "docsFailed": "Documentatie laden mislukt"
+      "docsFailed": "Documentatie laden mislukt",
+      "requiresGpu": "Deze emulator vereist hardware-GPU-versnelling (WebGPU of WebGL2)"
     }
   },
   "pl": {
@@ -838,7 +845,8 @@ export const translations = {
       "saveFailed": "Zapis nie powiódł się: {error}",
       "startingNextGame": "Uruchamianie kolejnej gry...",
       "requestDenied": "Odrzucono żądanie",
-      "docsFailed": "Nie udało się załadować dokumentacji"
+      "docsFailed": "Nie udało się załadować dokumentacji",
+      "requiresGpu": "Ten emulator wymaga sprzętowej akceleracji GPU (WebGPU lub WebGL2)"
     }
   },
   "ru": {
@@ -942,7 +950,8 @@ export const translations = {
       "saveFailed": "Ошибка сохранения: {error}",
       "startingNextGame": "Запуск следующей игры...",
       "requestDenied": "Запрос отклонён",
-      "docsFailed": "Не удалось загрузить документацию"
+      "docsFailed": "Не удалось загрузить документацию",
+      "requiresGpu": "Этому эмулятору требуется аппаратное ускорение GPU (WebGPU или WebGL2)"
     }
   },
   "tr": {
@@ -1046,7 +1055,8 @@ export const translations = {
       "saveFailed": "Kaydetme başarısız: {error}",
       "startingNextGame": "Sonraki oyun başlatılıyor...",
       "requestDenied": "İstek reddedildi",
-      "docsFailed": "Belgeler yüklenemedi"
+      "docsFailed": "Belgeler yüklenemedi",
+      "requiresGpu": "Bu emülatör donanım GPU hızlandırması gerektirir (WebGPU veya WebGL2)"
     }
   },
   "vi": {
@@ -1150,7 +1160,8 @@ export const translations = {
       "saveFailed": "Lưu thất bại: {error}",
       "startingNextGame": "Đang khởi chạy trò chơi tiếp theo...",
       "requestDenied": "Yêu cầu bị từ chối",
-      "docsFailed": "Không thể tải tài liệu"
+      "docsFailed": "Không thể tải tài liệu",
+      "requiresGpu": "Trình giả lập này yêu cầu tăng tốc GPU phần cứng (WebGPU hoặc WebGL2)"
     }
   },
   "da": {
@@ -1254,7 +1265,8 @@ export const translations = {
       "saveFailed": "Gemning mislykkedes: {error}",
       "startingNextGame": "Starter næste spil...",
       "requestDenied": "Anmodning afvist",
-      "docsFailed": "Kunne ikke indlæse dokumentation"
+      "docsFailed": "Kunne ikke indlæse dokumentation",
+      "requiresGpu": "Denne emulator kræver hardware-GPU-acceleration (WebGPU eller WebGL2)"
     }
   },
   "ja": {
@@ -1358,7 +1370,8 @@ export const translations = {
       "saveFailed": "保存に失敗しました: {error}",
       "startingNextGame": "次のゲームを起動中...",
       "requestDenied": "リクエストが拒否されました",
-      "docsFailed": "ドキュメントの読み込みに失敗しました"
+      "docsFailed": "ドキュメントの読み込みに失敗しました",
+      "requiresGpu": "このエミュレータにはハードウェアGPUアクセラレーション (WebGPU または WebGL2) が必要です"
     }
   },
   "zh-CN": {
@@ -1462,7 +1475,8 @@ export const translations = {
       "saveFailed": "保存失败：{error}",
       "startingNextGame": "正在启动下一款游戏...",
       "requestDenied": "请求被拒绝",
-      "docsFailed": "加载文档失败"
+      "docsFailed": "加载文档失败",
+      "requiresGpu": "此模拟器需要硬件 GPU 加速（WebGPU 或 WebGL2）"
     }
   },
   "zh-TW": {
@@ -1566,7 +1580,8 @@ export const translations = {
       "saveFailed": "儲存失敗：{error}",
       "startingNextGame": "正在啟動下一款遊戲...",
       "requestDenied": "請求遭拒",
-      "docsFailed": "載入文件失敗"
+      "docsFailed": "載入文件失敗",
+      "requiresGpu": "此模擬器需要硬體 GPU 加速（WebGPU 或 WebGL2）"
     }
   },
   "ko": {
@@ -1670,7 +1685,8 @@ export const translations = {
       "saveFailed": "저장 실패: {error}",
       "startingNextGame": "다음 게임 시작 중...",
       "requestDenied": "요청 거부됨",
-      "docsFailed": "문서를 불러오지 못했습니다"
+      "docsFailed": "문서를 불러오지 못했습니다",
+      "requiresGpu": "이 에뮬레이터에는 하드웨어 GPU 가속(WebGPU 또는 WebGL2)이 필요합니다"
     }
   }
 };

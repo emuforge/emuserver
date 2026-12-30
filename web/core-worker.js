@@ -86,6 +86,18 @@ function emitFrame() {
     return;
   }
   pictureOut = true;
+  if (session.supportsGpuPackets) {
+    const gp = session.gpuPacket();
+    if (gp && gp.bytes && gp.bytes.byteLength > 0) {
+      const packet = gp.bytes.slice().buffer;
+      const { format, width, height } = gp;
+      self.postMessage(
+        { type: "gpu_frame", format, width, height, aspect: session.aspect(), packet, pcm },
+        pcm ? [packet, pcm] : [packet],
+      );
+      return;
+    }
+  }
   const pic = session.picture();
   const rgba = new Uint8Array(pic.rgba).slice().buffer;
   const { width, height } = pic;
@@ -160,7 +172,12 @@ self.onmessage = async (ev) => {
     try {
       const localSec = Math.floor(Date.now() / 1000) - new Date().getTimezoneOffset() * 60;
       core.setTime(localSec);
-      session = openSource(core, msg.source, { name: msg.name || "game", files: msg.files, settings: msg.coreSettings });
+      session = openSource(core, msg.source, {
+        name: msg.name || "game",
+        files: msg.files,
+        settings: msg.coreSettings,
+        gpuFormats: Array.isArray(msg.gpuFormats) ? msg.gpuFormats : undefined,
+      });
       session.plug(1);
       if (msg.saveBytes && msg.saveBytes.byteLength > 0) {
         try {
@@ -201,6 +218,14 @@ self.onmessage = async (ev) => {
     }
   } else if (msg.type === "shown") {
     pictureOut = false;
+  } else if (msg.type === "gpu_feedback") {
+    if (session && msg.format && msg.bytes && typeof session.gpuFeedback === "function") {
+      try {
+        session.gpuFeedback(msg.format, new Uint8Array(msg.bytes));
+      } catch {
+        // ignore stale feedback packets after reset or close
+      }
+    }
   } else if (msg.type === "pointer") {
     if (session) {
       pointer.dot = msg.dot;

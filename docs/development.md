@@ -21,7 +21,7 @@ session takes it from Selkies' own repository at the commit `session/Cargo.toml`
 cargo build --release -p emuserver
 cargo build --release -p emuserver-web --target wasm32-unknown-unknown
 cargo build --release --lib --manifest-path ../forge/crates/forge-stream/Cargo.toml --target wasm32-unknown-unknown --target-dir target
-cp target/wasm32-unknown-unknown/release/{emuserver_web,forge_stream}.wasm ../forge/crates/forge-wasm/js/emuforge-wasm.mjs web/
+cp target/wasm32-unknown-unknown/release/{emuserver_web,forge_stream}.wasm ../forge/crates/forge-wasm/js/{emuforge-wasm,emuforge-gpu}.mjs web/
 
 EMUSERVER_ROMS_DIR="$HOME/Roms" ./target/release/emuserver
 ```
@@ -33,7 +33,7 @@ EMUSERVER_ROMS_DIR="$HOME/Roms" ./target/release/emuserver
 | `EMUSERVER_CERT`, `EMUSERVER_KEY` | `ssl/cert.pem`, `ssl/cert.key` in the data folder | Read again when they change. |
 | `EMUSERVER_DATA_DIR` | `~/.local/share/emuserver` | Everything that it keeps, with the root key and other secrets: never a folder of a repository. |
 | `EMUSERVER_ROMS_DIR` | `./roms` | Game folders, with `:` between them. |
-| `EMUSERVER_CORES_DIR` | `./cores` | Cores of your own (`<id>.wasm`), in place of the hub's. |
+| `EMUSERVER_CORES_DIR` | `./cores` | Cores of your own (`<id>.wasm`, plus optional `<id>-gpu.mjs`), in place of the hub's. |
 | `EMUSERVER_WEB_DIR` | `./web` | The page. |
 | `EMUSERVER_PUBLIC_URL` | the request's | The address that keys are for. |
 | `EMUSERVER_CORE_DOWNLOADS` | on | `off`: nothing comes from the hub. |

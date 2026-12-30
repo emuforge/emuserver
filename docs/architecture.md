@@ -92,10 +92,12 @@ Game files under configured ROM folders are strictly read-only and never modifie
 
 ## Cores for browsers
 
-The server gets the cores' WebAssembly from the emuforge hub, the first time that a game of theirs is
+The server gets the cores' WebAssembly (and optional `<id>-gpu.mjs` GPU renderer module) from the emuforge hub, the first time that a game of theirs is
 there, and looks for newer ones once a day. What only a debugger reads is taken out, and they are kept
 and sent packed. A core in the folder of own cores is used in place of the hub's, until an admin
-chooses a channel.
+chooses a channel. Cores that require a hardware GPU in the browser (`n64emu`, `dcemu`) are hidden from
+local Play when the browser falls back to CPU drawing (`?draw=cpu` or software rendering), while keeping
+server streaming available when configured.
 
 An admin chooses between the stable release, the nightly build and an own one of each on Settings →
 Cores, for everybody on the server. Where a channel has no core for browsers, the other one's is used.
@@ -203,6 +205,6 @@ not come yet.
 | Playing | cores as WebAssembly | downloads a cartridge once; reads a disc as it is needed |
 | Discs | CHD, and CUE with its files, are streamed; a ZIP is downloaded | the same, and CCI and XISO |
 | Changing the disc of a running game | yes | yes |
-| Saves: battery, PlayStation card, Xbox saved games | the first two | yes |
+| Saves: battery, PlayStation/Dreamcast card, Xbox saved games | the first two | yes |
 | Savestates on the server | yes | yes, but the Xbox's, which stay on the device |
 | The list of saves, to take another into use | yes | yes |
