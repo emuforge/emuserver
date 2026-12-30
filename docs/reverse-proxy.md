@@ -36,6 +36,28 @@ invite link is also in the proxy's access log, if you keep one.
 **Bans need nothing in the proxy.** emuserver bans [who guesses keys](internet.md#bans) by the address that the proxy says,
 which is why it has to know the proxy.
 
+## Optional: WebTransport (UDP) behind a reverse proxy
+
+Reverse proxies only forward TCP/HTTP and WebSockets. If you also want low-latency
+[WebTransport](streaming.md#transports-websockets-webtransport-webrtc) (QUIC/HTTP/3 over UDP) while keeping your proxy
+in front of HTTPS:
+
+1. Add `EMUSERVER_WEBTRANSPORT_PORT=8443` (or another free UDP port) and publish `8443:8443/udp` directly on the
+   `emuserver` service:
+
+   ```yaml
+       environment:
+         - EMUSERVER_WEBTRANSPORT_PORT=8443
+       ports:
+         - 8443:8443/udp
+   ```
+
+2. Forward that UDP port (`8443/udp`) in your router to the Docker host.
+
+Browsers and the native app still load the site, sign in, and fall back to WebSockets through your reverse proxy on TCP
+443, while clients that pass the UDP smoke test open the QUIC media stream directly to `games.example.com:8443/udp`.
+Clients on networks that block UDP stay on WebSockets through your proxy automatically.
+
 ## Your proxy
 
 ### Caddy

@@ -79,7 +79,8 @@ A [streamed game](streaming.md) has these, each behind the same sign-in. `{id}` 
 
 | Method | Path | Auth | Notes |
 |---|---|---|---|
-| `GET` | `/api/streams/capabilities` | auth | Whether this server streams, and which consoles. |
+| `GET` | `/api/streams/capabilities` | auth | Whether this server streams, whether `webtransport` is enabled, and which consoles it supports. |
+| `POST` | `/api/webtransport/probe` | auth or `?invite=` | Issues a short-lived WebTransport offer (`{ port, hashes, ticket }`) for the client UDP datagram smoke test (`0x0B` echo). Returns `204` when WebTransport is disabled. |
 | `GET` | `/api/streams` | auth | The streams that this person may see. |
 | `POST` | `/api/streams` | auth | Starts one: the game, and the Streaming settings it starts with. |
 | `PATCH` | `/api/streams/{id}` | auth | Changes whether others see it. |
@@ -87,6 +88,8 @@ A [streamed game](streaming.md) has these, each behind the same sign-in. `{id}` 
 | `POST` | `/api/streams/{id}/save` | auth | Keeps the game's save now. |
 | `POST` | `/api/streams/{id}/state/save`, `/state/load` | auth | A savestate in a slot, the same slots as in a browser or the app. |
 | `GET` | `/api/streams/{id}/ws` | its host, or an admin | Selkies' WebSocket: the video, the sound and its settings. Everybody else comes through a room. |
+| `POST` | `/api/streams/{id}/webtransport` | its host, or an admin | Issues a one-time WebTransport offer (`{ port, hashes, ticket }`) bridged to this stream's media session. Returns `204` when WebTransport is disabled. |
+| `GET` | `/api/streams/{id}/webtransport/line` | its host, or an admin (`?wt=`) | Companion liveness WebSocket that ends the QUIC WebTransport session immediately when the client disconnects. |
 | `GET` | `/api/streams/{id}/game` | its host, or an admin | The game's WebSocket: buttons, the menu, the size on the screen (`view`), stream scaling and bitrate, and what the stream runs at (`shape`). |
 
 ## Rooms
@@ -100,7 +103,9 @@ A room is around a streamed game, and has [a bar](coop.md#the-bar). `{id}` is th
 | `GET/DELETE` | `/api/rooms/{id}` | its host | The same again; or ends the room. |
 | `GET/PUT` | `/api/rooms/{id}/state` | its host | The game's state, or loads one. |
 | `GET` | `/api/rooms/{id}/ws` | auth or `?invite=` | The room's WebSocket, whose messages are forge-stream's `room`: who is there, the chat, the controllers. Someone with no invite asks with `?wants=player` or `viewer`: they hear `waiting`, and then `welcome`, or `ended` with the reason. The `ticket` in `welcome` is for the two below, and good as long as this socket is open. A room that is not there, or that this person does not see, is a `404`. A host who closes it with no code, or 1000, leaves, and the room ends; one whose connection ends in another way may open it again: within five minutes when they were alone, as their game is paused, and within one when others are in the room. |
-| `GET` | `/api/rooms/{id}/media` | `?ticket=` | The video and the sound. |
+| `GET` | `/api/rooms/{id}/media` | `?ticket=` | The video and the sound over WebSockets. |
+| `POST` | `/api/rooms/{id}/webtransport` | `?ticket=` | Issues a one-time WebTransport offer (`{ port, hashes, ticket }`) for this room member's media stream (shares the single room encode with WebSocket members). Returns `204` when WebTransport is disabled. |
+| `GET` | `/api/rooms/{id}/webtransport/line` | `?wt=` | Companion liveness WebSocket that ends the room member's QUIC WebTransport session immediately on disconnect. |
 | `GET` | `/api/rooms/{id}/game` | `?ticket=` | The game's WebSocket, held to what this member may do: a viewer's buttons and settings are refused. |
 
 ## Events

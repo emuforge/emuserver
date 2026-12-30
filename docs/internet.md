@@ -5,6 +5,10 @@ controllers, the webcams and the app.
 
 1. Forward TCP port 8443 of your router to port 8443 of the computer with emuserver. For an address without a port at
    its end, forward 443 to 8443.
+   - If you also enabled opt-in [WebTransport](streaming.md#transports-websockets-webtransport-webrtc)
+     (`EMUSERVER_WEBTRANSPORT=true`), forward UDP port 8443 alongside TCP (or forward UDP 443 to 8443 if you mapped
+     443 to 8443). If you set `EMUSERVER_WEBTRANSPORT_PORT=<port>`, forward that UDP port instead. Without UDP
+     forwarding, remote clients stay on WebSockets automatically.
 2. Open `https://ADDRESS:8443` on a phone with its Wi-Fi off. `ADDRESS` is your home's address on the internet, or a name
    that leads to it.
 

@@ -4,8 +4,10 @@ emuserver is under the [MPL-2.0](COPYING). It is built from:
 
 - **[Selkies](https://selkies.io/)** ([selkies-project/selkies](https://github.com/selkies-project/selkies),
   MPL-2.0), by the **Selkies project** and its contributors: every streamed game goes through it. Its `selkies`,
-  `pixelflux` and `pcmflux` crates encode and send the picture and the sound, and its web player
-  (`selkies-web-core`) shows them in the page. The Selkies logo is the project's own.
+  `selkies-wt`, `pixelflux` and `pcmflux` crates encode and send the picture and the sound (over WebSockets and
+  QUIC/HTTP/3 WebTransport with Reed-Solomon FEC), and its web player (`selkies-web-core`, including the WebTransport
+  carrier and FEC repair in `web/wt-socket.js` and `web/wt-repair.js`) shows them in the page. The Selkies logo is the
+  project's own.
 - **[SealSkin](https://github.com/selkies-project/sealskin)** (MPL-2.0), by the **Selkies project** and its
   contributors: emuserver's OpenID Connect sign-in, reverse-proxy header check, lockout after wrong keys, root-key controls,
   reverse-proxy guides, and a room's webcams and voices in the browser (`web/room-media.js` and its worker, after

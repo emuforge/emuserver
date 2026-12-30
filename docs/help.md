@@ -38,6 +38,20 @@ docker logs -f emuserver
   the game into the app's library.
 - **Sound with a long delay:** the page was opened over plain HTTP. Use HTTPS.
 
+## WebTransport does not appear in Streaming settings
+
+The **Transport** (`WebSockets` / `WebTransport`) option only appears when the server has WebTransport enabled and your
+device passes the automatic UDP smoke test:
+
+- Check `docker logs emuserver` for `webtransport: udp://...` on startup.
+- Verify the container publishes the UDP port (`-p 8443:8443/udp`, or the port set in `EMUSERVER_WEBTRANSPORT_PORT`) and
+  that your firewall / router forwards UDP for remote connections.
+- If you are behind a reverse proxy (Caddy, nginx, SWAG, Traefik, Nginx Proxy Manager), set
+  `EMUSERVER_WEBTRANSPORT_PORT=8443` and publish `8443:8443/udp` directly on `emuserver`
+  ([how](reverse-proxy.md#optional-webtransport-udp-behind-a-reverse-proxy)).
+- Safari and iOS browsers do not support browser `WebTransport` yet, and Cloudflare Tunnel / Tailscale Serve only carry
+  TCP; those clients stay on WebSockets automatically.
+
 ## The gamepad does nothing
 
 Press a button on it while the page is open: the browser tells the page only then. It needs HTTPS too. The system may give

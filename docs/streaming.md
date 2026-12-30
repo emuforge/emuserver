@@ -38,18 +38,24 @@ By default, `emuserver-session` and its clients stream over **WebSockets** (`/ap
 session's private Unix domain socket by `emuserver`), which works over standard port `8443` and behind HTTP reverse
 proxies or CGNAT tunnels without extra UDP ports.
 
-- **WebTransport (opt-in, UDP):** Enable with `EMUSERVER_WEBTRANSPORT=true` (and publish `8443:8443/udp`, or set an
-  explicit `EMUSERVER_WEBTRANSPORT_PORT`). `emuserver` opens a single shared `quinn` QUIC/HTTP/3 UDP listener with an
-  auto-rotating 13-day ECDSA certificate pinned by SHA-256 hash (`serverCertificateHashes`) and bridges Selkies'
+- **WebTransport (opt-in, UDP):** Enable with `EMUSERVER_WEBTRANSPORT=true` and publish `8443:8443/udp` (for direct
+  access), or set `EMUSERVER_WEBTRANSPORT_PORT=<port>` and publish `<port>:<port>/udp` (for setups behind an HTTP
+  reverse proxy, so QUIC/UDP reaches `emuserver` directly while HTTPS stays on the proxy). `emuserver` opens a single
+  shared `quinn` QUIC/HTTP/3 UDP listener with an auto-rotating 13-day ECDSA certificate pinned by SHA-256 hash
+  (`serverCertificateHashes`, so WebTransport works even with a self-signed HTTPS certificate) and bridges Selkies'
   `WsService` data plane over unreliable QUIC datagrams with Reed-Solomon FEC parity (`selkies-wt`) for video,
   unreliable Opus audio datagrams, and a reliable control stream.
-  - **Smoke-tested per client:** Both the browser (`POST /api/webtransport/probe`) and the native app run a real QUIC
-    + UDP datagram echo test before showing the **Transport** (`WebSockets` / `WebTransport`) option in **Streaming**
-    settings. If UDP is blocked, behind a reverse proxy or tunnel, or unsupported by the browser (such as Safari/iOS),
-    the option stays hidden and the client stays on WebSockets automatically.
-  - **Live switching and single-encode mixing:** Switching **Transport** swaps only the media connection in place
-    without restarting the game. In a co-op room, WebTransport and WebSocket participants share the exact same single
-    encode simultaneously.
+  - **Smoke-tested per client:** Both the browser (`POST /api/webtransport/probe`) and the native app (automatically on
+    server sync) run a real QUIC + UDP datagram echo test before showing the **Transport** (`WebSockets` /
+    `WebTransport`) option in **Streaming** settings. If UDP is blocked, behind an HTTP-only tunnel, or unsupported by
+    the browser (such as Safari/iOS), the option stays hidden and the client stays on WebSockets automatically.
+  - **Client support:** Supported in Chromium-based browsers (Chrome, Edge, Brave, Opera on desktop and Android),
+    Firefox, and the native `emuforge` app. Safari / iOS does not expose browser `WebTransport` yet and stays on
+    WebSockets seamlessly.
+  - **Live switching, persistence, and single-encode mixing:** Switching **Transport** swaps only the media connection
+    in place without restarting the game, and your choice persists across cold launches and co-op joins. In a co-op
+    room, WebTransport and WebSocket participants share the exact same single encode simultaneously; anyone running on
+    WebSockets shows a `WebSockets` (`WS`) badge on their tile and in the People list.
 - **WebRTC (planned Phase 2):** adds ICE/STUN/TURN NAT traversal and broad browser fallback for UDP over restrictive
   NATs. Requires an `AppDisplayPlane` / `AppMediaPipeline` adapter in `selkies::ws::app` for `WebRtcService`, signaling
   routes and TURN config in `emuserver`, and `RTCPeerConnection` / `selkies-rtc` client paths.
@@ -80,8 +86,8 @@ The line under **Stream scaling** says what the stream runs at, for example `256
 and the server's log says the same each time it changes.
 
 **Stats overlay** (`F3`, or Select and Down on a gamepad) shows over the game what the server says of the stream (frames
-encoded, its processors, GPU and memory) and what your device measured (frames shown, bitrate, round trip, decode time):
-compact, detailed, or off, in the browser and in the app.
+encoded, its processors, GPU and memory) and what your device measured (active transport `WebTransport` or `WebSockets`,
+frames shown, bitrate, round trip, decode time): compact, detailed, or off, in the browser and in the app.
 
 ## Playing together
 

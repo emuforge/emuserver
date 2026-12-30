@@ -72,6 +72,26 @@ each frame without a copy, and every stream setting follows your screen by itsel
 
 Without a GPU, streams are encoded on the CPU.
 
+#### Optional: WebTransport (low-latency UDP streaming)
+
+By default, streaming and Co-op run over **WebSockets** (TCP port `8443`), which works everywhere including behind HTTP
+reverse proxies and CGNAT tunnels.
+
+If your network allows UDP, you can opt in to **WebTransport** (QUIC / HTTP/3 over UDP with Reed-Solomon FEC video
+datagrams and unreliable Opus audio datagrams) for lower latency and smoother play over Wi-Fi or the internet:
+
+* **Direct connection:** set `-e EMUSERVER_WEBTRANSPORT=true` and publish `-p 8443:8443/udp` alongside `8443:8443` (and
+  forward `8443/udp` in your router for remote play).
+* **Behind a reverse proxy:** set `-e EMUSERVER_WEBTRANSPORT_PORT=8443` (or another UDP port), publish that UDP port
+  directly on the `emuserver` container (`8443:8443/udp`), and forward it in your router. Browsers and the app continue
+  to load HTTPS through your proxy while media streams directly over UDP.
+
+Both browsers and the native app run an automatic UDP smoke test before showing **Transport** (`WebSockets` /
+`WebTransport`) in **Menu -> Streaming**, switch live without restarting the game, and mix WebTransport and WebSocket
+players off the same single encode in Co-op rooms (with a `WebSockets` / `WS` badge on anyone using TCP fallback).
+Clients without WebTransport support (such as Safari/iOS) or behind UDP-blocking firewalls stay on WebSockets
+automatically ([details](docs/streaming.md#transports-websockets-webtransport-webrtc)).
+
 ### Playing together
 
 **Co-op** starts a streamed game in a room for up to four players, and more who watch: in browsers, in the app, or by
@@ -131,11 +151,13 @@ services:
       - PUID=1000
       - PGID=1000
       - TZ=Etc/UTC
+      # - EMUSERVER_WEBTRANSPORT=true # optional: enable QUIC/HTTP/3 UDP streaming
     volumes:
       - /path/to/emuserver/config:/config
       - /path/to/roms:/roms:ro
     ports:
       - 8443:8443
+      # - 8443:8443/udp # optional: publish UDP port when EMUSERVER_WEBTRANSPORT=true
     restart: unless-stopped
 ```
 
@@ -154,6 +176,29 @@ docker run -d \
   ghcr.io/emuforge/emuserver:latest
 ```
 
+To enable opt-in **WebTransport (UDP)** with `docker run`, add `-e EMUSERVER_WEBTRANSPORT=true` and
+`-p 8443:8443/udp`:
+
+```bash
+docker run -d \
+  --name=emuserver \
+  -e PUID=1000 \
+  -e PGID=1000 \
+  -e TZ=Etc/UTC \
+  -e EMUSERVER_WEBTRANSPORT=true \
+  -p 8443:8443/tcp \
+  -p 8443:8443/udp \
+  -v /path/to/emuserver/config:/config \
+  -v /path/to/roms:/roms:ro \
+  --restart unless-stopped \
+  ghcr.io/emuforge/emuserver:latest
+```
+
+If you run emuserver behind a reverse proxy on TCP port 443 and also want WebTransport, set
+`-e EMUSERVER_WEBTRANSPORT_PORT=8443` and publish `-p 8443:8443/udp` directly on the `emuserver` container
+([install guide](docs/install.md#webtransport-optional-low-latency-udp-streaming),
+[reverse proxies](docs/reverse-proxy.md#optional-webtransport-udp-behind-a-reverse-proxy)).
+
 ## Parameters
 
 Containers are configured using parameters passed at runtime (such as those above). These parameters
@@ -163,12 +208,15 @@ outside the container.
 
 | Parameter | Function |
 | :----: | --- |
-| `-p 8443:8443` | The web interface and the app's connection, over HTTPS. |
+| `-p 8443:8443` | The web interface and the app's connection, over HTTPS (TCP). |
+| `-p 8443:8443/udp` | Optional: QUIC/HTTP/3 UDP port for WebTransport streaming when `EMUSERVER_WEBTRANSPORT=true` (or match `EMUSERVER_WEBTRANSPORT_PORT`). |
 | `-e PUID=1000` | for UserID - see below for explanation |
 | `-e PGID=1000` | for GroupID - see below for explanation |
 | `-e TZ=Etc/UTC` | specify a timezone to use, see this [list](https://en.wikipedia.org/wiki/List_of_tz_database_time_zones#List). |
 | `-e EMUSERVER_PUBLIC_URL=` | Optional: the address that keys and QR codes are for, such as `https://games.example.com`. Without it, it is the one that you opened. |
 | `-e EMUSERVER_CORE_DOWNLOADS=` | Optional: `off`, and the emulators are not downloaded from emuforge. Those in `/config/own-cores` are used then. |
+| `-e EMUSERVER_WEBTRANSPORT=` | Optional: `true` enables opt-in QUIC/HTTP/3 WebTransport UDP streaming on the HTTPS port (`8443/udp` by default). |
+| `-e EMUSERVER_WEBTRANSPORT_PORT=` | Optional: enables WebTransport on a dedicated UDP port (for example `8443`) and advertises that port to clients, allowing WebTransport behind a TCP reverse proxy. |
 | `-v /config` | Everything that emuserver keeps: settings, people, saves, pictures, its certificate and the emulators that it downloaded. |
 | `-v /roms:ro` | Your games, a folder for each system. They are only read. |
 

@@ -37,6 +37,8 @@ EMUSERVER_ROMS_DIR="$HOME/Roms" ./target/release/emuserver
 | `EMUSERVER_WEB_DIR` | `./web` | The page. |
 | `EMUSERVER_PUBLIC_URL` | the request's | The address that keys are for. |
 | `EMUSERVER_CORE_DOWNLOADS` | on | `off`: nothing comes from the hub. |
+| `EMUSERVER_WEBTRANSPORT` | off | `true`: enables the shared QUIC/HTTP/3 WebTransport UDP listener on the HTTPS port (`8443/udp` in Docker). |
+| `EMUSERVER_WEBTRANSPORT_PORT` | none | Enables WebTransport on this UDP port and advertises it in offers (for reverse-proxy setups). |
 | `EMUSERVER_ROOM_TIMES` | `120,60,600,60,10,25,300` | For tests, in seconds: how long someone at a room's door waits for the host, may not ask again after a no, and after being removed; how long a room with others in it waits for its host; how often a quiet socket is pinged, and how long one may be silent; how long a paused game waits for its host. |
 
 Browsers want HTTPS, or this computer, for gamepads, for clipboards and for sound with little delay.
@@ -44,7 +46,7 @@ Browsers want HTTPS, or this computer, for gamepads, for clipboards and for soun
 ## Test
 
 ```sh
-cargo test -p emuserver                       # the server over HTTP and HTTPS, and the app's screens against it
+cargo test -p emuserver                       # the server over HTTP, HTTPS, and live native WebTransport UDP probe, plus the app's screens against it
 node tools/check-i18n.mjs                     # verify 16-locale key and placeholder parity for web chrome
 python3 tools/browser-check.py --roms FOLDER  # the page in Chromium (needs Playwright for Python)
 python3 tools/signin-check.py                 # signing in on the page, with a made-up provider

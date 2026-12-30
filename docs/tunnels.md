@@ -6,7 +6,9 @@ block incoming ports, so port forwarding does nothing. emuserver includes built-
 
 Everything emuserver serves (the web interface, game streaming, controllers, saves, and co-op rooms) runs over
 HTTPS and WebSockets on one port, so neither helper needs UDP port forwarding, extra reverse proxies, or manual TLS
-certificates.
+certificates. (Opt-in [WebTransport](streaming.md#transports-websockets-webtransport-webrtc) uses direct UDP and does
+not traverse HTTP tunnels; if you enable `EMUSERVER_WEBTRANSPORT=true` for LAN use alongside a tunnel, remote tunnel
+clients fail the UDP smoke test quietly and stay on WebSockets.)
 
 When either helper is enabled, the container automatically trusts loopback (`127.0.0.1,::1`) in
 `EMUSERVER_TRUSTED_PROXIES` so HTTPS detection, QR/invite links, and wrong-key [bans](internet.md#bans) work out of the

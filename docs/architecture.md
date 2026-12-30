@@ -38,6 +38,7 @@ server/            the program
   src/auth.rs        signing in
   src/web.rs         the page's own files
   src/streams.rs     streamed games: their sessions
+  src/wt.rs          shared QUIC/HTTP/3 WebTransport listener, UDP probe, and selkies-wt FEC bridge
   src/rooms.rs       rooms: their links, seats and chat, and each person's sockets to the game
   tests/             the server over HTTP, and the app's client against it
 session/           emuserver-session: one streamed game, an emulator and a Selkies stream
@@ -56,6 +57,8 @@ web/               the page
   cache.js           what the browser keeps
   stream-worker.js   a streamed game: its sockets and WebCodecs, with forge-stream
   stream-client.js   a streamed game as the page sees it
+  wt-socket.js       browser WebTransport carrier (QUIC datagrams + control stream)
+  wt-repair.js       Reed-Solomon FEC decoder for WebTransport video shards
 root/              the container's services
 tools/             building, packing, checks, the pictures and the demo
 docs/              this documentation
