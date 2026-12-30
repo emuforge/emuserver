@@ -610,13 +610,79 @@ async fn api_core_channel(
     }
 }
 
-/// `POST /api/cores/check`: looks for newer cores now.
+/// `POST /api/cores/refresh`: reconciles browser (`own-cores/`, `web-cores/`) and native
+/// (`cores/`) cores against disk without contacting the release hub.
+async fn api_cores_refresh(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(resp) = check_admin(&state, &headers) {
+        return resp;
+    }
+    let web = state.web_cores.refresh_from_disk().await;
+    let data_dir = state.data_dir.clone();
+    let native_scan =
+        tokio::task::spawn_blocking(move || frontend::cores::reload_from_disk(&data_dir))
+            .await
+            .unwrap_or_default();
+    let native_cores = streams::list_available_native_cores(&state.data_dir);
+    let mut ready_ids: std::collections::BTreeSet<String> = state
+        .web_cores
+        .list()
+        .into_iter()
+        .map(|c| c.id)
+        .collect();
+    ready_ids.extend(native_cores.iter().cloned());
+
+    let merge = |a: &[String], b: &[String]| -> Vec<String> {
+        let mut set: std::collections::BTreeSet<String> = a.iter().cloned().collect();
+        set.extend(b.iter().cloned());
+        set.into_iter().collect()
+    };
+    let added = merge(&web.added, &native_scan.added);
+    let updated = merge(&web.updated, &native_scan.updated);
+    let removed = merge(&web.removed, &native_scan.removed);
+    let changed = !added.is_empty() || !updated.is_empty() || !removed.is_empty();
+    if changed {
+        state.live.library_changed();
+    }
+    Json(serde_json::json!({
+        "ok": true,
+        "browser_cores": web.browser_cores,
+        "native_cores": native_cores.len(),
+        "own_cores": web.own_cores + native_scan.own_count,
+        "total_cores": ready_ids.len(),
+        "added": added,
+        "updated": updated,
+        "removed": removed,
+        "changed": changed,
+    }))
+    .into_response()
+}
+
+/// `POST /api/cores/check`: reconciles disk and checks the release hub for newer browser and
+/// native cores now.
 async fn api_cores_check(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if let Err(resp) = check_admin(&state, &headers) {
         return resp;
     }
-    state.web_cores.check();
-    StatusCode::ACCEPTED.into_response()
+    state.shelf.check_cores();
+    let check = state.web_cores.check_now().await;
+    let native_cores = streams::list_available_native_cores(&state.data_dir);
+    let mut ready_ids: std::collections::BTreeSet<String> = state
+        .web_cores
+        .list()
+        .into_iter()
+        .map(|c| c.id)
+        .collect();
+    ready_ids.extend(native_cores.iter().cloned());
+    Json(serde_json::json!({
+        "ok": true,
+        "online": check.online,
+        "browser_cores": check.browser_cores,
+        "native_cores": native_cores.len(),
+        "total_cores": ready_ids.len(),
+        "updated": check.updated,
+        "error": check.error,
+    }))
+    .into_response()
 }
 
 /// Where the channels of the cores are kept.
@@ -4808,6 +4874,7 @@ async fn main() {
         .route("/api/server/signin/test", post(accounts::api_signin_test))
         .route("/api/cores", get(api_cores))
         .route("/api/cores/coming", get(api_cores_coming))
+        .route("/api/cores/refresh", post(api_cores_refresh))
         .route("/api/cores/check", post(api_cores_check))
         .route(
             "/api/cores/{id}/channel",

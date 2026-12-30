@@ -74,6 +74,7 @@ fn routes() -> Vec<(&'static str, &'static str, May, Value)> {
         ),
         ("GET", "/api/cores", Person, none()),
         ("GET", "/api/cores/coming", Person, none()),
+        ("POST", "/api/cores/refresh", Admin, none()),
         ("POST", "/api/cores/check", Admin, none()),
         (
             "PUT",

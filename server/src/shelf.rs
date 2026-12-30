@@ -99,6 +99,8 @@ enum Job {
     Found,
     /// A core came, which may know games that nothing else does.
     Cores,
+    /// Re-check hub updates for all needed native cores now.
+    CheckCores,
 }
 
 /// See the module.
@@ -145,6 +147,11 @@ impl Shelf {
         let (done, told) = oneshot::channel();
         self.jobs.send(Job::Scan(roots, Some(done))).map_err(|e| e.to_string())?;
         told.await.map_err(|e| e.to_string())?
+    }
+
+    /// Triggers an immediate native core update check for all needed systems.
+    pub fn check_cores(&self) {
+        let _ = self.jobs.send(Job::CheckCores);
     }
 }
 
@@ -265,6 +272,13 @@ fn run(
                 } else if !all_native {
                     continue;
                 }
+            }
+            Some(Job::CheckCores) => {
+                if let Some(cores) = cores {
+                    let needed = needed(&library, all_native);
+                    cores.sync_async(needed, HashMap::new());
+                }
+                continue;
             }
             None => {}
         }

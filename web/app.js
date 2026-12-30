@@ -1299,6 +1299,15 @@ function tellRescanStatus(data) {
   }
 }
 
+function tellCoresStatus(data) {
+  if (ui && typeof ui.ef_server_cores_status === "function") {
+    const payload = writeUtf8(JSON.stringify(data));
+    ui.ef_server_cores_status(payload.ptr, payload.len);
+    payload.free();
+    requestDraw();
+  }
+}
+
 async function runServerRescan() {
   tellRescanStatus({ status: "scanning", message: "Rescanning server folders..." });
   toast(t("toast.rescanning"));
@@ -1447,9 +1456,56 @@ async function dispatchFrontAction(raw) {
       body: JSON.stringify({ channel: msg.channel }),
     });
     await refreshLibrary();
+  } else if (msg.action === "server_refresh_cores") {
+    const manual = Boolean(msg.manual);
+    if (!latestServerInfo?.is_admin) {
+      await refreshLibrary();
+      return;
+    }
+    try {
+      const res = await apiJson("api/cores/refresh", { method: "POST" });
+      await refreshLibrary();
+      tellCoresStatus({
+        kind: "refresh",
+        ok: true,
+        manual,
+        online: true,
+        count: res.total_cores ?? coresById.size,
+        added: Array.isArray(res.added) ? res.added.length : 0,
+        updated: Array.isArray(res.updated) ? res.updated.length : 0,
+        removed: Array.isArray(res.removed) ? res.removed.length : 0,
+      });
+    } catch (err) {
+      if (manual) {
+        tellCoresStatus({
+          kind: "refresh",
+          ok: false,
+          manual: true,
+          error: err?.message || String(err),
+        });
+      }
+    }
   } else if (msg.action === "server_check_cores") {
-    const res = await fetch("api/cores/check", { method: "POST", credentials: "same-origin" });
-    if (!res.ok) throw new Error("The server does not look for cores");
+    try {
+      const res = await apiJson("api/cores/check", { method: "POST" });
+      await refreshLibrary();
+      tellCoresStatus({
+        kind: "check",
+        ok: true,
+        manual: true,
+        online: res.online !== false,
+        count: res.total_cores ?? coresById.size,
+        updated_names: Array.isArray(res.updated) ? res.updated : [],
+        error: res.error || null,
+      });
+    } catch (err) {
+      tellCoresStatus({
+        kind: "check",
+        ok: false,
+        manual: true,
+        error: err?.message || String(err),
+      });
+    }
   } else if (msg.action === "open") {
     window.open(msg.url, "_blank", "noopener");
   } else if (msg.action === "docs_fetch") {

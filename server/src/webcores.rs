@@ -18,6 +18,7 @@ use frontend::cores::{
     download_asset, fetch_manifest, sha256_hex,
 };
 use serde::{Deserialize, Serialize};
+use tokio::sync::oneshot;
 
 /// How often the hub is asked whether there are new ones.
 const AGAIN: Duration = Duration::from_secs(24 * 60 * 60);
@@ -92,13 +93,40 @@ pub struct WebCores {
     jobs: Sender<Job>,
 }
 
+/// Summary of a synchronous on-disk reconciliation of `own-cores/` and `web-cores/`.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct DiskRefreshSummary {
+    pub browser_cores: usize,
+    pub own_cores: usize,
+    pub added: Vec<String>,
+    pub updated: Vec<String>,
+    pub removed: Vec<String>,
+}
+
+impl DiskRefreshSummary {
+    pub fn changed(&self) -> bool {
+        !self.added.is_empty() || !self.updated.is_empty() || !self.removed.is_empty()
+    }
+}
+
+/// Summary of an explicit hub update check (`POST /api/cores/check`).
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct CheckSummary {
+    pub online: bool,
+    pub browser_cores: usize,
+    pub updated: Vec<String>,
+    pub error: Option<String>,
+}
+
 enum Job {
     /// The library has games that these emulators play.
     Want(BTreeSet<String>),
     /// Another channel is wanted of one.
     Channel,
-    /// Asks the hub now.
-    Check,
+    /// Reconciles `own-cores/` and `web-cores/` against disk without asking the hub.
+    Refresh(Option<oneshot::Sender<DiskRefreshSummary>>),
+    /// Asks the hub now, optionally replying with a summary when done.
+    Check(Option<oneshot::Sender<CheckSummary>>),
 }
 
 impl WebCores {
@@ -190,15 +218,21 @@ impl WebCores {
         }
     }
 
-    /// Those that are ready. When the admin's own folder changed, it is looked at again.
+    /// Those that are ready. When the admin's own folder or cached files changed, it is looked at again.
     pub fn list(&self) -> Vec<WebCore> {
         let all: Vec<WebCore> = self.read().values().cloned().collect();
         let own = own_used(&self.own, &self.channels);
+        let own_ids: BTreeSet<&str> = own.iter().map(|(id, ..)| id.as_str()).collect();
         let is_new = |(id, from, ..): &(String, String, PathBuf, Option<PathBuf>)| {
             !all.iter().any(|core| core.id == *id && core.from == *from)
         };
-        if own.iter().any(is_new) {
-            let _ = self.jobs.send(Job::Want(BTreeSet::new()));
+        let has_stale = all.iter().any(|core| {
+            !file_of(&self.kept, core).is_file()
+                || ((core.channel == OWN || core.from.starts_with("own:"))
+                    && !own_ids.contains(core.id.as_str()))
+        });
+        if own.iter().any(is_new) || has_stale {
+            let _ = self.jobs.send(Job::Refresh(None));
         }
         all
     }
@@ -244,9 +278,38 @@ impl WebCores {
             .clone()
     }
 
-    /// Asks the hub for newer ones now.
+    /// Reconciles `own-cores/` and `web-cores/` against disk now and returns what changed.
+    pub async fn refresh_from_disk(&self) -> DiskRefreshSummary {
+        let (tx, rx) = oneshot::channel();
+        if self.jobs.send(Job::Refresh(Some(tx))).is_err() {
+            return DiskRefreshSummary::default();
+        }
+        rx.await.unwrap_or_default()
+    }
+
+    /// Asks the hub for newer ones now (fire-and-forget).
+    #[cfg(test)]
     pub fn check(&self) {
-        let _ = self.jobs.send(Job::Check);
+        let _ = self.jobs.send(Job::Check(None));
+    }
+
+    /// Reconciles disk and asks the hub for newer browser cores now, returning a summary.
+    pub async fn check_now(&self) -> CheckSummary {
+        let (tx, rx) = oneshot::channel();
+        if self.jobs.send(Job::Check(Some(tx))).is_err() {
+            return CheckSummary {
+                online: self.online,
+                browser_cores: self.read().len(),
+                updated: Vec::new(),
+                error: Some("core worker stopped".into()),
+            };
+        }
+        rx.await.unwrap_or_else(|_| CheckSummary {
+            online: self.online,
+            browser_cores: self.read().len(),
+            updated: Vec::new(),
+            error: Some("core update check cancelled".into()),
+        })
     }
 
     /// Whether cores are downloaded.
@@ -335,13 +398,26 @@ impl Keeper {
         let mut asked = BTreeSet::new();
         let mut wait = AGAIN;
         loop {
-            let due = match todo.recv_timeout(wait) {
+            let mut refresh_replies = Vec::new();
+            let mut check_replies = Vec::new();
+            let mut due = match todo.recv_timeout(wait) {
                 Ok(job) => {
                     let mut other = false;
                     for job in std::iter::once(job).chain(todo.try_iter()) {
                         match job {
                             Job::Want(ids) => wanted.extend(ids),
-                            Job::Channel | Job::Check => other = true,
+                            Job::Channel => other = true,
+                            Job::Refresh(reply) => {
+                                if let Some(tx) = reply {
+                                    refresh_replies.push(tx);
+                                }
+                            }
+                            Job::Check(reply) => {
+                                other = true;
+                                if let Some(tx) = reply {
+                                    check_replies.push(tx);
+                                }
+                            }
                         }
                     }
                     other
@@ -349,17 +425,49 @@ impl Keeper {
                 Err(RecvTimeoutError::Timeout) => true,
                 Err(RecvTimeoutError::Disconnected) => return,
             };
-            self.take_own(changed);
-            if self.online && (due || wanted != asked) {
-                match self.update(&wanted, changed) {
-                    Ok(()) => {
+            let disk = self.reconcile_disk(changed);
+            if disk.removed.iter().any(|id| wanted.contains(id)) {
+                due = true;
+            }
+            for tx in refresh_replies {
+                let _ = tx.send(disk.clone());
+            }
+            if self.online && (due || wanted != asked || !check_replies.is_empty()) {
+                let (updated, error) = match self.update(&wanted, changed) {
+                    Ok(updated) => {
                         asked.clone_from(&wanted);
                         wait = AGAIN;
+                        (updated, None)
                     }
-                    Err(why) => {
+                    Err((updated, why)) => {
                         log::warn!(target: "core", "cores for browsers: {why}");
                         wait = SOON;
+                        (updated, Some(why))
                     }
+                };
+                if !check_replies.is_empty() {
+                    let browser_cores =
+                        self.known.read().unwrap_or_else(PoisonError::into_inner).len();
+                    let summary = CheckSummary {
+                        online: true,
+                        browser_cores,
+                        updated,
+                        error,
+                    };
+                    for tx in check_replies {
+                        let _ = tx.send(summary.clone());
+                    }
+                }
+            } else if !check_replies.is_empty() {
+                let browser_cores = self.known.read().unwrap_or_else(PoisonError::into_inner).len();
+                let summary = CheckSummary {
+                    online: self.online,
+                    browser_cores,
+                    updated: disk.updated.clone(),
+                    error: None,
+                };
+                for tx in check_replies {
+                    let _ = tx.send(summary.clone());
                 }
             }
             // What was asked for meanwhile is in the next round.
@@ -382,11 +490,84 @@ impl Keeper {
         known.get(id).is_some_and(|core| core.from == from)
     }
 
-    fn take_own(&self, changed: &dyn Fn()) {
-        for (id, from, path, gpu_path) in own_used(&self.own, &self.channels) {
+    /// Reconciles `known` against both `self.own` (`own-cores/`) and `self.kept` (`web-cores/`):
+    /// prunes deleted own cores and missing cached `.wasm.gz` files, reloads any valid files
+    /// added directly under `web-cores/`, and packs newly added or modified own cores.
+    fn reconcile_disk(&self, changed: &dyn Fn()) -> DiskRefreshSummary {
+        let used = own_used(&self.own, &self.channels);
+        let used_ids: BTreeSet<&str> = used.iter().map(|(id, ..)| id.as_str()).collect();
+        let mut added = Vec::new();
+        let mut updated = Vec::new();
+        let mut removed = Vec::new();
+
+        // 1. Prune entries whose cached `.wasm.gz` or source `own-cores/<id>.wasm` disappeared.
+        let mut to_remove: Vec<(String, WebCore)> = Vec::new();
+        let mut gpu_cleared = Vec::new();
+        {
+            let mut known = self.known.write().unwrap_or_else(PoisonError::into_inner);
+            for (id, core) in known.iter_mut() {
+                let cached_ok = file_of(&self.kept, core).is_file();
+                let is_own = core.channel == OWN || core.from.starts_with("own:");
+                if !cached_ok || (is_own && !used_ids.contains(id.as_str())) {
+                    to_remove.push((id.clone(), core.clone()));
+                } else if let Some(ref ver) = core.gpu_script
+                    && !gpu_file_of(&self.kept, &core.id, ver).is_file()
+                {
+                    core.gpu_script = None;
+                    note(&self.kept, core);
+                    gpu_cleared.push(id.clone());
+                }
+            }
+            for (id, _) in &to_remove {
+                known.remove(id);
+            }
+        }
+        for (id, core) in to_remove {
+            let _ = std::fs::remove_file(self.kept.join(format!("{id}.json")));
+            let _ = std::fs::remove_file(file_of(&self.kept, &core));
+            if let Some(ref ver) = core.gpu_script {
+                let _ = std::fs::remove_file(gpu_file_of(&self.kept, &core.id, ver));
+            }
+            removed.push(id);
+        }
+        updated.extend(gpu_cleared);
+
+        // 2. Pick up any valid cached `web-cores/*.json` added on disk while running.
+        for entry in std::fs::read_dir(&self.kept).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|end| end == "json")
+                && let Ok(text) = std::fs::read(&path)
+                && let Ok(mut core) = serde_json::from_slice::<WebCore>(&text)
+                && file_of(&self.kept, &core).is_file()
+            {
+                let is_own = core.channel == OWN || core.from.starts_with("own:");
+                if is_own && !used_ids.contains(core.id.as_str()) {
+                    continue;
+                }
+                core.requires_gpu = requires_gpu_in_browser(&core.id);
+                if let Some(ref ver) = core.gpu_script
+                    && !gpu_file_of(&self.kept, &core.id, ver).is_file()
+                {
+                    core.gpu_script = None;
+                }
+                let mut known = self.known.write().unwrap_or_else(PoisonError::into_inner);
+                if !known.contains_key(&core.id) {
+                    added.push(core.id.clone());
+                    known.insert(core.id.clone(), core);
+                }
+            }
+        }
+
+        // 3. Pack any new or modified own cores from `own-cores/`.
+        for (id, from, path, gpu_path) in used {
             if self.knows(&id, &from) {
                 continue;
             }
+            let existed = self
+                .known
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains_key(&id);
             let kept = std::fs::read(&path)
                 .map_err(|e| e.to_string())
                 .and_then(|wasm| {
@@ -402,20 +583,50 @@ impl Keeper {
                     self.keep(&id, (OWN, ""), tags, &from, &wasm, gpu_mjs.as_deref())
                 });
             match kept {
-                Ok(()) => changed(),
+                Ok(()) => {
+                    if existed {
+                        updated.push(id);
+                    } else {
+                        added.push(id);
+                    }
+                }
                 Err(why) => log::warn!(target: "core", "{}: {why}", path.display()),
             }
         }
+
+        added.sort();
+        added.dedup();
+        updated.sort();
+        updated.dedup();
+        removed.sort();
+        removed.dedup();
+
+        let summary = DiskRefreshSummary {
+            browser_cores: self.known.read().unwrap_or_else(PoisonError::into_inner).len(),
+            own_cores: own_cores(&self.own).len(),
+            added,
+            updated,
+            removed,
+        };
+        if summary.changed() {
+            changed();
+        }
+        summary
     }
 
-    fn update(&self, wanted: &BTreeSet<String>, changed: &dyn Fn()) -> Result<(), String> {
+    fn update(
+        &self,
+        wanted: &BTreeSet<String>,
+        changed: &dyn Fn(),
+    ) -> Result<Vec<String>, (Vec<String>, String)> {
         let own = own_used(&self.own, &self.channels).into_iter().map(|(id, ..)| id);
         let own: BTreeSet<String> = own.collect();
         if wanted.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
-        let manifest = fetch_manifest(&self.url)?;
-        let mut done = Ok(());
+        let manifest = fetch_manifest(&self.url).map_err(|e| (Vec::new(), e))?;
+        let mut updated = Vec::new();
+        let mut last_err: Option<String> = None;
         for emulator in manifest.emulators.iter().filter(|e| wanted.contains(&e.id)) {
             // Some cores are not for a browser.
             let wanted = (self.channels.read().unwrap_or_else(PoisonError::into_inner))
@@ -455,17 +666,21 @@ impl Keeper {
                 Ok(()) => {
                     let channel = channel.as_str();
                     log::info!(target: "core", "{} for browsers: {channel} {tag}", emulator.id);
+                    updated.push(emulator.id.clone());
                     changed();
                 }
                 // The others may come all the same, and this one is tried again soon.
                 Err(why) => {
                     let why = format!("{}: {why}", emulator.id);
                     log::info!(target: "core", "{why}");
-                    done = Err(why);
+                    last_err = Some(why);
                 }
             }
         }
-        done
+        match last_err {
+            Some(why) => Err((updated, why)),
+            None => Ok(updated),
+        }
     }
 
     /// Notes which releases there are now. `true` when that is something new.
@@ -930,5 +1145,38 @@ mod tests {
         assert_eq!(Some(ver), meta.gpu_script);
         let packed = std::fs::read(&path).expect("read packed gpu");
         assert_eq!(unpack(&packed).expect("unpack"), b"export const FORMAT = 'PVR2';");
+    }
+
+    #[tokio::test]
+    async fn deleted_own_core_and_cached_file_are_pruned_on_refresh() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let own = home.path().join("own");
+        std::fs::create_dir_all(&own).expect("own dir");
+        std::fs::write(own.join("a.wasm"), module(&[(1, b"one")])).expect("write a");
+        std::fs::write(own.join("b.wasm"), module(&[(1, b"two")])).expect("write b");
+
+        let cores = WebCores::open_at(
+            String::new(),
+            home.path(),
+            &own,
+            false,
+            Channels::new(),
+            || {},
+        );
+        let first = cores.refresh_from_disk().await;
+        assert_eq!(first.browser_cores, 2);
+        assert_eq!(first.own_cores, 2);
+
+        // Delete `a.wasm` from own-cores and delete `b`'s packed file from web-cores.
+        std::fs::remove_file(own.join("a.wasm")).expect("remove a");
+        let (_, b_file) = cores.get("b").expect("b exists");
+        std::fs::remove_file(&b_file).expect("remove packed b");
+
+        let after = cores.refresh_from_disk().await;
+        assert!(after.removed.contains(&"a".to_owned()), "removed a: {after:?}");
+        assert!(cores.get("a").is_none(), "deleted own core must be gone");
+        // `b` is still in own-cores, so its missing packed cache is rebuilt cleanly from own-cores.
+        assert!(cores.get("b").is_some(), "own core b should be re-packed");
+        assert_eq!(after.browser_cores, 1);
     }
 }

@@ -624,6 +624,53 @@ pub extern "C" fn ef_server_rescan_status(ptr: *const u8, len: usize) {
     }
 }
 
+/// Delivers server core disk-refresh or update-check feedback to the WASM frontend.
+#[unsafe(no_mangle)]
+pub extern "C" fn ef_server_cores_status(ptr: *const u8, len: usize) {
+    #[derive(Deserialize)]
+    struct CoresStatusMsg {
+        #[serde(default)]
+        kind: String,
+        #[serde(default)]
+        ok: bool,
+        #[serde(default)]
+        manual: bool,
+        #[serde(default = "default_true")]
+        online: bool,
+        #[serde(default)]
+        count: usize,
+        #[serde(default)]
+        added: usize,
+        #[serde(default)]
+        updated: usize,
+        #[serde(default)]
+        removed: usize,
+        #[serde(default)]
+        updated_names: Vec<String>,
+        #[serde(default)]
+        error: Option<String>,
+    }
+    fn default_true() -> bool {
+        true
+    }
+    if let Ok(msg) = serde_json::from_str::<CoresStatusMsg>(read_str(ptr, len)) {
+        with_state(|st| {
+            st.front.apply_server_cores_status(
+                &msg.kind,
+                msg.ok,
+                msg.manual,
+                msg.online,
+                msg.count,
+                msg.added,
+                msg.updated,
+                msg.removed,
+                &msg.updated_names,
+                msg.error.as_deref(),
+            );
+        });
+    }
+}
+
 /// Delivers the result of a same-origin `GET /api/docs/{repo}/{*path}` fetch to the WASM frontend.
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_docs_result(ptr: *const u8, len: usize) {
