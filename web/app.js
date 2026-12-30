@@ -233,6 +233,10 @@ let gpuPresenter = null;
 let gpuFrame = null;
 let gpuAt = null;
 let gpuLayoutKey = "";
+let gpuFastLayoutKey = "";
+let gpuPendingFrames = [];
+let gameCanvasBox = null;
+let touchOverlayVisible = false;
 const gameToast = document.getElementById("game-toast");
 
 const encoder = new TextEncoder();
@@ -577,9 +581,13 @@ function gameCanvasPoint(e) {
   return [e.clientX * dpr, e.clientY * dpr];
 }
 
-function ensureGameCanvasSize() {
+function ensureGameCanvasSize(force = false) {
+  if (!force && gameCanvasBox && gameCanvas.width > 0 && gameCanvas.height > 0) {
+    return [gameCanvas.width, gameCanvas.height];
+  }
   const box = gameCanvas.getBoundingClientRect();
   if (box.width <= 0 || box.height <= 0) return [gameCanvas.width, gameCanvas.height];
+  gameCanvasBox = box;
   const dpr = window.devicePixelRatio || 1;
   const approxW = box.width * dpr;
   const approxH = box.height * dpr;
@@ -598,19 +606,26 @@ function ensureGameCanvasSize() {
 }
 
 function redrawActiveGamePicture() {
+  gameCanvasBox = null;
+  gpuFastLayoutKey = "";
   gamePicture?.draw();
   layoutGpuCanvas(true);
 }
 
 function layoutGpuCanvas(reDraw = false) {
   if (!gpuCanvas || !gpuPresenter || !gpuFrame || !ui) return;
-  const [cw, ch] = ensureGameCanvasSize();
-  const box = gameCanvas.getBoundingClientRect();
+  const [cw, ch] = ensureGameCanvasSize(reDraw);
+  const box = gameCanvasBox || gameCanvas.getBoundingClientRect();
   if (cw <= 0 || ch <= 0 || box.width <= 0 || box.height <= 0) return;
+  gameCanvasBox = box;
   const dots = Math.max(1, gpuFrame.width | 0);
   const lines = Math.max(1, gpuFrame.height | 0);
+  const aspect = coreAspect || 4 / 3;
   const square = squareAspect || dots / lines;
-  const len = ui.ef_game_place(cw, ch, dots, lines, coreAspect || 4 / 3, square);
+  const fastKey = `${box.left.toFixed(1)},${box.top.toFixed(1)},${box.width.toFixed(1)},${box.height.toFixed(1)},${cw},${ch},${dots},${lines},${aspect},${square}`;
+  if (!reDraw && fastKey === gpuFastLayoutKey && gpuAt) return;
+  gpuFastLayoutKey = fastKey;
+  const len = ui.ef_game_place(cw, ch, dots, lines, aspect, square);
   const [x, y, w, h] = len ? new Int32Array(readOutBytes(len).buffer) : [0, 0, cw, ch];
   const topPx = ch - y - h;
   const sx = box.width / cw;
@@ -634,7 +649,31 @@ function layoutGpuCanvas(reDraw = false) {
   }
 }
 
+function presentPendingGpuFrames() {
+  if (gpuPendingFrames.length === 0) return;
+  const batch = gpuPendingFrames;
+  gpuPendingFrames = [];
+  for (let i = 0; i < batch.length; i++) {
+    const item = batch[i];
+    if (item.aspect > 0) coreAspect = item.aspect;
+    if (gpuPresenter && gpuCanvas) {
+      if (gamePicture?.last) gamePicture.clear();
+      if (gpuCanvas.classList.contains("hidden")) gpuCanvas.classList.remove("hidden");
+      gpuFrame = item;
+      layoutGpuCanvas(false);
+      try {
+        gpuPresenter.present(gpuFrame);
+      } catch (err) {
+        console.error("emuforge-gpu: present failed:", err);
+      }
+    }
+    item.from?.postMessage({ type: "shown" });
+  }
+  syncTouchOverlay(false);
+}
+
 function snapshotGpuIfNeeded() {
+  presentPendingGpuFrames();
   if (!gpuPresenter || !gpuFrame) return;
   if (!gpuPresenter._snapshotValid) {
     try {
@@ -673,19 +712,24 @@ function clearGpuPresenter() {
   gpuFrame = null;
   gpuAt = null;
   gpuLayoutKey = "";
+  gpuFastLayoutKey = "";
+  gpuPendingFrames = [];
 }
 
 function syncTouchOverlay(force = false) {
   if (!ui || !activeGame || isLoading || isPaused) {
+    touchOverlayVisible = false;
     touchCanvas.classList.add("hidden");
     return;
   }
-  const [w, h] = ensureGameCanvasSize();
+  if (!force && !touchOverlayVisible && !coarsePointer.matches) return;
+  const [w, h] = ensureGameCanvasSize(force);
   if (!w || !h) return;
   const len = ui.ef_touch_overlay(w, h, coreAspect || 4 / 3, squareAspect || coreAspect || 4 / 3, force ? 1 : 0);
   if (!len) return;
   const upd = readOutJson(len);
   if (!upd) return;
+  touchOverlayVisible = Boolean(upd.visible);
   if (!upd.visible) {
     const wasVisible = !touchCanvas.classList.contains("hidden");
     touchCanvas.classList.add("hidden");
@@ -730,7 +774,7 @@ function resizeCanvas() {
   ui.ef_set_insets(l, t, r, b);
   ui.ef_resize(w, h, dpr, touch ? 1 : 0, lightSystem.matches ? 0 : 1);
   if (activeGame && !isLoading && !isPaused) {
-    ensureGameCanvasSize();
+    ensureGameCanvasSize(true);
     redrawActiveGamePicture();
     syncStreamViewport();
     syncTouchOverlay(true);
@@ -2611,6 +2655,7 @@ function barPad(pad) {
 }
 
 function loop() {
+  presentPendingGpuFrames();
   if (ui && !lockedOut) {
     keepBack();
     syncClock();
@@ -3724,44 +3769,40 @@ async function startGame(req) {
         setLoading(null);
         gameCanvas.classList.remove("hidden");
         feCanvas.classList.add("hidden");
-        ensureGameCanvasSize();
+        ensureGameCanvasSize(true);
         syncTouchOverlay(true);
         await initAudio(msg.soundRate);
       } else if (msg.type === "gpu_frame") {
-        if (msg.aspect > 0) coreAspect = msg.aspect;
-        if (gpuPresenter && gpuCanvas) {
-          if (gamePicture?.last) gamePicture.clear();
-          gpuCanvas.classList.remove("hidden");
-          gpuFrame = {
-            format: msg.format,
-            width: msg.width,
-            height: msg.height,
-            bytes: new Uint8Array(msg.packet),
-          };
-          layoutGpuCanvas(false);
-          gpuPresenter.present(gpuFrame);
-        }
-        syncTouchOverlay(false);
-        const tapLen = ui.ef_game_touch_tap(msg.width, msg.height);
-        if (tapLen > 0) {
-          const tap = readOutJson(tapLen);
-          if (tap) worker?.postMessage({ type: "pointer", dot: tap.dot, buttons: [Boolean(tap.pressed), false] });
-        }
         if (msg.pcm && audioNode) {
           audioNode.port.postMessage({ pcm: msg.pcm }, [msg.pcm]);
         }
-        const from = worker;
-        requestAnimationFrame(() => from?.postMessage({ type: "shown" }));
+        if (touchOverlayVisible || coarsePointer.matches) {
+          const tapLen = ui.ef_game_touch_tap(msg.width, msg.height);
+          if (tapLen > 0) {
+            const tap = readOutJson(tapLen);
+            if (tap) worker?.postMessage({ type: "pointer", dot: tap.dot, buttons: [Boolean(tap.pressed), false] });
+          }
+        }
+        gpuPendingFrames.push({
+          format: msg.format,
+          width: msg.width,
+          height: msg.height,
+          aspect: msg.aspect,
+          bytes: new Uint8Array(msg.packet),
+          from: worker,
+        });
       } else if (msg.type === "frame") {
         if (msg.aspect > 0) coreAspect = msg.aspect;
         if (gpuCanvas) gpuCanvas.classList.add("hidden");
         gpuFrame = null;
         gamePicture.show(new Uint8ClampedArray(msg.rgba), msg.width, msg.height);
         syncTouchOverlay(false);
-        const tapLen = ui.ef_game_touch_tap(msg.width, msg.height);
-        if (tapLen > 0) {
-          const tap = readOutJson(tapLen);
-          if (tap) worker?.postMessage({ type: "pointer", dot: tap.dot, buttons: [Boolean(tap.pressed), false] });
+        if (touchOverlayVisible || coarsePointer.matches) {
+          const tapLen = ui.ef_game_touch_tap(msg.width, msg.height);
+          if (tapLen > 0) {
+            const tap = readOutJson(tapLen);
+            if (tap) worker?.postMessage({ type: "pointer", dot: tap.dot, buttons: [Boolean(tap.pressed), false] });
+          }
         }
         if (msg.pcm && audioNode) {
           audioNode.port.postMessage({ pcm: msg.pcm }, [msg.pcm]);
@@ -3832,6 +3873,8 @@ function exitGame(errText = "") {
   blockGameInput = false;
   keyHeld.clear();
   clearGpuPresenter();
+  gameCanvasBox = null;
+  touchOverlayVisible = false;
   gameCanvas.classList.add("hidden");
   touchCanvas.classList.add("hidden");
   gamePicture?.clear();

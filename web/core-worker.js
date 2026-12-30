@@ -52,6 +52,10 @@ function openSource(core, source, options) {
 function stop() {
   held.clear();
   pictureOut = false;
+  gpuPacketMode = false;
+  gpuInFlight = 0;
+  waitingGpuBackpressure = false;
+  wakeLoop = null;
   running = false;
   paused = false;
   if (timer !== null) {
@@ -73,22 +77,24 @@ function stop() {
   }
 }
 
-// The page is given the next picture once it showed the last one. A page that is slower than the game
-// misses pictures then, instead of falling behind. The sound always goes.
+// For CPU RGBA cores, the page is given the next picture once it showed the last one so a slower
+// page drops frames instead of falling behind. For stateful GPU packet cores (PVR2, PS1G, N64R,
+// DS3D), every stepped packet carries incremental VRAM/texture deltas and must never be dropped:
+// instead we apply backpressure before stepping when packets are still queued on the main thread.
 let pictureOut = false;
+let gpuPacketMode = false;
+let gpuInFlight = 0;
+let waitingGpuBackpressure = false;
+let wakeLoop = null;
 
-function emitFrame() {
+function emitFrame(force = false) {
   const snd = session.sound();
   let pcm = null;
   if (!fastForward && snd && snd.frames > 0) pcm = new Int16Array(snd.pcm).slice().buffer;
-  if (pictureOut) {
-    if (pcm) self.postMessage({ type: "sound", pcm }, [pcm]);
-    return;
-  }
-  pictureOut = true;
   if (session.supportsGpuPackets) {
     const gp = session.gpuPacket();
     if (gp && gp.bytes && gp.bytes.byteLength > 0) {
+      gpuInFlight++;
       const packet = gp.bytes.slice().buffer;
       const { format, width, height } = gp;
       self.postMessage(
@@ -98,6 +104,11 @@ function emitFrame() {
       return;
     }
   }
+  if (pictureOut && !force) {
+    if (pcm) self.postMessage({ type: "sound", pcm }, [pcm]);
+    return;
+  }
+  pictureOut = true;
   const pic = session.picture();
   const rgba = new Uint8Array(pic.rgba).slice().buffer;
   const { width, height } = pic;
@@ -107,19 +118,35 @@ function emitFrame() {
 function stepLoop() {
   let nextAt = performance.now();
   const tick = () => {
+    timer = null;
+    waitingGpuBackpressure = false;
     if (!running || !session) return;
     if (paused) {
       timer = setTimeout(tick, 50);
       nextAt = performance.now();
       return;
     }
+    if (gpuPacketMode && gpuInFlight >= 2) {
+      waitingGpuBackpressure = true;
+      timer = setTimeout(tick, 16);
+      nextAt = performance.now();
+      return;
+    }
     try {
       const steps = fastForward ? 2 : 1;
-      for (let i = 0; i < steps; i++) {
-        holdTaps();
-        session.step();
+      if (gpuPacketMode) {
+        for (let i = 0; i < steps; i++) {
+          holdTaps();
+          session.step();
+          emitFrame();
+        }
+      } else {
+        for (let i = 0; i < steps; i++) {
+          holdTaps();
+          session.step();
+        }
+        emitFrame();
       }
-      emitFrame();
 
       const now = performance.now();
       if (now - lastControllerCheckAt >= 1000) {
@@ -155,6 +182,14 @@ function stepLoop() {
       self.postMessage({ type: "error", message: String(e.message || e) });
     }
   };
+  wakeLoop = () => {
+    if (!running || !session || paused || !waitingGpuBackpressure) return;
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    tick();
+  };
   tick();
 }
 
@@ -189,6 +224,9 @@ self.onmessage = async (ev) => {
       const fps = session.frameRate() || 60;
       frameMs = 1000 / fps;
       const snd = session.sound();
+      gpuPacketMode = Boolean(session.supportsGpuPackets && Array.isArray(msg.gpuFormats) && msg.gpuFormats.length > 0);
+      gpuInFlight = 0;
+      waitingGpuBackpressure = false;
       running = true;
       paused = false;
       fastForward = false;
@@ -218,6 +256,10 @@ self.onmessage = async (ev) => {
     }
   } else if (msg.type === "shown") {
     pictureOut = false;
+    if (gpuInFlight > 0) gpuInFlight--;
+    if (gpuPacketMode && gpuInFlight < 2 && waitingGpuBackpressure && wakeLoop) {
+      wakeLoop();
+    }
   } else if (msg.type === "gpu_feedback") {
     if (session && msg.format && msg.bytes && typeof session.gpuFeedback === "function") {
       try {
@@ -272,7 +314,7 @@ self.onmessage = async (ev) => {
     if (session && msg.bytes) {
       try {
         session.loadState(msg.bytes);
-        emitFrame();
+        emitFrame(true);
         self.postMessage({ type: "toast", text: "State loaded" });
       } catch (e) {
         self.postMessage({ type: "toast", text: `Load state failed: ${e.message || e}` });
