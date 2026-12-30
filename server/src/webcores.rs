@@ -53,6 +53,19 @@ pub struct WebCore {
     /// What it says of itself (`emuforge_hello`): its buttons and settings.
     #[serde(default)]
     pub hello: serde_json::Value,
+    /// Short content hash of the optional companion GPU renderer (`<id>-gpu.mjs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_script: Option<String>,
+    /// Whether this browser core requires a hardware GPU to render frames.
+    #[serde(default)]
+    pub requires_gpu: bool,
+}
+
+/// Whether a browser WebAssembly core requires a hardware GPU (WebGPU or WebGL2) to render.
+/// Cores with full CPU software fallbacks (`vexemu`, `ps1emu`, `dsemu`, and all 2D cores)
+/// return `false` so they still run when the browser falls back to CPU drawing.
+pub fn requires_gpu_in_browser(id: &str) -> bool {
+    matches!(id, "n64emu" | "dcemu")
 }
 
 /// What is said for the channel of a core from the admin's folder.
@@ -136,6 +149,12 @@ impl WebCores {
                     let own = core.from.starts_with("own:");
                     core.channel = if own { OWN } else { "stable" }.into();
                 }
+                core.requires_gpu = requires_gpu_in_browser(&core.id);
+                if let Some(ref ver) = core.gpu_script
+                    && !gpu_file_of(&kept, &core.id, ver).is_file()
+                {
+                    core.gpu_script = None;
+                }
                 all.insert(core.id.clone(), core);
             }
         }
@@ -175,7 +194,7 @@ impl WebCores {
     pub fn list(&self) -> Vec<WebCore> {
         let all: Vec<WebCore> = self.read().values().cloned().collect();
         let own = own_used(&self.own, &self.channels);
-        let is_new = |(id, from, _): &(String, String, PathBuf)| {
+        let is_new = |(id, from, ..): &(String, String, PathBuf, Option<PathBuf>)| {
             !all.iter().any(|core| core.id == *id && core.from == *from)
         };
         if own.iter().any(is_new) {
@@ -242,6 +261,14 @@ impl WebCores {
         Some((core, file))
     }
 
+    /// A core's optional sidecar GPU renderer script (`<id>-gpu.mjs`), version and packed file.
+    pub fn get_gpu_script(&self, id: &str) -> Option<(String, PathBuf)> {
+        let core = self.read().get(id)?.clone();
+        let ver = core.gpu_script?;
+        let file = gpu_file_of(&self.kept, &core.id, &ver);
+        file.is_file().then_some((ver, file))
+    }
+
     fn read(&self) -> std::sync::RwLockReadGuard<'_, BTreeMap<String, WebCore>> {
         self.known.read().unwrap_or_else(PoisonError::into_inner)
     }
@@ -251,8 +278,13 @@ fn file_of(kept: &Path, core: &WebCore) -> PathBuf {
     kept.join(format!("{}-{}.wasm.gz", core.id, core.version))
 }
 
-/// The admin's own cores: each emulator's id, what says that its file is the same, and the file.
-fn own_cores(folder: &Path) -> Vec<(String, String, PathBuf)> {
+fn gpu_file_of(kept: &Path, id: &str, version: &str) -> PathBuf {
+    kept.join(format!("{id}-{version}-gpu.mjs.gz"))
+}
+
+/// The admin's own cores: each emulator's id, what says that its files are the same, the `.wasm`
+/// file, and an optional sidecar `<id>-gpu.mjs` file beside it.
+fn own_cores(folder: &Path) -> Vec<(String, String, PathBuf, Option<PathBuf>)> {
     let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
     let mut all: Vec<_> = entries
         .filter_map(|entry| {
@@ -260,15 +292,29 @@ fn own_cores(folder: &Path) -> Vec<(String, String, PathBuf)> {
             let id = path.file_name()?.to_str()?.strip_suffix(".wasm")?.to_owned();
             let meta = std::fs::metadata(&path).ok().filter(|meta| meta.is_file())?;
             let at = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
-            Some((id, format!("own:{}:{}", meta.len(), at.as_millis()), path))
+            let gpu_path = folder.join(format!("{id}-gpu.mjs"));
+            let (gpu_stamp, gpu) = match std::fs::metadata(&gpu_path)
+                .ok()
+                .filter(|m| m.is_file())
+                .and_then(|m| {
+                    let gat = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+                    Some((m.len(), gat.as_millis()))
+                }) {
+                Some((glen, gat)) => (format!(":gpu:{glen}:{gat}"), Some(gpu_path)),
+                None => (String::new(), None),
+            };
+            Some((id, format!("own:{}:{}{gpu_stamp}", meta.len(), at.as_millis()), path, gpu))
         })
         .collect();
-    all.sort();
+    all.sort_by(|a, b| a.0.cmp(&b.0));
     all
 }
 
 /// Those of them that are used: where no channel is chosen.
-fn own_used(folder: &Path, channels: &RwLock<Channels>) -> Vec<(String, String, PathBuf)> {
+fn own_used(
+    folder: &Path,
+    channels: &RwLock<Channels>,
+) -> Vec<(String, String, PathBuf, Option<PathBuf>)> {
     let channels = channels.read().unwrap_or_else(PoisonError::into_inner);
     own_cores(folder).into_iter().filter(|(id, ..)| !channels.contains_key(id)).collect()
 }
@@ -337,19 +383,23 @@ impl Keeper {
     }
 
     fn take_own(&self, changed: &dyn Fn()) {
-        for (id, from, path) in own_used(&self.own, &self.channels) {
+        for (id, from, path, gpu_path) in own_used(&self.own, &self.channels) {
             if self.knows(&id, &from) {
                 continue;
             }
             let kept = std::fs::read(&path)
                 .map_err(|e| e.to_string())
                 .and_then(|wasm| {
+                    let gpu_mjs = gpu_path
+                        .as_deref()
+                        .map(|p| std::fs::read(p).map_err(|e| e.to_string()))
+                        .transpose()?;
                     let known = self.known.read().unwrap_or_else(PoisonError::into_inner);
                     let tags = known.get(&id).map(|c| (c.stable.clone(), c.nightly.clone()));
                     drop(known);
                     let (stable, nightly) = tags.unwrap_or_default();
                     let tags = (stable.as_deref(), nightly.as_deref());
-                    self.keep(&id, (OWN, ""), tags, &from, &wasm)
+                    self.keep(&id, (OWN, ""), tags, &from, &wasm, gpu_mjs.as_deref())
                 });
             match kept {
                 Ok(()) => changed(),
@@ -391,8 +441,15 @@ impl Keeper {
             }
             let kept = download_asset(asset)
                 .and_then(|zip| unzip(&zip))
-                .and_then(|wasm| {
-                    self.keep(&emulator.id, (channel.as_str(), tag), tags, &from, &wasm)
+                .and_then(|(wasm, gpu_mjs)| {
+                    self.keep(
+                        &emulator.id,
+                        (channel.as_str(), tag),
+                        tags,
+                        &from,
+                        &wasm,
+                        gpu_mjs.as_deref(),
+                    )
                 });
             match kept {
                 Ok(()) => {
@@ -443,6 +500,7 @@ impl Keeper {
         (stable, nightly): Tags<'_>,
         from: &str,
         wasm: &[u8],
+        gpu_mjs: Option<&[u8]>,
     ) -> Result<(), String> {
         if !wasm.starts_with(b"\0asm") {
             return Err("it is no WebAssembly".into());
@@ -458,6 +516,17 @@ impl Keeper {
         let mut packer = GzEncoder::new(Vec::new(), Compression::new(level));
         packer.write_all(&wasm).map_err(says)?;
         let packed = packer.finish().map_err(says)?;
+        std::fs::create_dir_all(&self.kept).map_err(says)?;
+        let gpu_script = if let Some(script) = gpu_mjs.filter(|s| !s.is_empty()) {
+            let gpu_ver = sha256_hex(script)[..16].to_owned();
+            let mut gpacker = GzEncoder::new(Vec::new(), Compression::new(9));
+            gpacker.write_all(script).map_err(says)?;
+            let gpacked = gpacker.finish().map_err(says)?;
+            put(&gpu_file_of(&self.kept, id, &gpu_ver), &gpacked).map_err(says)?;
+            Some(gpu_ver)
+        } else {
+            None
+        };
         let core = WebCore {
             id: id.into(),
             version: sha256_hex(&wasm)[..16].into(),
@@ -469,15 +538,23 @@ impl Keeper {
             stable: stable.map(Into::into),
             nightly: nightly.map(Into::into),
             hello,
+            gpu_script,
+            requires_gpu: requires_gpu_in_browser(id),
         };
-        std::fs::create_dir_all(&self.kept).map_err(says)?;
         put(&file_of(&self.kept, &core), &packed).map_err(says)?;
         let about = serde_json::to_vec_pretty(&core).map_err(|e| e.to_string())?;
         put(&self.kept.join(format!("{id}.json")), &about).map_err(says)?;
         let mut known = self.known.write().unwrap_or_else(PoisonError::into_inner);
         let before = known.insert(id.into(), core.clone());
-        if let Some(before) = before.filter(|before| before.version != core.version) {
-            let _ = std::fs::remove_file(file_of(&self.kept, &before));
+        if let Some(before) = before {
+            if before.version != core.version {
+                let _ = std::fs::remove_file(file_of(&self.kept, &before));
+            }
+            if let Some(ref old_gpu) = before.gpu_script
+                && before.gpu_script != core.gpu_script
+            {
+                let _ = std::fs::remove_file(gpu_file_of(&self.kept, &before.id, old_gpu));
+            }
         }
         Ok(())
     }
@@ -569,10 +646,16 @@ fn tag_of(release: Option<&ManifestRelease>) -> Option<&str> {
         .map(|r| r.tag.as_str())
 }
 
-fn unzip(zip: &[u8]) -> Result<Vec<u8>, String> {
+fn unzip(zip: &[u8]) -> Result<(Vec<u8>, Option<Vec<u8>>), String> {
     let zip = forge_zip::Archive::open(zip)?;
     let core = zip.entries().iter().position(|entry| entry.name().ends_with(".wasm"));
-    zip.read_entry(core.ok_or("there is no core in it")?, LARGEST)
+    let wasm = zip.read_entry(core.ok_or("there is no core in it")?, LARGEST)?;
+    let gpu = zip.entries().iter().position(|entry| {
+        let base = entry.name().rsplit('/').next().unwrap_or(entry.name());
+        base.ends_with("-gpu.mjs") && base != "emuforge-gpu.mjs"
+    });
+    let gpu_mjs = gpu.map(|idx| zip.read_entry(idx, 16 << 20)).transpose()?;
+    Ok((wasm, gpu_mjs))
 }
 
 /// Unpacks a core for a client that cannot.
@@ -803,5 +886,49 @@ mod tests {
         wait(&|| is(&cores, "stable", "0.1.0", "0.1.0"));
         cores.take_from("nesemu", None);
         wait(&|| is(&cores, "own", "", "9.9.9"));
+    }
+
+    #[test]
+    fn gpu_renderer_script_is_extracted_from_zip_and_own_folder() {
+        let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let how = zip::write::SimpleFileOptions::default();
+        z.start_file("dcemu.wasm", how).expect("wasm");
+        z.write_all(&core("0.1.0")).expect("write wasm");
+        z.start_file("emuforge-gpu.mjs", how).expect("shared");
+        z.write_all(b"// shared").expect("write shared");
+        z.start_file("dcemu-gpu.mjs", how).expect("gpu");
+        z.write_all(b"export const FORMAT = 'PVR2';").expect("write gpu");
+        let archive = z.finish().expect("zip").into_inner();
+
+        let (wasm, gpu) = unzip(&archive).expect("unzip");
+        assert!(wasm.starts_with(b"\0asm"));
+        assert_eq!(gpu.as_deref(), Some(&b"export const FORMAT = 'PVR2';"[..]));
+
+        let home = tempfile::tempdir().expect("tempdir");
+        let own = home.path().join("own");
+        std::fs::create_dir_all(&own).expect("own dir");
+        std::fs::write(own.join("dcemu.wasm"), core("0.1.0")).expect("wasm");
+        std::fs::write(own.join("dcemu-gpu.mjs"), b"export const FORMAT = 'PVR2';").expect("gpu");
+        let (tell, told) = channel();
+        let cores = WebCores::open_at(
+            String::new(),
+            home.path(),
+            &own,
+            false,
+            Channels::new(),
+            move || {
+                let _ = tell.send(());
+            },
+        );
+        while cores.get("dcemu").is_none() {
+            told.recv_timeout(Duration::from_secs(5)).expect("own core loaded");
+        }
+        let (meta, _) = cores.get("dcemu").expect("dcemu meta");
+        assert!(meta.requires_gpu);
+        assert!(meta.gpu_script.is_some());
+        let (ver, path) = cores.get_gpu_script("dcemu").expect("gpu script");
+        assert_eq!(Some(ver), meta.gpu_script);
+        let packed = std::fs::read(&path).expect("read packed gpu");
+        assert_eq!(unpack(&packed).expect("unpack"), b"export const FORMAT = 'PVR2';");
     }
 }

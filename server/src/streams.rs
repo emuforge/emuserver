@@ -31,8 +31,8 @@ fn may_attach(summary: &StreamSummary, profile_id: &str, is_admin: bool) -> bool
     is_admin || profile_id == summary.host_profile_id
 }
 
-/// Systems that default to server-side streaming in the browser (no WASM build or heavy 3D).
-pub const DEFAULT_STREAM_SYSTEMS: &[&str] = &["xbox", "n64", "ps2", "dc", "gc", "nx2"];
+/// Systems that default to server-side streaming in the browser (no WASM build).
+pub const DEFAULT_STREAM_SYSTEMS: &[&str] = &["xbox", "ps2", "gc", "nx2"];
 
 /// Systems whose saves live exclusively on console memory cards (`cards/port{1,2}.sav`),
 /// matching `frontend::server_saves`.

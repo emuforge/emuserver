@@ -634,6 +634,47 @@ async fn api_core_wasm(
     web::answer(body, is_packed, "application/wasm", &etag, cache)
 }
 
+/// `GET /api/cores/{id}/gpu.mjs?v={gpu_script}`: optional sidecar WebGPU/WebGL2 renderer module
+/// for a browser core.
+async fn api_core_gpu_mjs(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<VersionQuery>,
+) -> Response {
+    let ident = match check_auth(&state, &headers) {
+        Ok(i) => i,
+        Err(resp) => return resp,
+    };
+    if !ident.permissions.allows_emulator(&id) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "system not permitted for this key" })),
+        )
+            .into_response();
+    }
+    let Some((version, path)) = state.web_cores.get_gpu_script(&id) else {
+        return not_found("there is no GPU renderer for this core");
+    };
+    let etag = format!("\"{version}\"");
+    let cache = if q.v.as_deref() == Some(&version) { FOR_GOOD } else { "no-cache" };
+    if if_none_match(&headers, &etag) {
+        return web::not_modified(&etag, cache);
+    }
+    let Ok(packed) = tokio::fs::read(&path).await else {
+        return not_found("the GPU renderer cannot be read");
+    };
+    let (body, is_packed) = if web::takes_gzip(&headers) {
+        (packed, true)
+    } else {
+        match tokio::task::spawn_blocking(move || webcores::unpack(&packed)).await {
+            Ok(Ok(js)) => (js, false),
+            _ => return failed("the GPU renderer cannot be unpacked".into()),
+        }
+    };
+    web::answer(body, is_packed, "text/javascript; charset=utf-8", &etag, cache)
+}
+
 /// What an address with what it is in it is kept as.
 const FOR_GOOD: &str = "private, max-age=31536000, immutable";
 
@@ -4078,6 +4119,7 @@ async fn main() {
             "/api/cores/{id}/channel",
             axum::routing::put(api_core_channel),
         )
+        .route("/api/cores/{id}/gpu.mjs", get(api_core_gpu_mjs))
         .route("/api/cores/{id}", get(api_core_wasm))
         .route("/api/games", get(api_games))
         .route("/api/games/{id}/rom", get(api_game_rom))

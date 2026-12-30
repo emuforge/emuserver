@@ -34,7 +34,7 @@ cp "$target/release/emuserver" COPYING README.md "$stage/emuserver/"
 if [[ -f session/target/release/emuserver-session ]]; then
   cp session/target/release/emuserver-session "$stage/emuserver/"
 fi
-cp -r web/icons web/*.js web/*.html web/*.webmanifest ../forge/crates/forge-wasm/js/emuforge-wasm.mjs "$stage/emuserver/web/"
+cp -r web/icons web/*.js web/*.html web/*.webmanifest ../forge/crates/forge-wasm/js/emuforge-wasm.mjs ../forge/crates/forge-wasm/js/emuforge-gpu.mjs "$stage/emuserver/web/"
 cp "$stream_target/wasm32-unknown-unknown/release/forge_stream.wasm" "$stage/emuserver/web/"
 page="$target/wasm32-unknown-unknown/release/emuserver_web.wasm"
 if command -v wasm-opt > /dev/null; then
