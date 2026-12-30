@@ -15,8 +15,14 @@ function canCache() {
 async function fetchStreamedBytes(url, onProgress, size, signal) {
   const res = await fetch(url, { credentials: "same-origin", signal });
   if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
-  // Of what is packed on its way, the length says nothing of what comes out.
-  const total = size || (res.headers.get("content-encoding") ? 0 : Number(res.headers.get("content-length")) || 0);
+  // Of what is packed on its way, Content-Length is the wire size while getReader() yields
+  // decompressed bytes; prefer X-Uncompressed-Length when compressed.
+  const encoded = Boolean(res.headers.get("content-encoding"));
+  const total =
+    size ||
+    (encoded
+      ? Number(res.headers.get("x-uncompressed-length")) || 0
+      : Number(res.headers.get("content-length")) || 0);
   if (!res.body) {
     const buf = await res.arrayBuffer();
     if (onProgress) onProgress(buf.byteLength, total || buf.byteLength);

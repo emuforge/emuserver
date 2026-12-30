@@ -238,6 +238,93 @@ let gpuPendingFrames = [];
 let gameCanvasBox = null;
 let touchOverlayVisible = false;
 const gameToast = document.getElementById("game-toast");
+const stateBusyOverlay = document.getElementById("state-busy-overlay");
+const stateBusyStage = document.getElementById("state-busy-stage");
+const stateBusyDetail = document.getElementById("state-busy-detail");
+const discBufferPill = document.getElementById("disc-buffer-pill");
+const discBufferStage = document.getElementById("disc-buffer-stage");
+const discBufferDetail = document.getElementById("disc-buffer-detail");
+
+let stateBusy = false;
+function showStateBusy(stage, detail = "") {
+  if (stateBusyStage) stateBusyStage.textContent = stage;
+  if (stateBusyDetail) stateBusyDetail.textContent = detail;
+  stateBusyOverlay?.classList.remove("hidden");
+}
+function hideStateBusy() {
+  stateBusy = false;
+  stateBusyOverlay?.classList.add("hidden");
+}
+
+// Debounced disc-streaming stall indicator: only appears when a blocking disc read from
+// emuserver actually stalls gameplay (>300 ms) or during initial disc load, never constantly.
+const DISC_BUFFER_SHOW_DELAY_MS = 300;
+const DISC_BUFFER_MIN_SHOW_MS = 450;
+const DISC_BUFFER_QUIET_HIDE_MS = 160;
+let discWaitActive = false;
+let discBufferVisible = false;
+let discBufferShownAt = 0;
+let discBufferShowTimer = null;
+let discBufferHideTimer = null;
+
+function showDiscBufferPill() {
+  if (discBufferVisible || isPaused || isLoading || !activeGame) return;
+  discBufferVisible = true;
+  discBufferShownAt = performance.now();
+  if (discBufferStage) discBufferStage.textContent = t("disc.buffering");
+  if (discBufferDetail) discBufferDetail.textContent = t("disc.bufferingDetail");
+  discBufferPill?.classList.remove("hidden");
+}
+
+function hideDiscBufferPill() {
+  discBufferVisible = false;
+  discBufferPill?.classList.add("hidden");
+}
+
+function resetDiscBuffering() {
+  discWaitActive = false;
+  if (discBufferShowTimer) {
+    clearTimeout(discBufferShowTimer);
+    discBufferShowTimer = null;
+  }
+  if (discBufferHideTimer) {
+    clearTimeout(discBufferHideTimer);
+    discBufferHideTimer = null;
+  }
+  hideDiscBufferPill();
+}
+
+function onDiscWait(waiting) {
+  if (!activeGame || isLoading) return;
+  discWaitActive = Boolean(waiting);
+  if (discWaitActive) {
+    if (discBufferHideTimer) {
+      clearTimeout(discBufferHideTimer);
+      discBufferHideTimer = null;
+    }
+    if (!discBufferVisible && !discBufferShowTimer && !isPaused) {
+      discBufferShowTimer = setTimeout(() => {
+        discBufferShowTimer = null;
+        if (discWaitActive && !isPaused && !isLoading && activeGame) {
+          showDiscBufferPill();
+        }
+      }, DISC_BUFFER_SHOW_DELAY_MS);
+    }
+  } else {
+    if (discBufferShowTimer) {
+      clearTimeout(discBufferShowTimer);
+      discBufferShowTimer = null;
+    }
+    if (discBufferVisible && !discBufferHideTimer) {
+      const shownFor = performance.now() - discBufferShownAt;
+      const waitMs = Math.max(DISC_BUFFER_QUIET_HIDE_MS, DISC_BUFFER_MIN_SHOW_MS - shownFor);
+      discBufferHideTimer = setTimeout(() => {
+        discBufferHideTimer = null;
+        if (!discWaitActive) hideDiscBufferPill();
+      }, waitMs);
+    }
+  }
+}
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -1669,6 +1756,8 @@ async function captureStreamThumbnail() {
 async function saveStreamSlot(slot) {
   if (!activeStream) return;
   if (!canSyncSaves()) throw new Error("Save sync is disabled for this account");
+  showStateBusy(t("stateBusy.savingSlot", { slot }), t("stateBusy.remoteSavingDetail"));
+  await nextPaint();
   const existing = slotStates.find((s) => s.slot === slot);
   const res = await fetch(`api/streams/${encodeURIComponent(activeStream.id)}/state/save`, {
     method: "POST",
@@ -1681,6 +1770,7 @@ async function saveStreamSlot(slot) {
     throw new Error(err.error || `Save state failed (${res.status})`);
   }
   const saved = await res.json();
+  showStateBusy(t("stateBusy.savingSlot", { slot }), t("stateBusy.finishingDetail"));
   if (saved?.id) {
     const pic = await captureStreamThumbnail();
     if (pic) {
@@ -1692,13 +1782,16 @@ async function saveStreamSlot(slot) {
     }
   }
   await refreshSlots();
-  if (isPaused) menuTold(`Saved slot ${slot}`);
-  else toast(t("toast.savedSlot", { slot }));
+  const msg = t("toast.savedSlot", { slot });
+  if (isPaused) menuTold(msg);
+  else toast(msg);
 }
 
 async function loadStreamSlot(slot) {
   if (!activeStream) return;
   if (!canSyncSaves()) throw new Error("Save sync is disabled for this account");
+  showStateBusy(t("stateBusy.loadingSlot", { slot }), t("stateBusy.remoteLoadingDetail"));
+  await nextPaint();
   if (!slotStates.length) await refreshSlots();
   const state = slotStates.find((s) => s.slot === slot);
   if (!state) throw new Error(`Slot ${slot} is empty`);
@@ -1712,25 +1805,61 @@ async function loadStreamSlot(slot) {
     const err = await res.json().catch(() => ({}));
     throw new Error(err.error || `Load state failed (${res.status})`);
   }
-  if (isPaused) menuTold(`Loaded slot ${slot}`);
-  else toast(t("toast.loadedSlot", { slot }));
+  const msg = t("toast.loadedSlot", { slot });
+  if (isPaused) menuTold(msg);
+  else toast(msg);
+}
+
+async function saveSlot(slot) {
+  if (stateBusy) return;
+  stateBusy = true;
+  try {
+    if (activeStream) {
+      await saveStreamSlot(slot);
+    } else {
+      showStateBusy(t("stateBusy.savingSlot", { slot }), t("stateBusy.capturingDetail"));
+      await nextPaint();
+      await stateIsSaved(() => worker?.postMessage({ type: "save_state", note: `slot-${slot}` }));
+    }
+  } finally {
+    hideStateBusy();
+  }
 }
 
 async function loadSlot(slot) {
-  if (activeStream) return loadStreamSlot(slot);
-  const state = slotStates.find((s) => s.slot === slot);
-  if (!state) throw new Error(`Slot ${slot} is empty`);
-  let bytes;
-  if (!canSyncSaves()) {
-    const rec = await localSaveGetById(activeProfileId(), state.id);
-    if (!rec?.bytes) throw new Error(`Slot ${slot} is empty`);
-    bytes = rec.bytes.slice(0);
-  } else {
-    const res = await fetch(`api/saves/${state.id}`, { credentials: "same-origin" });
-    if (!res.ok) throw new Error(`the state did not come (${res.status})`);
-    bytes = await res.arrayBuffer();
+  if (stateBusy) return;
+  stateBusy = true;
+  try {
+    if (activeStream) {
+      await loadStreamSlot(slot);
+      return;
+    }
+    const state = slotStates.find((s) => s.slot === slot);
+    if (!state) throw new Error(`Slot ${slot} is empty`);
+    showStateBusy(
+      t("stateBusy.loadingSlot", { slot }),
+      canSyncSaves() ? t("stateBusy.downloadingDetail") : t("stateBusy.readingLocalDetail"),
+    );
+    await nextPaint();
+    let bytes;
+    if (!canSyncSaves()) {
+      const rec = await localSaveGetById(activeProfileId(), state.id);
+      if (!rec?.bytes) throw new Error(`Slot ${slot} is empty`);
+      bytes = rec.bytes.slice(0);
+    } else {
+      const res = await fetch(`api/saves/${state.id}`, { credentials: "same-origin" });
+      if (!res.ok) throw new Error(`the state did not come (${res.status})`);
+      bytes = await res.arrayBuffer();
+    }
+    showStateBusy(t("stateBusy.loadingSlot", { slot }), t("stateBusy.restoringDetail"));
+    await nextPaint();
+    await stateIsLoaded(() => worker?.postMessage({ type: "load_state", bytes }, [bytes]));
+    const msg = t("toast.loadedSlot", { slot });
+    if (isPaused) menuTold(msg);
+    else toast(msg);
+  } finally {
+    hideStateBusy();
   }
-  worker?.postMessage({ type: "load_state", bytes }, [bytes]);
 }
 
 function takeScreenshot() {
@@ -1798,12 +1927,12 @@ async function doMenuAction(msg) {
       break;
     case "save_slot":
       activeStateSlot = msg.slot;
-      if (activeStream) await saveStreamSlot(msg.slot);
-      else await stateIsSaved(() => worker?.postMessage({ type: "save_state", note: `slot-${msg.slot}` }));
+      await saveSlot(msg.slot);
       break;
     case "load_slot":
       activeStateSlot = msg.slot;
       await loadSlot(msg.slot);
+      if (isPaused) setPaused(false);
       break;
     case "delete_slot": {
       const state = slotStates.find((s) => s.slot === msg.slot);
@@ -1855,15 +1984,37 @@ async function doMenuAction(msg) {
   }
 }
 
-// Asks for a state, and waits until the server has it.
+// Asks for a state, and waits until the server (or local storage) has it.
 let onStateSaved = null;
+let onStateLoaded = null;
 
 function stateIsSaved(ask) {
-  return new Promise((done) => {
-    const end = setTimeout(done, 8000);
-    onStateSaved = () => {
+  return new Promise((resolve, reject) => {
+    const end = setTimeout(() => {
+      onStateSaved = null;
+      reject(new Error("Save state timed out"));
+    }, 120000);
+    onStateSaved = (err) => {
       clearTimeout(end);
-      done();
+      onStateSaved = null;
+      if (err) reject(err instanceof Error ? err : new Error(String(err)));
+      else resolve();
+    };
+    ask();
+  });
+}
+
+function stateIsLoaded(ask) {
+  return new Promise((resolve, reject) => {
+    const end = setTimeout(() => {
+      onStateLoaded = null;
+      reject(new Error("Load state timed out"));
+    }, 60000);
+    onStateLoaded = (err) => {
+      clearTimeout(end);
+      onStateLoaded = null;
+      if (err) reject(err instanceof Error ? err : new Error(String(err)));
+      else resolve();
     };
     ask();
   });
@@ -2066,7 +2217,10 @@ function showPictures() {
 function setPaused(next) {
   isPaused = next;
   mangoHud.setPaused(next);
-  if (next) padRests = true;
+  if (next) {
+    padRests = true;
+    resetDiscBuffering();
+  }
   if (worker) worker.postMessage({ type: "pause", paused: next });
   if (next) {
     snapshotGpuIfNeeded();
@@ -2119,13 +2273,7 @@ async function executeHotkey(action) {
       exitGame();
       break;
     case "save_state":
-      if (activeStream) {
-        toast(`Saving state slot ${activeStateSlot}...`);
-        saveStreamSlot(activeStateSlot).catch((e) => toast(e.message));
-      } else {
-        worker?.postMessage({ type: "save_state", note: `slot-${activeStateSlot}` });
-        toast(`Saving state slot ${activeStateSlot}...`);
-      }
+      saveSlot(activeStateSlot).catch((e) => toast(e.message || String(e)));
       break;
     case "load_state":
       try {
@@ -2133,7 +2281,7 @@ async function executeHotkey(action) {
         await loadSlot(activeStateSlot);
         if (isPaused) setPaused(false);
       } catch (e) {
-        toast(e.message);
+        toast(e.message || String(e));
       }
       break;
     case "slot_prev":
@@ -3201,10 +3349,16 @@ async function initAudio(sampleRate) {
 
 async function uploadSave(gameId, kind, bytes, note = "auto") {
   if (!bytes || !bytes.byteLength) return;
+  const slotMatch = /^slot-(\d)$/.exec(note)?.[1];
   try {
     if (!canSyncSaves()) {
-      const slotMatch = /^slot-(\d)$/.exec(note)?.[1];
       const slot = kind === "state" ? (slotMatch ? Number(slotMatch) : note || "state") : 0;
+      if (kind === "state" && stateBusy) {
+        showStateBusy(
+          slotMatch ? t("stateBusy.savingSlot", { slot: slotMatch }) : t("stateBusy.saving"),
+          t("stateBusy.savingLocalDetail", { size: fmtBytes(bytes.byteLength) }),
+        );
+      }
       const picture = kind === "state" ? await captureGameThumbnail().catch(() => null) : null;
       await localSavePut(activeProfileId(), gameId, kind, slot, {
         bytes,
@@ -3217,19 +3371,32 @@ async function uploadSave(gameId, kind, bytes, note = "auto") {
       const msg =
         kind === "state"
           ? slotMatch
-            ? `State saved locally in slot ${slotMatch}`
-            : "State saved locally"
+            ? t("toast.savedSlot", { slot: slotMatch })
+            : t("toast.savedSlot", { slot: 0 })
           : "Game saved locally";
       if (kind === "state") {
+        if (isPaused) {
+          if (stateBusy) {
+            showStateBusy(
+              slotMatch ? t("stateBusy.savingSlot", { slot: slotMatch }) : t("stateBusy.saving"),
+              t("stateBusy.finishingDetail"),
+            );
+          }
+          await refreshSlots().catch(() => {});
+        }
         onStateSaved?.();
-        onStateSaved = null;
-        if (isPaused) await refreshSlots().catch(() => {});
       } else {
         saveSize = bytes.byteLength;
       }
       if (isPaused) menuTold(msg);
       else if (note !== "auto") toast(msg);
       return;
+    }
+    if (kind === "state" && stateBusy) {
+      showStateBusy(
+        slotMatch ? t("stateBusy.uploadingSlot", { slot: slotMatch }) : t("stateBusy.uploading"),
+        t("stateBusy.uploadingDetail", { size: fmtBytes(bytes.byteLength) }),
+      );
     }
     // A slot's state is written over, by whoever had it.
     const old = kind === "state" && note.startsWith("slot-") ? (await stateSlots()).get(note)?.id : undefined;
@@ -3242,23 +3409,38 @@ async function uploadSave(gameId, kind, bytes, note = "auto") {
         body: bytes,
       },
     );
-    if (res.ok) {
-      const meta = await res.json();
-      const slot = /^slot-(\d)$/.exec(note)?.[1];
-      const msg = kind === "state" ? (slot ? `State saved in slot ${slot}` : "State saved beside the slots") : "Game saved";
-      if (kind === "state") {
-        await bringPicture(meta.id).catch(() => {});
-        onStateSaved?.();
-        onStateSaved = null;
-        if (isPaused) await refreshSlots().catch(() => {});
-      } else {
-        saveSize = bytes.byteLength;
-      }
-      if (isPaused) menuTold(msg);
-      else if (note !== "auto") toast(msg);
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
     }
+    const meta = await res.json();
+    const msg =
+      kind === "state"
+        ? slotMatch
+          ? t("toast.savedSlot", { slot: slotMatch })
+          : t("toast.savedSlot", { slot: 0 })
+        : "Game saved";
+    if (kind === "state") {
+      if (stateBusy) {
+        showStateBusy(
+          slotMatch ? t("stateBusy.uploadingSlot", { slot: slotMatch }) : t("stateBusy.uploading"),
+          t("stateBusy.finishingDetail"),
+        );
+      }
+      await bringPicture(meta.id).catch(() => {});
+      if (isPaused) await refreshSlots().catch(() => {});
+      onStateSaved?.();
+    } else {
+      saveSize = bytes.byteLength;
+    }
+    if (isPaused) menuTold(msg);
+    else if (note !== "auto") toast(msg);
   } catch (e) {
-    toast(t("toast.saveFailed", { error: e.message }));
+    if (kind === "state" && onStateSaved) {
+      onStateSaved(e);
+    }
+    const errText = t("toast.saveFailed", { error: e.message || String(e) });
+    if (isPaused) menuTold(errText);
+    else toast(errText);
   }
 }
 
@@ -3867,6 +4049,16 @@ async function startGame(req) {
         comes.free();
         if (chosen.error) return exitGame(chosen.error);
         for (const [id, value] of Object.entries(chosen.page)) if (id !== "fullscreen") applyAppSetting(id, value);
+        if (source.files?.some((f) => Boolean(f.url))) {
+          setLoading({
+            title: req.title,
+            system: req.system,
+            emulator_id: req.emulator_id,
+            phase: t("disc.buffering"),
+            progress: 0.96,
+            detail: t("disc.bufferingDetail"),
+          });
+        }
         const transfer = [source.bytes, saveBytes].filter(Boolean);
         worker.postMessage(
           {
@@ -3940,6 +4132,12 @@ async function startGame(req) {
         audioNode?.port.postMessage({ pcm: msg.pcm }, [msg.pcm]);
       } else if (msg.type === "save") {
         await uploadSave(req.game_id, msg.kind || "battery", msg.bytes, msg.note || "auto");
+      } else if (msg.type === "state_save_error") {
+        onStateSaved?.(new Error(msg.error || "Save state failed"));
+      } else if (msg.type === "state_loaded") {
+        onStateLoaded?.(msg.ok ? null : new Error(msg.error || "Load state failed"));
+      } else if (msg.type === "disc_wait") {
+        onDiscWait(msg.waiting);
       } else if (msg.type === "disc") {
         discAnswer?.(msg.error);
         discAnswer = null;
@@ -3988,6 +4186,10 @@ function exitGame(errText = "") {
   }
   activeGame = null;
   activeStream = null;
+  resetDiscBuffering();
+  if (onStateSaved) onStateSaved(new Error("Game exited"));
+  if (onStateLoaded) onStateLoaded(new Error("Game exited"));
+  hideStateBusy();
   mangoHud.reset();
   showInTab(null);
   isPaused = false;
@@ -4056,7 +4258,13 @@ async function fetchWasmWithProgress(url) {
   showBootProgress(t("boot.downloadingPct", { pct: 0 }), 0, t("boot.connecting"));
   const res = await fetch(url, { credentials: "same-origin" });
   if (!res.ok) throw new Error(`Failed to load ${url} (HTTP ${res.status})`);
-  const total = Number(res.headers.get("content-length")) || 0;
+  // fetch() yields decompressed bytes when Content-Encoding is set, while Content-Length is
+  // the compressed wire size. Prefer X-Uncompressed-Length when compressed; otherwise fall back
+  // to indeterminate progress so we never show 100% halfway through.
+  const encoded = Boolean(res.headers.get("content-encoding"));
+  const total = encoded
+    ? Number(res.headers.get("x-uncompressed-length")) || 0
+    : Number(res.headers.get("content-length")) || 0;
   if (!res.body || typeof res.body.getReader !== "function") {
     showBootProgress(t("boot.downloading"), null, total ? fmtBytes(total) : "");
     return new Uint8Array(await res.arrayBuffer());
@@ -4070,7 +4278,7 @@ async function fetchWasmWithProgress(url) {
     if (value && value.byteLength) {
       chunks.push(value);
       received += value.byteLength;
-      if (total > 0) {
+      if (total > 0 && received <= total) {
         const pct = Math.min(100, Math.round((received / total) * 100));
         showBootProgress(
           t("boot.downloadingPct", { pct }),

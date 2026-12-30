@@ -22,7 +22,9 @@ export const translations = {
       "verifyingServerKey": "Verifying server key...",
       "authenticatingServer": "Authenticating with server",
       "verifyingAccessKey": "Verifying access key...",
-      "authenticatingPairing": "Authenticating pairing link"
+      "authenticatingPairing": "Authenticating pairing link",
+      "clientHint": "Prefer a native client? Get the emuforge app for Windows, macOS, Linux, or Android.",
+      "clientDownload": "Download emuforge App (GitHub)"
     },
     "boot": {
       "downloadingPct": "Downloading interface ({pct}%)...",
@@ -112,6 +114,26 @@ export const translations = {
       "requestDenied": "Request denied",
       "docsFailed": "Failed to load documentation",
       "requiresGpu": "This emulator requires hardware GPU acceleration (WebGPU or WebGL2)"
+    },
+    "stateBusy": {
+      "saving": "Saving state...",
+      "savingSlot": "Saving state slot {slot}...",
+      "uploading": "Uploading state...",
+      "uploadingSlot": "Uploading state slot {slot}...",
+      "loadingSlot": "Loading state slot {slot}...",
+      "capturingDetail": "Capturing emulator memory and hardware state. 3D consoles can take a few seconds.",
+      "uploadingDetail": "Sending {size} save state to server",
+      "savingLocalDetail": "Writing {size} save state to browser storage",
+      "finishingDetail": "Saving preview thumbnail and syncing slots",
+      "downloadingDetail": "Downloading save state from server",
+      "readingLocalDetail": "Reading save state from browser storage",
+      "restoringDetail": "Restoring emulator memory and hardware state",
+      "remoteSavingDetail": "Capturing state on the server and storing it to your profile",
+      "remoteLoadingDetail": "Restoring save state on the remote emulator"
+    },
+    "disc": {
+      "buffering": "Streaming disc...",
+      "bufferingDetail": "Buffering disc data from server"
     }
   },
   "es": {
@@ -127,7 +149,9 @@ export const translations = {
       "verifyingServerKey": "Verificando clave de servidor...",
       "authenticatingServer": "Autenticando con el servidor",
       "verifyingAccessKey": "Verificando clave de acceso...",
-      "authenticatingPairing": "Autenticando enlace de vinculación"
+      "authenticatingPairing": "Autenticando enlace de vinculación",
+      "clientHint": "¿Prefieres un cliente nativo? Descarga la app de emuforge para Windows, macOS, Linux o Android.",
+      "clientDownload": "Descargar app de emuforge (GitHub)"
     },
     "boot": {
       "downloadingPct": "Descargando interfaz ({pct}%)...",
@@ -217,6 +241,26 @@ export const translations = {
       "requestDenied": "Solicitud denegada",
       "docsFailed": "No se pudo cargar la documentación",
       "requiresGpu": "Este emulador requiere aceleración gráfica por hardware (WebGPU o WebGL2)"
+    },
+    "stateBusy": {
+      "saving": "Guardando estado...",
+      "savingSlot": "Guardando estado en ranura {slot}...",
+      "uploading": "Subiendo estado...",
+      "uploadingSlot": "Subiendo estado de ranura {slot}...",
+      "loadingSlot": "Cargando estado de ranura {slot}...",
+      "capturingDetail": "Capturando memoria y estado de hardware del emulador. Las consolas 3D pueden tardar unos segundos.",
+      "uploadingDetail": "Enviando estado guardado de {size} al servidor",
+      "savingLocalDetail": "Escribiendo estado guardado de {size} en el almacenamiento del navegador",
+      "finishingDetail": "Guardando miniatura de vista previa y sincronizando ranuras",
+      "downloadingDetail": "Descargando estado guardado desde el servidor",
+      "readingLocalDetail": "Leyendo estado guardado del almacenamiento del navegador",
+      "restoringDetail": "Restaurando memoria y estado de hardware del emulador",
+      "remoteSavingDetail": "Capturando estado en el servidor y guardándolo en tu perfil",
+      "remoteLoadingDetail": "Restaurando estado guardado en el emulador remoto"
+    },
+    "disc": {
+      "buffering": "Transmitiendo disco...",
+      "bufferingDetail": "Almacenando datos del disco desde el servidor"
     }
   },
   "pt": {
@@ -232,7 +276,9 @@ export const translations = {
       "verifyingServerKey": "Verificando chave do servidor...",
       "authenticatingServer": "Autenticando com o servidor",
       "verifyingAccessKey": "Verificando chave de acesso...",
-      "authenticatingPairing": "Autenticando link de pareamento"
+      "authenticatingPairing": "Autenticando link de pareamento",
+      "clientHint": "Prefere um cliente nativo? Baixe o app emuforge para Windows, macOS, Linux ou Android.",
+      "clientDownload": "Baixar app emuforge (GitHub)"
     },
     "boot": {
       "downloadingPct": "Baixando interface ({pct}%)...",
@@ -322,6 +368,26 @@ export const translations = {
       "requestDenied": "Solicitação negada",
       "docsFailed": "Falha ao carregar documentação",
       "requiresGpu": "Este emulador requer aceleração de GPU por hardware (WebGPU ou WebGL2)"
+    },
+    "stateBusy": {
+      "saving": "Salvando estado...",
+      "savingSlot": "Salvando estado no slot {slot}...",
+      "uploading": "Enviando estado...",
+      "uploadingSlot": "Enviando estado do slot {slot}...",
+      "loadingSlot": "Carregando estado do slot {slot}...",
+      "capturingDetail": "Capturando memória e estado de hardware do emulador. Consoles 3D podem levar alguns segundos.",
+      "uploadingDetail": "Enviando estado salvo de {size} para o servidor",
+      "savingLocalDetail": "Gravando estado salvo de {size} no armazenamento do navegador",
+      "finishingDetail": "Salvando miniatura de prévia e sincronizando slots",
+      "downloadingDetail": "Baixando estado salvo do servidor",
+      "readingLocalDetail": "Lendo estado salvo do armazenamento do navegador",
+      "restoringDetail": "Restaurando memória e estado de hardware do emulador",
+      "remoteSavingDetail": "Capturando estado no servidor e salvando no seu perfil",
+      "remoteLoadingDetail": "Restaurando estado salvo no emulador remoto"
+    },
+    "disc": {
+      "buffering": "Transmitindo disco...",
+      "bufferingDetail": "Carregando dados do disco do servidor"
     }
   },
   "fr": {
@@ -337,7 +403,9 @@ export const translations = {
       "verifyingServerKey": "Vérification de la clé serveur...",
       "authenticatingServer": "Authentification au serveur",
       "verifyingAccessKey": "Vérification de la clé d'accès...",
-      "authenticatingPairing": "Authentification du lien"
+      "authenticatingPairing": "Authentification du lien",
+      "clientHint": "Vous préférez un client natif ? Téléchargez l'application emuforge pour Windows, macOS, Linux ou Android.",
+      "clientDownload": "Télécharger l'app emuforge (GitHub)"
     },
     "boot": {
       "downloadingPct": "Téléchargement de l'interface ({pct}%)...",
@@ -427,6 +495,26 @@ export const translations = {
       "requestDenied": "Demande refusée",
       "docsFailed": "Échec du chargement de la documentation",
       "requiresGpu": "Cet émulateur nécessite l'accélération matérielle GPU (WebGPU ou WebGL2)"
+    },
+    "stateBusy": {
+      "saving": "Sauvegarde de l'état...",
+      "savingSlot": "Sauvegarde de l'emplacement {slot}...",
+      "uploading": "Envoi de l'état...",
+      "uploadingSlot": "Envoi de l'emplacement {slot}...",
+      "loadingSlot": "Chargement de l'emplacement {slot}...",
+      "capturingDetail": "Capture de la mémoire et de l'état matériel de l'émulateur. Les consoles 3D peuvent prendre quelques secondes.",
+      "uploadingDetail": "Envoi de la sauvegarde d'état ({size}) vers le serveur",
+      "savingLocalDetail": "Écriture de la sauvegarde d'état ({size}) dans le stockage du navigateur",
+      "finishingDetail": "Enregistrement de la miniature et synchronisation des emplacements",
+      "downloadingDetail": "Téléchargement de la sauvegarde d'état depuis le serveur",
+      "readingLocalDetail": "Lecture de la sauvegarde d'état depuis le stockage du navigateur",
+      "restoringDetail": "Restauration de la mémoire et de l'état matériel de l'émulateur",
+      "remoteSavingDetail": "Capture de l'état sur le serveur et enregistrement sur votre profil",
+      "remoteLoadingDetail": "Restauration de la sauvegarde d'état sur l'émulateur distant"
+    },
+    "disc": {
+      "buffering": "Diffusion du disque...",
+      "bufferingDetail": "Mise en mémoire tampon depuis le serveur"
     }
   },
   "de": {
@@ -442,7 +530,9 @@ export const translations = {
       "verifyingServerKey": "Serverschlüssel wird geprüft...",
       "authenticatingServer": "Authentifizierung am Server",
       "verifyingAccessKey": "Zugangsschlüssel wird geprüft...",
-      "authenticatingPairing": "Kopplungslink wird geprüft"
+      "authenticatingPairing": "Kopplungslink wird geprüft",
+      "clientHint": "Lieber ein nativer Client? Hol dir die emuforge-App für Windows, macOS, Linux oder Android.",
+      "clientDownload": "emuforge-App herunterladen (GitHub)"
     },
     "boot": {
       "downloadingPct": "Oberfläche wird geladen ({pct}%)...",
@@ -532,6 +622,26 @@ export const translations = {
       "requestDenied": "Anfrage abgelehnt",
       "docsFailed": "Dokumentation konnte nicht geladen werden",
       "requiresGpu": "Dieser Emulator erfordert Hardware-GPU-Beschleunigung (WebGPU oder WebGL2)"
+    },
+    "stateBusy": {
+      "saving": "Spielstand wird gespeichert...",
+      "savingSlot": "Spielstand in Slot {slot} wird gespeichert...",
+      "uploading": "Spielstand wird hochgeladen...",
+      "uploadingSlot": "Spielstand für Slot {slot} wird hochgeladen...",
+      "loadingSlot": "Spielstand aus Slot {slot} wird geladen...",
+      "capturingDetail": "Speicher und Hardware-Zustand des Emulators werden erfasst. 3D-Konsolen können einige Sekunden dauern.",
+      "uploadingDetail": "Spielstand ({size}) wird an den Server gesendet",
+      "savingLocalDetail": "Spielstand ({size}) wird im Browser-Speicher gesichert",
+      "finishingDetail": "Vorschaubild wird gespeichert und Slots werden synchronisiert",
+      "downloadingDetail": "Spielstand wird vom Server heruntergeladen",
+      "readingLocalDetail": "Spielstand wird aus dem Browser-Speicher gelesen",
+      "restoringDetail": "Speicher und Hardware-Zustand des Emulators werden wiederhergestellt",
+      "remoteSavingDetail": "Zustand wird auf dem Server erfasst und in deinem Profil gespeichert",
+      "remoteLoadingDetail": "Spielstand wird auf dem Remote-Emulator wiederhergestellt"
+    },
+    "disc": {
+      "buffering": "Disc wird gestreamt...",
+      "bufferingDetail": "Disc-Daten werden vom Server gepuffert"
     }
   },
   "it": {
@@ -547,7 +657,9 @@ export const translations = {
       "verifyingServerKey": "Verifica chiave server...",
       "authenticatingServer": "Autenticazione con il server",
       "verifyingAccessKey": "Verifica chiave di accesso...",
-      "authenticatingPairing": "Autenticazione link di associazione"
+      "authenticatingPairing": "Autenticazione link di associazione",
+      "clientHint": "Preferisci un client nativo? Scarica l'app emuforge per Windows, macOS, Linux o Android.",
+      "clientDownload": "Scarica l'app emuforge (GitHub)"
     },
     "boot": {
       "downloadingPct": "Download interfaccia ({pct}%)...",
@@ -637,6 +749,26 @@ export const translations = {
       "requestDenied": "Richiesta negata",
       "docsFailed": "Caricamento documentazione non riuscito",
       "requiresGpu": "Questo emulatore richiede l'accelerazione GPU hardware (WebGPU o WebGL2)"
+    },
+    "stateBusy": {
+      "saving": "Salvataggio stato...",
+      "savingSlot": "Salvataggio stato nello slot {slot}...",
+      "uploading": "Caricamento stato...",
+      "uploadingSlot": "Caricamento stato dello slot {slot}...",
+      "loadingSlot": "Caricamento stato dallo slot {slot}...",
+      "capturingDetail": "Acquisizione della memoria e dello stato hardware dell'emulatore. Le console 3D possono richiedere alcuni secondi.",
+      "uploadingDetail": "Invio dello stato salvato ({size}) al server",
+      "savingLocalDetail": "Scrittura dello stato salvato ({size}) nella memoria del browser",
+      "finishingDetail": "Salvataggio anteprima e sincronizzazione degli slot",
+      "downloadingDetail": "Download dello stato salvato dal server",
+      "readingLocalDetail": "Lettura dello stato salvato dalla memoria del browser",
+      "restoringDetail": "Ripristino della memoria e dello stato hardware dell'emulatore",
+      "remoteSavingDetail": "Acquisizione dello stato sul server e salvataggio nel tuo profilo",
+      "remoteLoadingDetail": "Ripristino dello stato salvato sull'emulatore remoto"
+    },
+    "disc": {
+      "buffering": "Streaming disco...",
+      "bufferingDetail": "Buffering dati del disco dal server"
     }
   },
   "nl": {
@@ -652,7 +784,9 @@ export const translations = {
       "verifyingServerKey": "Serversleutel controleren...",
       "authenticatingServer": "Verifiëren bij server",
       "verifyingAccessKey": "Toegangssleutel controleren...",
-      "authenticatingPairing": "Koppellink verifiëren"
+      "authenticatingPairing": "Koppellink verifiëren",
+      "clientHint": "Liever een native client? Download de emuforge-app voor Windows, macOS, Linux of Android.",
+      "clientDownload": "Download emuforge-app (GitHub)"
     },
     "boot": {
       "downloadingPct": "Interface downloaden ({pct}%)...",
@@ -742,6 +876,26 @@ export const translations = {
       "requestDenied": "Verzoek geweigerd",
       "docsFailed": "Documentatie laden mislukt",
       "requiresGpu": "Deze emulator vereist hardware-GPU-versnelling (WebGPU of WebGL2)"
+    },
+    "stateBusy": {
+      "saving": "Status opslaan...",
+      "savingSlot": "Status opslaan in slot {slot}...",
+      "uploading": "Status uploaden...",
+      "uploadingSlot": "Status van slot {slot} uploaden...",
+      "loadingSlot": "Status laden uit slot {slot}...",
+      "capturingDetail": "Emulatorgeheugen en hardwarestatus worden vastgelegd. 3D-consoles kunnen enkele seconden duren.",
+      "uploadingDetail": "Opgeslagen status ({size}) verzenden naar server",
+      "savingLocalDetail": "Opgeslagen status ({size}) wegschrijven naar browseropslag",
+      "finishingDetail": "Voorbeeldminiatuur opslaan en slots synchroniseren",
+      "downloadingDetail": "Opgeslagen status downloaden van server",
+      "readingLocalDetail": "Opgeslagen status lezen uit browseropslag",
+      "restoringDetail": "Emulatorgeheugen en hardwarestatus herstellen",
+      "remoteSavingDetail": "Status vastleggen op de server en opslaan in je profiel",
+      "remoteLoadingDetail": "Opgeslagen status herstellen op de externe emulator"
+    },
+    "disc": {
+      "buffering": "Disc streamen...",
+      "bufferingDetail": "Discgegevens bufferen vanaf server"
     }
   },
   "pl": {
@@ -757,7 +911,9 @@ export const translations = {
       "verifyingServerKey": "Weryfikacja klucza serwera...",
       "authenticatingServer": "Uwierzytelnianie z serwerem",
       "verifyingAccessKey": "Weryfikacja klucza dostępu...",
-      "authenticatingPairing": "Uwierzytelnianie linku parowania"
+      "authenticatingPairing": "Uwierzytelnianie linku parowania",
+      "clientHint": "Wolisz natywnego klienta? Pobierz aplikację emuforge dla Windows, macOS, Linux lub Android.",
+      "clientDownload": "Pobierz aplikację emuforge (GitHub)"
     },
     "boot": {
       "downloadingPct": "Pobieranie interfejsu ({pct}%)...",
@@ -847,6 +1003,26 @@ export const translations = {
       "requestDenied": "Odrzucono żądanie",
       "docsFailed": "Nie udało się załadować dokumentacji",
       "requiresGpu": "Ten emulator wymaga sprzętowej akceleracji GPU (WebGPU lub WebGL2)"
+    },
+    "stateBusy": {
+      "saving": "Zapisywanie stanu...",
+      "savingSlot": "Zapisywanie stanu w slocie {slot}...",
+      "uploading": "Wysyłanie stanu...",
+      "uploadingSlot": "Wysyłanie stanu ze slotu {slot}...",
+      "loadingSlot": "Wczytywanie stanu ze slotu {slot}...",
+      "capturingDetail": "Przechwytywanie pamięci i stanu sprzętu emulatora. Konsole 3D mogą zająć kilka sekund.",
+      "uploadingDetail": "Wysyłanie zapisu stanu ({size}) na serwer",
+      "savingLocalDetail": "Zapisywanie stanu ({size}) w pamięci przeglądarki",
+      "finishingDetail": "Zapisywanie miniatury i synchronizacja slotów",
+      "downloadingDetail": "Pobieranie zapisu stanu z serwera",
+      "readingLocalDetail": "Odczytywanie zapisu stanu z pamięci przeglądarki",
+      "restoringDetail": "Przywracanie pamięci i stanu sprzętu emulatora",
+      "remoteSavingDetail": "Przechwytywanie stanu na serwerze i zapisywanie w profilu",
+      "remoteLoadingDetail": "Przywracanie zapisu stanu na zdalnym emulatorze"
+    },
+    "disc": {
+      "buffering": "Strumieniowanie płyty...",
+      "bufferingDetail": "Buforowanie danych płyty z serwera"
     }
   },
   "ru": {
@@ -862,7 +1038,9 @@ export const translations = {
       "verifyingServerKey": "Проверка ключа сервера...",
       "authenticatingServer": "Авторизация на сервере",
       "verifyingAccessKey": "Проверка ключа доступа...",
-      "authenticatingPairing": "Проверка ссылки подключения"
+      "authenticatingPairing": "Проверка ссылки подключения",
+      "clientHint": "Предпочитаете нативный клиент? Скачайте приложение emuforge для Windows, macOS, Linux или Android.",
+      "clientDownload": "Скачать приложение emuforge (GitHub)"
     },
     "boot": {
       "downloadingPct": "Загрузка интерфейса ({pct}%)...",
@@ -952,6 +1130,26 @@ export const translations = {
       "requestDenied": "Запрос отклонён",
       "docsFailed": "Не удалось загрузить документацию",
       "requiresGpu": "Этому эмулятору требуется аппаратное ускорение GPU (WebGPU или WebGL2)"
+    },
+    "stateBusy": {
+      "saving": "Сохранение состояния...",
+      "savingSlot": "Сохранение состояния в слот {slot}...",
+      "uploading": "Отправка состояния...",
+      "uploadingSlot": "Отправка состояния слота {slot}...",
+      "loadingSlot": "Загрузка состояния из слота {slot}...",
+      "capturingDetail": "Снятие снимка памяти и состояния эмулятора. Для 3D-консолей это может занять несколько секунд.",
+      "uploadingDetail": "Отправка сохранения ({size}) на сервер",
+      "savingLocalDetail": "Запись сохранения ({size}) в хранилище браузера",
+      "finishingDetail": "Сохранение миниатюры и синхронизация слотов",
+      "downloadingDetail": "Загрузка сохранения с сервера",
+      "readingLocalDetail": "Чтение сохранения из хранилища браузера",
+      "restoringDetail": "Восстановление памяти и состояния эмулятора",
+      "remoteSavingDetail": "Создание снимка на сервере и сохранение в профиль",
+      "remoteLoadingDetail": "Восстановление сохранения на удалённом эмуляторе"
+    },
+    "disc": {
+      "buffering": "Стриминг диска...",
+      "bufferingDetail": "Буферизация данных диска с сервера"
     }
   },
   "tr": {
@@ -967,7 +1165,9 @@ export const translations = {
       "verifyingServerKey": "Sunucu anahtarı doğrulanıyor...",
       "authenticatingServer": "Sunucu ile kimlik doğrulanıyor",
       "verifyingAccessKey": "Erişim anahtarı doğrulanıyor...",
-      "authenticatingPairing": "Eşleştirme bağlantısı doğrulanıyor"
+      "authenticatingPairing": "Eşleştirme bağlantısı doğrulanıyor",
+      "clientHint": "Yerel istemciyi mi tercih edersiniz? Windows, macOS, Linux veya Android için emuforge uygulamasını indirin.",
+      "clientDownload": "emuforge Uygulamasını İndir (GitHub)"
     },
     "boot": {
       "downloadingPct": "Arayüz indiriliyor ({pct}%)...",
@@ -1057,6 +1257,26 @@ export const translations = {
       "requestDenied": "İstek reddedildi",
       "docsFailed": "Belgeler yüklenemedi",
       "requiresGpu": "Bu emülatör donanım GPU hızlandırması gerektirir (WebGPU veya WebGL2)"
+    },
+    "stateBusy": {
+      "saving": "Durum kaydediliyor...",
+      "savingSlot": "Yuva {slot} durumu kaydediliyor...",
+      "uploading": "Durum yükleniyor...",
+      "uploadingSlot": "Yuva {slot} durumu sunucuya yükleniyor...",
+      "loadingSlot": "Yuva {slot} durumu yükleniyor...",
+      "capturingDetail": "Öykünücü belleği ve donanım durumu yakalanıyor. 3B konsollar birkaç saniye sürebilir.",
+      "uploadingDetail": "{size} boyutundaki kayıt durumu sunucuya gönderiliyor",
+      "savingLocalDetail": "{size} boyutundaki kayıt durumu tarayıcı depolamasına yazılıyor",
+      "finishingDetail": "Önizleme küçük resmi kaydediliyor ve yuvalar eşitleniyor",
+      "downloadingDetail": "Kayıt durumu sunucudan indiriliyor",
+      "readingLocalDetail": "Kayıt durumu tarayıcı depolamasından okunuyor",
+      "restoringDetail": "Öykünücü belleği ve donanım durumu geri yükleniyor",
+      "remoteSavingDetail": "Durum sunucuda yakalanıyor ve profilinize kaydediliyor",
+      "remoteLoadingDetail": "Kayıt durumu uzak öykünücüde geri yükleniyor"
+    },
+    "disc": {
+      "buffering": "Disk akışı yapılıyor...",
+      "bufferingDetail": "Sunucudan disk verileri arabelleğe alınıyor"
     }
   },
   "vi": {
@@ -1072,7 +1292,9 @@ export const translations = {
       "verifyingServerKey": "Đang xác minh khóa máy chủ...",
       "authenticatingServer": "Đang xác thực với máy chủ",
       "verifyingAccessKey": "Đang xác minh khóa truy cập...",
-      "authenticatingPairing": "Đang xác thực liên kết ghép nối"
+      "authenticatingPairing": "Đang xác thực liên kết ghép nối",
+      "clientHint": "Muốn dùng ứng dụng gốc? Tải ứng dụng emuforge cho Windows, macOS, Linux hoặc Android.",
+      "clientDownload": "Tải ứng dụng emuforge (GitHub)"
     },
     "boot": {
       "downloadingPct": "Đang tải giao diện ({pct}%)...",
@@ -1162,6 +1384,26 @@ export const translations = {
       "requestDenied": "Yêu cầu bị từ chối",
       "docsFailed": "Không thể tải tài liệu",
       "requiresGpu": "Trình giả lập này yêu cầu tăng tốc GPU phần cứng (WebGPU hoặc WebGL2)"
+    },
+    "stateBusy": {
+      "saving": "Đang lưu trạng thái...",
+      "savingSlot": "Đang lưu trạng thái vào ô {slot}...",
+      "uploading": "Đang tải trạng thái lên...",
+      "uploadingSlot": "Đang tải trạng thái ô {slot} lên...",
+      "loadingSlot": "Đang tải trạng thái từ ô {slot}...",
+      "capturingDetail": "Đang chụp bộ nhớ và trạng thái phần cứng trình giả lập. Máy chơi game 3D có thể mất vài giây.",
+      "uploadingDetail": "Đang gửi trạng thái lưu ({size}) lên máy chủ",
+      "savingLocalDetail": "Đang ghi trạng thái lưu ({size}) vào bộ nhớ trình duyệt",
+      "finishingDetail": "Đang lưu ảnh xem trước và đồng bộ các ô",
+      "downloadingDetail": "Đang tải trạng thái lưu từ máy chủ",
+      "readingLocalDetail": "Đang đọc trạng thái lưu từ bộ nhớ trình duyệt",
+      "restoringDetail": "Đang khôi phục bộ nhớ và trạng thái phần cứng trình giả lập",
+      "remoteSavingDetail": "Đang chụp trạng thái trên máy chủ và lưu vào hồ sơ của bạn",
+      "remoteLoadingDetail": "Đang khôi phục trạng thái lưu trên trình giả lập từ xa"
+    },
+    "disc": {
+      "buffering": "Đang truyền phát đĩa...",
+      "bufferingDetail": "Đang đệm dữ liệu đĩa từ máy chủ"
     }
   },
   "da": {
@@ -1177,7 +1419,9 @@ export const translations = {
       "verifyingServerKey": "Bekræfter servernøgle...",
       "authenticatingServer": "Godkender med server",
       "verifyingAccessKey": "Bekræfter adgangsnøgle...",
-      "authenticatingPairing": "Godkender parringslink"
+      "authenticatingPairing": "Godkender parringslink",
+      "clientHint": "Foretrækker du en indbygget klient? Hent emuforge-appen til Windows, macOS, Linux eller Android.",
+      "clientDownload": "Hent emuforge-app (GitHub)"
     },
     "boot": {
       "downloadingPct": "Henter brugerflade ({pct}%)...",
@@ -1267,6 +1511,26 @@ export const translations = {
       "requestDenied": "Anmodning afvist",
       "docsFailed": "Kunne ikke indlæse dokumentation",
       "requiresGpu": "Denne emulator kræver hardware-GPU-acceleration (WebGPU eller WebGL2)"
+    },
+    "stateBusy": {
+      "saving": "Gemmer tilstand...",
+      "savingSlot": "Gemmer tilstand på plads {slot}...",
+      "uploading": "Uploader tilstand...",
+      "uploadingSlot": "Uploader tilstand for plads {slot}...",
+      "loadingSlot": "Indlæser tilstand fra plads {slot}...",
+      "capturingDetail": "Gemmer emulatorens hukommelse og hardwaretilstand. 3D-konsoller kan tage et par sekunder.",
+      "uploadingDetail": "Sender gemt tilstand ({size}) til serveren",
+      "savingLocalDetail": "Skriver gemt tilstand ({size}) til browserlager",
+      "finishingDetail": "Gemmer forhåndsvisning og synkroniserer pladser",
+      "downloadingDetail": "Henter gemt tilstand fra serveren",
+      "readingLocalDetail": "Læser gemt tilstand fra browserlager",
+      "restoringDetail": "Gendanner emulatorens hukommelse og hardwaretilstand",
+      "remoteSavingDetail": "Gemmer tilstand på serveren og knytter den til din profil",
+      "remoteLoadingDetail": "Gendanner gemt tilstand på fjerneremulatoren"
+    },
+    "disc": {
+      "buffering": "Streamer disk...",
+      "bufferingDetail": "Bufrer diskdata fra serveren"
     }
   },
   "ja": {
@@ -1282,7 +1546,9 @@ export const translations = {
       "verifyingServerKey": "サーバーキーを確認中...",
       "authenticatingServer": "サーバーと認証中",
       "verifyingAccessKey": "アクセスキーを確認中...",
-      "authenticatingPairing": "連携リンクを認証中"
+      "authenticatingPairing": "連携リンクを認証中",
+      "clientHint": "ネイティブクライアントをお好みですか？Windows、macOS、Linux、Android向けemuforgeアプリを入手できます。",
+      "clientDownload": "emuforgeアプリをダウンロード (GitHub)"
     },
     "boot": {
       "downloadingPct": "インターフェースをダウンロード中 ({pct}%)...",
@@ -1372,6 +1638,26 @@ export const translations = {
       "requestDenied": "リクエストが拒否されました",
       "docsFailed": "ドキュメントの読み込みに失敗しました",
       "requiresGpu": "このエミュレータにはハードウェアGPUアクセラレーション (WebGPU または WebGL2) が必要です"
+    },
+    "stateBusy": {
+      "saving": "ステートを保存中...",
+      "savingSlot": "スロット {slot} にステートを保存中...",
+      "uploading": "ステートをアップロード中...",
+      "uploadingSlot": "スロット {slot} のステートをアップロード中...",
+      "loadingSlot": "スロット {slot} のステートを読み込み中...",
+      "capturingDetail": "エミュレーターのメモリとハードウェア状態を記録しています。3Dコンソールは数秒かかる場合があります。",
+      "uploadingDetail": "{size} のステートデータをサーバーへ送信中",
+      "savingLocalDetail": "{size} のステートデータをブラウザに保存中",
+      "finishingDetail": "プレビュー画像を保存してスロットを同期中",
+      "downloadingDetail": "サーバーからステートデータをダウンロード中",
+      "readingLocalDetail": "ブラウザストレージからステートデータを読み込み中",
+      "restoringDetail": "エミュレーターのメモリとハードウェア状態を復元中",
+      "remoteSavingDetail": "サーバー上でステートを記録しプロフィールに保存しています",
+      "remoteLoadingDetail": "リモートエミュレーターでステートを復元しています"
+    },
+    "disc": {
+      "buffering": "ディスクをストリーミング中...",
+      "bufferingDetail": "サーバーからディスクデータをバッファリングしています"
     }
   },
   "zh-CN": {
@@ -1387,7 +1673,9 @@ export const translations = {
       "verifyingServerKey": "正在验证服务器密钥...",
       "authenticatingServer": "正在向服务器认证",
       "verifyingAccessKey": "正在验证访问密钥...",
-      "authenticatingPairing": "正在验证配对链接"
+      "authenticatingPairing": "正在验证配对链接",
+      "clientHint": "想要原生客户端？获取适用于 Windows、macOS、Linux 或 Android 的 emuforge 应用。",
+      "clientDownload": "下载 emuforge 应用 (GitHub)"
     },
     "boot": {
       "downloadingPct": "正在下载界面 ({pct}%)...",
@@ -1477,6 +1765,26 @@ export const translations = {
       "requestDenied": "请求被拒绝",
       "docsFailed": "加载文档失败",
       "requiresGpu": "此模拟器需要硬件 GPU 加速（WebGPU 或 WebGL2）"
+    },
+    "stateBusy": {
+      "saving": "正在保存即时存档...",
+      "savingSlot": "正在保存即时存档槽位 {slot}...",
+      "uploading": "正在上传即时存档...",
+      "uploadingSlot": "正在上传槽位 {slot} 的即时存档...",
+      "loadingSlot": "正在加载槽位 {slot} 的即时存档...",
+      "capturingDetail": "正在捕获模拟器内存和硬件状态。3D 主机可能需要几秒钟。",
+      "uploadingDetail": "正在向服务器发送 {size} 的即时存档",
+      "savingLocalDetail": "正在将 {size} 的即时存档写入浏览器存储",
+      "finishingDetail": "正在保存预览缩略图并同步槽位",
+      "downloadingDetail": "正在从服务器下载即时存档",
+      "readingLocalDetail": "正在从浏览器存储读取即时存档",
+      "restoringDetail": "正在恢复模拟器内存和硬件状态",
+      "remoteSavingDetail": "正在服务器上捕获状态并保存到您的个人资料",
+      "remoteLoadingDetail": "正在远程模拟器上恢复即时存档"
+    },
+    "disc": {
+      "buffering": "正在流式读取光盘...",
+      "bufferingDetail": "正在从服务器缓冲光盘数据"
     }
   },
   "zh-TW": {
@@ -1492,7 +1800,9 @@ export const translations = {
       "verifyingServerKey": "正在驗證伺服器金鑰...",
       "authenticatingServer": "正在向伺服器驗證",
       "verifyingAccessKey": "正在驗證存取金鑰...",
-      "authenticatingPairing": "正在驗證配對連結"
+      "authenticatingPairing": "正在驗證配對連結",
+      "clientHint": "偏好原生用戶端？取得適用於 Windows、macOS、Linux 或 Android 的 emuforge 應用程式。",
+      "clientDownload": "下載 emuforge 應用程式 (GitHub)"
     },
     "boot": {
       "downloadingPct": "正在下載介面 ({pct}%)...",
@@ -1582,6 +1892,26 @@ export const translations = {
       "requestDenied": "請求遭拒",
       "docsFailed": "載入文件失敗",
       "requiresGpu": "此模擬器需要硬體 GPU 加速（WebGPU 或 WebGL2）"
+    },
+    "stateBusy": {
+      "saving": "正在儲存即時存檔...",
+      "savingSlot": "正在儲存即時存檔槽位 {slot}...",
+      "uploading": "正在上傳即時存檔...",
+      "uploadingSlot": "正在上傳槽位 {slot} 的即時存檔...",
+      "loadingSlot": "正在載入槽位 {slot} 的即時存檔...",
+      "capturingDetail": "正在擷取模擬器記憶體與硬體狀態。3D 主機可能需要幾秒鐘。",
+      "uploadingDetail": "正在傳送 {size} 的即時存檔至伺服器",
+      "savingLocalDetail": "正在將 {size} 的即時存檔寫入瀏覽器儲存空間",
+      "finishingDetail": "正在儲存預覽縮圖並同步槽位",
+      "downloadingDetail": "正在從伺服器下載即時存檔",
+      "readingLocalDetail": "正在從瀏覽器儲存空間讀取即時存檔",
+      "restoringDetail": "正在還原模擬器記憶體與硬體狀態",
+      "remoteSavingDetail": "正在伺服器上擷取狀態並儲存至您的個人資料",
+      "remoteLoadingDetail": "正在遠端模擬器上還原即時存檔"
+    },
+    "disc": {
+      "buffering": "正在串流光碟...",
+      "bufferingDetail": "正在從伺服器緩衝光碟資料"
     }
   },
   "ko": {
@@ -1597,7 +1927,9 @@ export const translations = {
       "verifyingServerKey": "서버 키 확인 중...",
       "authenticatingServer": "서버와 인증 중",
       "verifyingAccessKey": "액세스 키 확인 중...",
-      "authenticatingPairing": "연결 링크 인증 중"
+      "authenticatingPairing": "연결 링크 인증 중",
+      "clientHint": "네이티브 클라이언트를 원하시나요? Windows, macOS, Linux, Android용 emuforge 앱을 다운로드하세요.",
+      "clientDownload": "emuforge 앱 다운로드 (GitHub)"
     },
     "boot": {
       "downloadingPct": "인터페이스 다운로드 중 ({pct}%)...",
@@ -1687,6 +2019,26 @@ export const translations = {
       "requestDenied": "요청 거부됨",
       "docsFailed": "문서를 불러오지 못했습니다",
       "requiresGpu": "이 에뮬레이터에는 하드웨어 GPU 가속(WebGPU 또는 WebGL2)이 필요합니다"
+    },
+    "stateBusy": {
+      "saving": "상태 저장 중...",
+      "savingSlot": "슬롯 {slot} 상태 저장 중...",
+      "uploading": "상태 업로드 중...",
+      "uploadingSlot": "슬롯 {slot} 상태 업로드 중...",
+      "loadingSlot": "슬롯 {slot} 상태 불러오는 중...",
+      "capturingDetail": "에뮬레이터 메모리와 하드웨어 상태를 캡처하는 중입니다. 3D 콘솔은 몇 초 걸릴 수 있습니다.",
+      "uploadingDetail": "{size} 저장 상태를 서버로 전송하는 중",
+      "savingLocalDetail": "{size} 저장 상태를 브라우저 저장소에 기록하는 중",
+      "finishingDetail": "미리보기 썸네일을 저장하고 슬롯을 동기화하는 중",
+      "downloadingDetail": "서버에서 저장 상태를 다운로드하는 중",
+      "readingLocalDetail": "브라우저 저장소에서 저장 상태를 읽는 중",
+      "restoringDetail": "에뮬레이터 메모리와 하드웨어 상태를 복원하는 중",
+      "remoteSavingDetail": "서버에서 상태를 캡처하여 프로필에 저장하는 중",
+      "remoteLoadingDetail": "원격 에뮬레이터에서 저장 상태를 복원하는 중"
+    },
+    "disc": {
+      "buffering": "디스크 스트리밍 중...",
+      "bufferingDetail": "서버에서 디스크 데이터를 버퍼링하는 중"
     }
   }
 };

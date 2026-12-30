@@ -39,7 +39,16 @@ function holdTaps() {
 
 // What a disc's core reads its files through.
 function readerOf(source) {
-  return new FileReader(source.files || [{ name: source.name, bytes: source.bytes }]);
+  const streamed = Boolean(source.files?.some((f) => Boolean(f.url)));
+  return new FileReader(
+    source.files || [{ name: source.name, bytes: source.bytes }],
+    streamed
+      ? {
+          onWaitStart: () => self.postMessage({ type: "disc_wait", waiting: true }),
+          onWaitEnd: (ms) => self.postMessage({ type: "disc_wait", waiting: false, ms }),
+        }
+      : {},
+  );
 }
 
 // A disc is opened from its files. Anything else is in memory whole.
@@ -331,20 +340,26 @@ self.onmessage = async (ev) => {
         if (state && state.byteLength > 0) {
           const copy = state.slice();
           self.postMessage({ type: "save", kind: "state", bytes: copy.buffer, note: msg.note || "" }, [copy.buffer]);
+        } else {
+          self.postMessage({ type: "state_save_error", error: "Save state is empty or unsupported by this core" });
         }
       } catch (e) {
-        self.postMessage({ type: "toast", text: `Save state failed: ${e.message || e}` });
+        self.postMessage({ type: "state_save_error", error: String(e.message || e) });
       }
+    } else {
+      self.postMessage({ type: "state_save_error", error: "No active game session" });
     }
   } else if (msg.type === "load_state") {
     if (session && msg.bytes) {
       try {
         session.loadState(msg.bytes);
         emitFrame(true);
-        self.postMessage({ type: "toast", text: "State loaded" });
+        self.postMessage({ type: "state_loaded", ok: true });
       } catch (e) {
-        self.postMessage({ type: "toast", text: `Load state failed: ${e.message || e}` });
+        self.postMessage({ type: "state_loaded", ok: false, error: String(e.message || e) });
       }
+    } else {
+      self.postMessage({ type: "state_loaded", ok: false, error: "No active game session" });
     }
   } else if (msg.type === "insert_disc") {
     if (session) {

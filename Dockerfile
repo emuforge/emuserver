@@ -109,8 +109,8 @@ ENV HOME="/config" \
 
 # What the programs link and open (tools/runtime-packages.sh), and the GPU's drivers: VA-API and
 # Vulkan for Intel (both iHD and legacy i965 shaders) and AMD, Mesa DRI/GLES2/Gallium and EGL on
-# GBM for headless GPU scaling and NVIDIA, libx11/libxext for NVIDIA's Vulkan ICD, and vainfo for
-# init-video's legacy Intel i965 detection.
+# GBM for headless GPU scaling and NVIDIA, libx11/libxext for NVIDIA's Vulkan ICD, vainfo for
+# init-video's legacy Intel i965 detection, and V4L2 / ARM64 SBC video drivers (best-effort).
 COPY --from=build /out/packages.txt /tmp/packages.txt
 RUN \
   apt-get update && \
@@ -134,6 +134,22 @@ RUN \
     mesa-va-drivers \
     mesa-vulkan-drivers \
     vainfo && \
+  optional_drivers="v4l-utils libv4l-0t64 libv4l-0 libv4lconvert0t64 libv4lconvert0 mesa-vdpau-drivers"; \
+  if [ "${TARGETARCH}" = "arm64" ]; then \
+    optional_drivers="${optional_drivers} libdrm-freedreno1 libdrm-etnaviv1 libdrm-tegra0 libdrm-exynos1 libdrm-nouveau2 libdrm-amdgpu1 libdrm-radeon1 librockchip-mpp1 librga2"; \
+  fi; \
+  avail=""; \
+  for pkg in ${optional_drivers}; do \
+    if apt-cache show "${pkg}" > /dev/null 2>&1; then \
+      avail="${avail} ${pkg}"; \
+    fi; \
+  done; \
+  if [ -n "${avail}" ]; then \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ${avail} || \
+      for pkg in ${avail}; do \
+        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${pkg}" || true; \
+      done; \
+  fi && \
   apt-get clean && \
   rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
 

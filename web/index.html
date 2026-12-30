@@ -343,6 +343,92 @@
       z-index: 40;
       pointer-events: none;
     }
+    .login-client-footer {
+      margin-top: 18px;
+      padding-top: 14px;
+      border-top: 1px solid rgba(255, 255, 255, 0.1);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      text-align: center;
+    }
+    .login-client-footer p {
+      margin: 0;
+      font-size: 12px;
+      color: #96a2b8;
+      line-height: 1.4;
+    }
+    .login-client-link {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      width: 100%;
+      padding: 9px 12px;
+      border-radius: 10px;
+      background: rgba(59, 123, 255, 0.14);
+      border: 1px solid rgba(79, 140, 255, 0.34);
+      color: #b8d3ff;
+      font-size: 13px;
+      font-weight: 600;
+      text-decoration: none;
+      transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+    }
+    .login-client-link:hover {
+      background: rgba(59, 123, 255, 0.24);
+      border-color: rgba(110, 163, 255, 0.6);
+      color: #ffffff;
+    }
+    #state-busy-overlay {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: rgba(8, 11, 17, 0.74);
+      backdrop-filter: blur(4px);
+      -webkit-backdrop-filter: blur(4px);
+      z-index: 58;
+    }
+    #state-busy-overlay .login-card {
+      width: min(380px, 90vw);
+      padding: 24px 26px;
+    }
+    #disc-buffer-pill {
+      position: fixed;
+      top: calc(14px + var(--sat));
+      left: 50%;
+      transform: translateX(-50%);
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      padding: 8px 16px;
+      border-radius: 999px;
+      background: rgba(13, 16, 23, 0.9);
+      border: 1px solid rgba(110, 163, 255, 0.32);
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+      color: #e8edf5;
+      z-index: 42;
+      pointer-events: none;
+      max-width: min(92vw, 380px);
+    }
+    .disc-buffer-copy {
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+      min-width: 0;
+    }
+    .disc-buffer-stage {
+      font-size: 13px;
+      font-weight: 600;
+      line-height: 1.2;
+      color: #f3f6fb;
+    }
+    .disc-buffer-detail {
+      font-size: 11px;
+      line-height: 1.25;
+      color: #96a2b8;
+    }
   </style>
 </head>
 <body>
@@ -354,6 +440,23 @@
   <canvas id="picker-canvas" class="hidden"></canvas>
   <canvas id="frontend-canvas" tabindex="0"></canvas>
   <div id="game-toast" class="hidden"></div>
+  <div id="disc-buffer-pill" class="hidden" role="status" aria-live="polite">
+    <span class="login-spinner" aria-hidden="true"></span>
+    <span class="disc-buffer-copy">
+      <span id="disc-buffer-stage" class="disc-buffer-stage" data-i18n="disc.buffering">Streaming disc...</span>
+      <span id="disc-buffer-detail" class="disc-buffer-detail" data-i18n="disc.bufferingDetail">Buffering disc data from server</span>
+    </span>
+  </div>
+
+  <div id="state-busy-overlay" class="hidden" role="status" aria-live="polite">
+    <div class="login-card">
+      <div class="login-boot">
+        <div class="login-boot-spinner" aria-hidden="true"></div>
+        <div id="state-busy-stage" class="login-boot-stage"></div>
+        <div id="state-busy-detail" class="login-boot-detail"></div>
+      </div>
+    </div>
+  </div>
 
   <div id="login-overlay">
     <form class="login-card" id="login-form">
@@ -377,6 +480,10 @@
       </div>
       <button type="button" id="login-again" class="quiet hidden" data-i18n="login.signOut">Sign out</button>
       <div id="login-error"></div>
+      <div class="login-client-footer">
+        <p data-i18n="login.clientHint">Prefer a native client? Get the emuforge app for Windows, macOS, Linux, or Android.</p>
+        <a class="login-client-link" href="https://github.com/emuforge/frontend/releases/latest" target="_blank" rel="noopener noreferrer" data-i18n="login.clientDownload">Download emuforge App (GitHub)</a>
+      </div>
     </form>
   </div>
 

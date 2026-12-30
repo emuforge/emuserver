@@ -1,10 +1,10 @@
 #!/usr/bin/with-contenv bash
 # shellcheck shell=bash
 
-# Match GPU render/card device ownership and group permissions for user `abc`,
-# carried over from linuxserver/docker-baseimage-selkies.
+# Match GPU render/card, V4L2 M2M, and ARM64 SBC video device ownership and group permissions for
+# user `abc`, carried over from linuxserver/docker-baseimage-selkies.
 while IFS= read -r dev; do
-    [[ -n "${dev}" ]] || continue
+    [[ -n "${dev}" && -c "${dev}" ]] || continue
     VIDEO_GID=$(stat -c '%g' "${dev}")
     VIDEO_UID=$(stat -c '%u' "${dev}")
     # check if user matches device
@@ -33,7 +33,12 @@ while IFS= read -r dev; do
             chmod g+rw "${dev}" || true
         fi
     fi
-done < <(find /dev/dri /dev/dvb -type c -print 2>/dev/null || true)
+done < <(
+    find /dev/dri /dev/dvb /dev/dma_heap -type c -print 2>/dev/null || true
+    for dev in /dev/video* /dev/media* /dev/v4l2-nvenc /dev/nvhost-* /dev/mpp_service /dev/rga /dev/vchiq /dev/vcsm-cma; do
+        [[ -c "${dev}" ]] && printf '%s\n' "${dev}"
+    done
+)
 
 # Detect Intel i965 driver requirement for older GPUs (10th gen and lower) when not on NVIDIA
 # and the user has not explicitly pinned LIBVA_DRIVER_NAME.
