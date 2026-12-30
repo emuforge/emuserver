@@ -4,6 +4,8 @@ import { loadCore, FileReader } from "./emuforge-wasm.mjs";
 let session = null;
 let core = null;
 let timer = null;
+let immediateChannel = null;
+let immediatePending = false;
 let running = false;
 let paused = false;
 let fastForward = false;
@@ -62,6 +64,13 @@ function stop() {
     clearTimeout(timer);
     timer = null;
   }
+  immediatePending = false;
+  if (immediateChannel) {
+    immediateChannel.port1.onmessage = null;
+    immediateChannel.port1.close();
+    immediateChannel.port2.close();
+    immediateChannel = null;
+  }
   if (session) {
     try {
       const save = session.saveData();
@@ -117,8 +126,22 @@ function emitFrame(force = false) {
 
 function stepLoop() {
   let nextAt = performance.now();
+  if (!immediateChannel && typeof MessageChannel !== "undefined") {
+    immediateChannel = new MessageChannel();
+  }
+  const schedule = (delay) => {
+    if (delay <= 0 && immediateChannel) {
+      if (!immediatePending) {
+        immediatePending = true;
+        immediateChannel.port2.postMessage(null);
+      }
+    } else {
+      timer = setTimeout(tick, delay);
+    }
+  };
   const tick = () => {
     timer = null;
+    immediatePending = false;
     waitingGpuBackpressure = false;
     if (!running || !session) return;
     if (paused) {
@@ -176,19 +199,22 @@ function stepLoop() {
       if (performance.now() - nextAt > frameMs * 4) {
         nextAt = performance.now();
       }
-      timer = setTimeout(tick, delay);
+      schedule(delay);
     } catch (e) {
       running = false;
       self.postMessage({ type: "error", message: String(e.message || e) });
     }
   };
+  if (immediateChannel) {
+    immediateChannel.port1.onmessage = tick;
+  }
   wakeLoop = () => {
     if (!running || !session || paused || !waitingGpuBackpressure) return;
     if (timer !== null) {
       clearTimeout(timer);
       timer = null;
     }
-    tick();
+    schedule(0);
   };
   tick();
 }
