@@ -241,11 +241,24 @@ const gameToast = document.getElementById("game-toast");
 const stateBusyOverlay = document.getElementById("state-busy-overlay");
 const stateBusyStage = document.getElementById("state-busy-stage");
 const stateBusyDetail = document.getElementById("state-busy-detail");
+const stateBusyCancel = document.getElementById("state-busy-cancel");
 const discBufferPill = document.getElementById("disc-buffer-pill");
 const discBufferStage = document.getElementById("disc-buffer-stage");
 const discBufferDetail = document.getElementById("disc-buffer-detail");
 
 let stateBusy = false;
+let stateOpSeq = 0;
+let stateOpAbort = null;
+let pendingWorkerSaveSeq = 0;
+let cancelledWorkerSaveSeq = 0;
+
+class StateCancelledError extends Error {
+  constructor() {
+    super("cancelled");
+    this.name = "StateCancelledError";
+  }
+}
+
 function showStateBusy(stage, detail = "") {
   if (stateBusyStage) stateBusyStage.textContent = stage;
   if (stateBusyDetail) stateBusyDetail.textContent = detail;
@@ -253,8 +266,43 @@ function showStateBusy(stage, detail = "") {
 }
 function hideStateBusy() {
   stateBusy = false;
+  stateOpAbort = null;
   stateBusyOverlay?.classList.add("hidden");
 }
+
+function cancelStateBusy() {
+  if (!stateBusy) return;
+  const seq = stateOpSeq;
+  stateOpSeq++;
+  if (pendingWorkerSaveSeq === seq) {
+    cancelledWorkerSaveSeq = seq;
+    pendingWorkerSaveSeq = 0;
+  }
+  const ac = stateOpAbort;
+  stateOpAbort = null;
+  ac?.abort();
+  const err = new StateCancelledError();
+  if (onStateSaved) onStateSaved(err);
+  if (onStateLoaded) onStateLoaded(err);
+  hideStateBusy();
+  const msg = t("stateBusy.cancelled");
+  if (isPaused) menuTold(msg);
+  else toast(msg);
+  feCanvas?.focus();
+}
+
+stateBusyCancel?.addEventListener("click", cancelStateBusy);
+window.addEventListener(
+  "keydown",
+  (ev) => {
+    if (stateBusy && ev.key === "Escape") {
+      ev.preventDefault();
+      ev.stopPropagation();
+      cancelStateBusy();
+    }
+  },
+  true,
+);
 
 // Debounced disc-streaming stall indicator: only appears when a blocking disc read from
 // emuserver actually stalls gameplay (>300 ms) or during initial disc load, never constantly.
@@ -1753,46 +1801,53 @@ async function captureStreamThumbnail() {
   }
 }
 
-async function saveStreamSlot(slot) {
+async function saveStreamSlot(slot, signal) {
   if (!activeStream) return;
   if (!canSyncSaves()) throw new Error("Save sync is disabled for this account");
   showStateBusy(t("stateBusy.savingSlot", { slot }), t("stateBusy.remoteSavingDetail"));
   await nextPaint();
+  if (signal?.aborted) throw new StateCancelledError();
   const existing = slotStates.find((s) => s.slot === slot);
   const res = await fetch(`api/streams/${encodeURIComponent(activeStream.id)}/state/save`, {
     method: "POST",
     credentials: "same-origin",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ slot, replaces: existing ? existing.id : null }),
+    signal,
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(err.error || `Save state failed (${res.status})`);
   }
   const saved = await res.json();
+  if (signal?.aborted) throw new StateCancelledError();
   showStateBusy(t("stateBusy.savingSlot", { slot }), t("stateBusy.finishingDetail"));
   if (saved?.id) {
     const pic = await captureStreamThumbnail();
-    if (pic) {
+    if (pic && !signal?.aborted) {
       await fetch(`api/saves/${saved.id}/picture`, {
         method: "PUT",
         credentials: "same-origin",
         body: pic,
+        signal,
       }).catch(() => {});
     }
   }
+  if (signal?.aborted) throw new StateCancelledError();
   await refreshSlots();
   const msg = t("toast.savedSlot", { slot });
   if (isPaused) menuTold(msg);
   else toast(msg);
 }
 
-async function loadStreamSlot(slot) {
+async function loadStreamSlot(slot, signal) {
   if (!activeStream) return;
   if (!canSyncSaves()) throw new Error("Save sync is disabled for this account");
   showStateBusy(t("stateBusy.loadingSlot", { slot }), t("stateBusy.remoteLoadingDetail"));
   await nextPaint();
+  if (signal?.aborted) throw new StateCancelledError();
   if (!slotStates.length) await refreshSlots();
+  if (signal?.aborted) throw new StateCancelledError();
   const state = slotStates.find((s) => s.slot === slot);
   if (!state) throw new Error(`Slot ${slot} is empty`);
   const res = await fetch(`api/streams/${encodeURIComponent(activeStream.id)}/state/load`, {
@@ -1800,6 +1855,7 @@ async function loadStreamSlot(slot) {
     credentials: "same-origin",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ save_id: state.id }),
+    signal,
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
@@ -1813,26 +1869,37 @@ async function loadStreamSlot(slot) {
 async function saveSlot(slot) {
   if (stateBusy) return;
   stateBusy = true;
+  const seq = ++stateOpSeq;
+  const ac = new AbortController();
+  stateOpAbort = ac;
   try {
     if (activeStream) {
-      await saveStreamSlot(slot);
+      await saveStreamSlot(slot, ac.signal);
     } else {
       showStateBusy(t("stateBusy.savingSlot", { slot }), t("stateBusy.capturingDetail"));
       await nextPaint();
+      if (ac.signal.aborted || seq !== stateOpSeq) return;
+      pendingWorkerSaveSeq = seq;
       await stateIsSaved(() => worker?.postMessage({ type: "save_state", note: `slot-${slot}` }));
     }
+  } catch (e) {
+    if (e instanceof StateCancelledError || e?.name === "AbortError" || seq !== stateOpSeq) return;
+    throw e;
   } finally {
-    hideStateBusy();
+    if (seq === stateOpSeq) hideStateBusy();
   }
 }
 
 async function loadSlot(slot) {
-  if (stateBusy) return;
+  if (stateBusy) return false;
   stateBusy = true;
+  const seq = ++stateOpSeq;
+  const ac = new AbortController();
+  stateOpAbort = ac;
   try {
     if (activeStream) {
-      await loadStreamSlot(slot);
-      return;
+      await loadStreamSlot(slot, ac.signal);
+      return true;
     }
     const state = slotStates.find((s) => s.slot === slot);
     if (!state) throw new Error(`Slot ${slot} is empty`);
@@ -1841,24 +1908,33 @@ async function loadSlot(slot) {
       canSyncSaves() ? t("stateBusy.downloadingDetail") : t("stateBusy.readingLocalDetail"),
     );
     await nextPaint();
+    if (ac.signal.aborted || seq !== stateOpSeq) return false;
     let bytes;
     if (!canSyncSaves()) {
       const rec = await localSaveGetById(activeProfileId(), state.id);
+      if (ac.signal.aborted || seq !== stateOpSeq) return false;
       if (!rec?.bytes) throw new Error(`Slot ${slot} is empty`);
       bytes = rec.bytes.slice(0);
     } else {
-      const res = await fetch(`api/saves/${state.id}`, { credentials: "same-origin" });
+      const res = await fetch(`api/saves/${state.id}`, { credentials: "same-origin", signal: ac.signal });
       if (!res.ok) throw new Error(`the state did not come (${res.status})`);
       bytes = await res.arrayBuffer();
+      if (ac.signal.aborted || seq !== stateOpSeq) return false;
     }
     showStateBusy(t("stateBusy.loadingSlot", { slot }), t("stateBusy.restoringDetail"));
     await nextPaint();
+    if (ac.signal.aborted || seq !== stateOpSeq) return false;
     await stateIsLoaded(() => worker?.postMessage({ type: "load_state", bytes }, [bytes]));
+    if (ac.signal.aborted || seq !== stateOpSeq) return false;
     const msg = t("toast.loadedSlot", { slot });
     if (isPaused) menuTold(msg);
     else toast(msg);
+    return true;
+  } catch (e) {
+    if (e instanceof StateCancelledError || e?.name === "AbortError" || seq !== stateOpSeq) return false;
+    throw e;
   } finally {
-    hideStateBusy();
+    if (seq === stateOpSeq) hideStateBusy();
   }
 }
 
@@ -1931,8 +2007,9 @@ async function doMenuAction(msg) {
       break;
     case "load_slot":
       activeStateSlot = msg.slot;
-      await loadSlot(msg.slot);
-      if (isPaused) setPaused(false);
+      if (await loadSlot(msg.slot)) {
+        if (isPaused) setPaused(false);
+      }
       break;
     case "delete_slot": {
       const state = slotStates.find((s) => s.slot === msg.slot);
@@ -2278,8 +2355,9 @@ async function executeHotkey(action) {
     case "load_state":
       try {
         await refreshSlots();
-        await loadSlot(activeStateSlot);
-        if (isPaused) setPaused(false);
+        if (await loadSlot(activeStateSlot)) {
+          if (isPaused) setPaused(false);
+        }
       } catch (e) {
         toast(e.message || String(e));
       }
@@ -3349,17 +3427,27 @@ async function initAudio(sampleRate) {
 
 async function uploadSave(gameId, kind, bytes, note = "auto") {
   if (!bytes || !bytes.byteLength) return;
+  const isState = kind === "state";
+  if (isState && cancelledWorkerSaveSeq > 0 && pendingWorkerSaveSeq === 0) {
+    cancelledWorkerSaveSeq = 0;
+    return;
+  }
+  const opSeq = isState ? stateOpSeq : 0;
+  const signal = isState ? stateOpAbort?.signal : undefined;
+  if (isState) pendingWorkerSaveSeq = 0;
   const slotMatch = /^slot-(\d)$/.exec(note)?.[1];
   try {
     if (!canSyncSaves()) {
-      const slot = kind === "state" ? (slotMatch ? Number(slotMatch) : note || "state") : 0;
-      if (kind === "state" && stateBusy) {
+      const slot = isState ? (slotMatch ? Number(slotMatch) : note || "state") : 0;
+      if (isState && stateBusy && opSeq === stateOpSeq) {
         showStateBusy(
           slotMatch ? t("stateBusy.savingSlot", { slot: slotMatch }) : t("stateBusy.saving"),
           t("stateBusy.savingLocalDetail", { size: fmtBytes(bytes.byteLength) }),
         );
       }
-      const picture = kind === "state" ? await captureGameThumbnail().catch(() => null) : null;
+      if (signal?.aborted) return;
+      const picture = isState ? await captureGameThumbnail().catch(() => null) : null;
+      if (signal?.aborted) return;
       await localSavePut(activeProfileId(), gameId, kind, slot, {
         bytes,
         note,
@@ -3368,15 +3456,16 @@ async function uploadSave(gameId, kind, bytes, note = "auto") {
         device: deviceName(),
         picture,
       });
+      if (signal?.aborted) return;
       const msg =
-        kind === "state"
+        isState
           ? slotMatch
             ? t("toast.savedSlot", { slot: slotMatch })
             : t("toast.savedSlot", { slot: 0 })
           : "Game saved locally";
-      if (kind === "state") {
+      if (isState) {
         if (isPaused) {
-          if (stateBusy) {
+          if (stateBusy && opSeq === stateOpSeq) {
             showStateBusy(
               slotMatch ? t("stateBusy.savingSlot", { slot: slotMatch }) : t("stateBusy.saving"),
               t("stateBusy.finishingDetail"),
@@ -3392,14 +3481,16 @@ async function uploadSave(gameId, kind, bytes, note = "auto") {
       else if (note !== "auto") toast(msg);
       return;
     }
-    if (kind === "state" && stateBusy) {
+    if (isState && stateBusy && opSeq === stateOpSeq) {
       showStateBusy(
         slotMatch ? t("stateBusy.uploadingSlot", { slot: slotMatch }) : t("stateBusy.uploading"),
         t("stateBusy.uploadingDetail", { size: fmtBytes(bytes.byteLength) }),
       );
     }
+    if (signal?.aborted) return;
     // A slot's state is written over, by whoever had it.
-    const old = kind === "state" && note.startsWith("slot-") ? (await stateSlots()).get(note)?.id : undefined;
+    const old = isState && note.startsWith("slot-") ? (await stateSlots()).get(note)?.id : undefined;
+    if (signal?.aborted) return;
     const res = await fetch(
       `api/games/${encodeURIComponent(gameId)}/saves?kind=${encodeURIComponent(kind)}&note=${encodeURIComponent(note)}&core=${encodeURIComponent(coreHello?.emulator?.id || activeGame?.emulator_id || "")}&build=${encodeURIComponent(coreHello?.emulator?.commit || coreHello?.emulator?.version || "")}&device=${encodeURIComponent(deviceName())}&session=${playSession}&replaces=${old || 0}`,
       {
@@ -3407,26 +3498,29 @@ async function uploadSave(gameId, kind, bytes, note = "auto") {
         credentials: "same-origin",
         headers: { "Content-Type": "application/octet-stream" },
         body: bytes,
+        signal,
       },
     );
     if (!res.ok) {
       throw new Error(`HTTP ${res.status}`);
     }
     const meta = await res.json();
+    if (signal?.aborted) return;
     const msg =
-      kind === "state"
+      isState
         ? slotMatch
           ? t("toast.savedSlot", { slot: slotMatch })
           : t("toast.savedSlot", { slot: 0 })
         : "Game saved";
-    if (kind === "state") {
-      if (stateBusy) {
+    if (isState) {
+      if (stateBusy && opSeq === stateOpSeq) {
         showStateBusy(
           slotMatch ? t("stateBusy.uploadingSlot", { slot: slotMatch }) : t("stateBusy.uploading"),
           t("stateBusy.finishingDetail"),
         );
       }
       await bringPicture(meta.id).catch(() => {});
+      if (signal?.aborted) return;
       if (isPaused) await refreshSlots().catch(() => {});
       onStateSaved?.();
     } else {
@@ -3435,7 +3529,8 @@ async function uploadSave(gameId, kind, bytes, note = "auto") {
     if (isPaused) menuTold(msg);
     else if (note !== "auto") toast(msg);
   } catch (e) {
-    if (kind === "state" && onStateSaved) {
+    if (e?.name === "AbortError" || e instanceof StateCancelledError) return;
+    if (isState && onStateSaved) {
       onStateSaved(e);
     }
     const errText = t("toast.saveFailed", { error: e.message || String(e) });
@@ -4187,8 +4282,12 @@ function exitGame(errText = "") {
   activeGame = null;
   activeStream = null;
   resetDiscBuffering();
-  if (onStateSaved) onStateSaved(new Error("Game exited"));
-  if (onStateLoaded) onStateLoaded(new Error("Game exited"));
+  stateOpSeq++;
+  pendingWorkerSaveSeq = 0;
+  cancelledWorkerSaveSeq = 0;
+  stateOpAbort?.abort();
+  if (onStateSaved) onStateSaved(new StateCancelledError());
+  if (onStateLoaded) onStateLoaded(new StateCancelledError());
   hideStateBusy();
   mangoHud.reset();
   showInTab(null);

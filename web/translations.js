@@ -129,7 +129,8 @@ export const translations = {
       "readingLocalDetail": "Reading save state from browser storage",
       "restoringDetail": "Restoring emulator memory and hardware state",
       "remoteSavingDetail": "Capturing state on the server and storing it to your profile",
-      "remoteLoadingDetail": "Restoring save state on the remote emulator"
+      "remoteLoadingDetail": "Restoring save state on the remote emulator",
+      "cancelled": "Cancelled"
     },
     "disc": {
       "buffering": "Streaming disc...",
@@ -256,7 +257,8 @@ export const translations = {
       "readingLocalDetail": "Leyendo estado guardado del almacenamiento del navegador",
       "restoringDetail": "Restaurando memoria y estado de hardware del emulador",
       "remoteSavingDetail": "Capturando estado en el servidor y guardándolo en tu perfil",
-      "remoteLoadingDetail": "Restaurando estado guardado en el emulador remoto"
+      "remoteLoadingDetail": "Restaurando estado guardado en el emulador remoto",
+      "cancelled": "Cancelado"
     },
     "disc": {
       "buffering": "Transmitiendo disco...",
@@ -383,7 +385,8 @@ export const translations = {
       "readingLocalDetail": "Lendo estado salvo do armazenamento do navegador",
       "restoringDetail": "Restaurando memória e estado de hardware do emulador",
       "remoteSavingDetail": "Capturando estado no servidor e salvando no seu perfil",
-      "remoteLoadingDetail": "Restaurando estado salvo no emulador remoto"
+      "remoteLoadingDetail": "Restaurando estado salvo no emulador remoto",
+      "cancelled": "Cancelado"
     },
     "disc": {
       "buffering": "Transmitindo disco...",
@@ -510,7 +513,8 @@ export const translations = {
       "readingLocalDetail": "Lecture de la sauvegarde d'état depuis le stockage du navigateur",
       "restoringDetail": "Restauration de la mémoire et de l'état matériel de l'émulateur",
       "remoteSavingDetail": "Capture de l'état sur le serveur et enregistrement sur votre profil",
-      "remoteLoadingDetail": "Restauration de la sauvegarde d'état sur l'émulateur distant"
+      "remoteLoadingDetail": "Restauration de la sauvegarde d'état sur l'émulateur distant",
+      "cancelled": "Annulé"
     },
     "disc": {
       "buffering": "Diffusion du disque...",
@@ -637,7 +641,8 @@ export const translations = {
       "readingLocalDetail": "Spielstand wird aus dem Browser-Speicher gelesen",
       "restoringDetail": "Speicher und Hardware-Zustand des Emulators werden wiederhergestellt",
       "remoteSavingDetail": "Zustand wird auf dem Server erfasst und in deinem Profil gespeichert",
-      "remoteLoadingDetail": "Spielstand wird auf dem Remote-Emulator wiederhergestellt"
+      "remoteLoadingDetail": "Spielstand wird auf dem Remote-Emulator wiederhergestellt",
+      "cancelled": "Abgebrochen"
     },
     "disc": {
       "buffering": "Disc wird gestreamt...",
@@ -764,7 +769,8 @@ export const translations = {
       "readingLocalDetail": "Lettura dello stato salvato dalla memoria del browser",
       "restoringDetail": "Ripristino della memoria e dello stato hardware dell'emulatore",
       "remoteSavingDetail": "Acquisizione dello stato sul server e salvataggio nel tuo profilo",
-      "remoteLoadingDetail": "Ripristino dello stato salvato sull'emulatore remoto"
+      "remoteLoadingDetail": "Ripristino dello stato salvato sull'emulatore remoto",
+      "cancelled": "Annullato"
     },
     "disc": {
       "buffering": "Streaming disco...",
@@ -891,7 +897,8 @@ export const translations = {
       "readingLocalDetail": "Opgeslagen status lezen uit browseropslag",
       "restoringDetail": "Emulatorgeheugen en hardwarestatus herstellen",
       "remoteSavingDetail": "Status vastleggen op de server en opslaan in je profiel",
-      "remoteLoadingDetail": "Opgeslagen status herstellen op de externe emulator"
+      "remoteLoadingDetail": "Opgeslagen status herstellen op de externe emulator",
+      "cancelled": "Geannuleerd"
     },
     "disc": {
       "buffering": "Disc streamen...",
@@ -1018,7 +1025,8 @@ export const translations = {
       "readingLocalDetail": "Odczytywanie zapisu stanu z pamięci przeglądarki",
       "restoringDetail": "Przywracanie pamięci i stanu sprzętu emulatora",
       "remoteSavingDetail": "Przechwytywanie stanu na serwerze i zapisywanie w profilu",
-      "remoteLoadingDetail": "Przywracanie zapisu stanu na zdalnym emulatorze"
+      "remoteLoadingDetail": "Przywracanie zapisu stanu na zdalnym emulatorze",
+      "cancelled": "Anulowano"
     },
     "disc": {
       "buffering": "Strumieniowanie płyty...",
@@ -1145,7 +1153,8 @@ export const translations = {
       "readingLocalDetail": "Чтение сохранения из хранилища браузера",
       "restoringDetail": "Восстановление памяти и состояния эмулятора",
       "remoteSavingDetail": "Создание снимка на сервере и сохранение в профиль",
-      "remoteLoadingDetail": "Восстановление сохранения на удалённом эмуляторе"
+      "remoteLoadingDetail": "Восстановление сохранения на удалённом эмуляторе",
+      "cancelled": "Отменено"
     },
     "disc": {
       "buffering": "Стриминг диска...",
@@ -1272,7 +1281,8 @@ export const translations = {
       "readingLocalDetail": "Kayıt durumu tarayıcı depolamasından okunuyor",
       "restoringDetail": "Öykünücü belleği ve donanım durumu geri yükleniyor",
       "remoteSavingDetail": "Durum sunucuda yakalanıyor ve profilinize kaydediliyor",
-      "remoteLoadingDetail": "Kayıt durumu uzak öykünücüde geri yükleniyor"
+      "remoteLoadingDetail": "Kayıt durumu uzak öykünücüde geri yükleniyor",
+      "cancelled": "İptal edildi"
     },
     "disc": {
       "buffering": "Disk akışı yapılıyor...",
@@ -1399,7 +1409,8 @@ export const translations = {
       "readingLocalDetail": "Đang đọc trạng thái lưu từ bộ nhớ trình duyệt",
       "restoringDetail": "Đang khôi phục bộ nhớ và trạng thái phần cứng trình giả lập",
       "remoteSavingDetail": "Đang chụp trạng thái trên máy chủ và lưu vào hồ sơ của bạn",
-      "remoteLoadingDetail": "Đang khôi phục trạng thái lưu trên trình giả lập từ xa"
+      "remoteLoadingDetail": "Đang khôi phục trạng thái lưu trên trình giả lập từ xa",
+      "cancelled": "Đã hủy"
     },
     "disc": {
       "buffering": "Đang truyền phát đĩa...",
@@ -1526,7 +1537,8 @@ export const translations = {
       "readingLocalDetail": "Læser gemt tilstand fra browserlager",
       "restoringDetail": "Gendanner emulatorens hukommelse og hardwaretilstand",
       "remoteSavingDetail": "Gemmer tilstand på serveren og knytter den til din profil",
-      "remoteLoadingDetail": "Gendanner gemt tilstand på fjerneremulatoren"
+      "remoteLoadingDetail": "Gendanner gemt tilstand på fjerneremulatoren",
+      "cancelled": "Annulleret"
     },
     "disc": {
       "buffering": "Streamer disk...",
@@ -1653,7 +1665,8 @@ export const translations = {
       "readingLocalDetail": "ブラウザストレージからステートデータを読み込み中",
       "restoringDetail": "エミュレーターのメモリとハードウェア状態を復元中",
       "remoteSavingDetail": "サーバー上でステートを記録しプロフィールに保存しています",
-      "remoteLoadingDetail": "リモートエミュレーターでステートを復元しています"
+      "remoteLoadingDetail": "リモートエミュレーターでステートを復元しています",
+      "cancelled": "キャンセルしました"
     },
     "disc": {
       "buffering": "ディスクをストリーミング中...",
@@ -1780,7 +1793,8 @@ export const translations = {
       "readingLocalDetail": "正在从浏览器存储读取即时存档",
       "restoringDetail": "正在恢复模拟器内存和硬件状态",
       "remoteSavingDetail": "正在服务器上捕获状态并保存到您的个人资料",
-      "remoteLoadingDetail": "正在远程模拟器上恢复即时存档"
+      "remoteLoadingDetail": "正在远程模拟器上恢复即时存档",
+      "cancelled": "已取消"
     },
     "disc": {
       "buffering": "正在流式读取光盘...",
@@ -1907,7 +1921,8 @@ export const translations = {
       "readingLocalDetail": "正在從瀏覽器儲存空間讀取即時存檔",
       "restoringDetail": "正在還原模擬器記憶體與硬體狀態",
       "remoteSavingDetail": "正在伺服器上擷取狀態並儲存至您的個人資料",
-      "remoteLoadingDetail": "正在遠端模擬器上還原即時存檔"
+      "remoteLoadingDetail": "正在遠端模擬器上還原即時存檔",
+      "cancelled": "已取消"
     },
     "disc": {
       "buffering": "正在串流光碟...",
@@ -2034,7 +2049,8 @@ export const translations = {
       "readingLocalDetail": "브라우저 저장소에서 저장 상태를 읽는 중",
       "restoringDetail": "에뮬레이터 메모리와 하드웨어 상태를 복원하는 중",
       "remoteSavingDetail": "서버에서 상태를 캡처하여 프로필에 저장하는 중",
-      "remoteLoadingDetail": "원격 에뮬레이터에서 저장 상태를 복원하는 중"
+      "remoteLoadingDetail": "원격 에뮬레이터에서 저장 상태를 복원하는 중",
+      "cancelled": "취소됨"
     },
     "disc": {
       "buffering": "디스크 스트리밍 중...",
