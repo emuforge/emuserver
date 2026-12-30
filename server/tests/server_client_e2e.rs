@@ -282,3 +282,58 @@ fn a_certificate_of_its_own_is_asked_about_and_then_trusted() {
     let paired = pair(&text).expect("it was accepted");
     sync(&tmp.0, &paired).expect("the library");
 }
+
+#[test]
+fn native_client_webtransport_smoke_test_against_live_emuserver() {
+    let tmp = TempDir::new("emuserver-wt-e2e");
+    let data_dir = tmp.0.join("data");
+    let roms_dir = tmp.0.join("roms");
+    let cores_dir = tmp.0.join("cores");
+    let web_dir = tmp.0.join("web");
+    fs::create_dir_all(&roms_dir).unwrap();
+    fs::create_dir_all(&cores_dir).unwrap();
+    fs::create_dir_all(&web_dir).unwrap();
+    fs::write(web_dir.join("index.html"), "<!doctype html>").unwrap();
+
+    let port = common::free_port();
+    let base_url = format!("http://127.0.0.1:{port}");
+    let child = Command::new(env!("CARGO_BIN_EXE_emuserver"))
+        .env("EMUSERVER_BIND", format!("127.0.0.1:{port}"))
+        .env("EMUSERVER_WEBTRANSPORT", "true")
+        .env("EMUSERVER_CORE_DOWNLOADS", "off")
+        .env("EMUSERVER_DATA_DIR", &data_dir)
+        .env("EMUSERVER_ROMS_DIR", &roms_dir)
+        .env("EMUSERVER_CORES_DIR", &cores_dir)
+        .env("EMUSERVER_WEB_DIR", &web_dir)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn emuserver");
+    let _guard = ServerGuard(child);
+
+    let key_path = data_dir.join("root_key");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !key_path.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let root_key = fs::read_to_string(&key_path).expect("read root_key").trim().to_owned();
+    let client = ServerClient::new(&base_url, &root_key);
+    wait_for_server(&client);
+
+    let (_streaming, _cores, webtransport) =
+        client.stream_capabilities().expect("stream_capabilities");
+    assert!(webtransport, "EMUSERVER_WEBTRANSPORT=true should advertise webtransport");
+
+    frontend::core_settings::set_stream_webtransport_available(false);
+    frontend::stream_play::probe_server_async(frontend::stream_play::Address::of(&client));
+    let probe_deadline = Instant::now() + Duration::from_secs(5);
+    while !frontend::core_settings::stream_webtransport_available()
+        && Instant::now() < probe_deadline
+    {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        frontend::core_settings::stream_webtransport_available(),
+        "native background UDP smoke test should succeed against live emuserver"
+    );
+}
