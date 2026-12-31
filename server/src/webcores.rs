@@ -187,8 +187,9 @@ impl WebCores {
             }
         }
         let known: Known = Arc::new(RwLock::new(all));
-        let coming: Coming =
-            Arc::new(RwLock::new(own_cores(own).into_iter().map(|(id, ..)| id).collect()));
+        let coming: Coming = Arc::new(RwLock::new(
+            own_cores(own).into_iter().map(|(id, ..)| id).collect(),
+        ));
         let (jobs, todo) = channel();
         let channels = Arc::new(RwLock::new(channels));
         let keeper = Keeper {
@@ -240,23 +241,42 @@ impl WebCores {
     /// The emulators that have no core yet, and whose first one is on its way.
     pub fn coming(&self) -> Vec<String> {
         let coming = self.coming.read().unwrap_or_else(PoisonError::into_inner);
-        coming.iter().filter(|id| !self.read().contains_key(*id)).cloned().collect()
+        coming
+            .iter()
+            .filter(|id| !self.read().contains_key(*id))
+            .cloned()
+            .collect()
     }
 
     /// The library has games that these emulators play.
     pub fn want(&self, ids: BTreeSet<String>) {
         if self.online {
             let mut coming = self.coming.write().unwrap_or_else(PoisonError::into_inner);
-            coming.extend(ids.iter().cloned());
+            coming.extend(
+                ids.iter()
+                    .filter(|id| frontend::cores::plays_in_browsers(id))
+                    .cloned(),
+            );
         }
         let _ = self.jobs.send(Job::Want(ids));
     }
 
     /// Takes an emulator's core from this channel from now on, or the admin's own one.
+    #[cfg(test)]
     pub fn take_from(&self, id: &str, channel: Option<Channel>) {
-        let usual = channel.unwrap_or_default() == Channel::Stable;
-        let usual = usual && (channel.is_none() || !self.own().contains(id));
-        let mut channels = self.channels.write().unwrap_or_else(PoisonError::into_inner);
+        self.set_channel(id, channel, self.own().contains(id));
+    }
+
+    /// Updates the channel preference for `id`, taking into account whether *any* own build
+    /// (browser `.wasm` or native `.so`) exists on disk so explicitly selecting `Stable` overrides
+    /// an own native core too.
+    pub fn set_channel(&self, id: &str, channel: Option<Channel>, has_any_own: bool) {
+        let usual =
+            channel.unwrap_or_default() == Channel::Stable && (channel.is_none() || !has_any_own);
+        let mut channels = self
+            .channels
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         match channel {
             Some(channel) if !usual => channels.insert(id.into(), channel),
             _ => channels.remove(id),
@@ -265,9 +285,18 @@ impl WebCores {
         let _ = self.jobs.send(Job::Channel);
     }
 
+    /// Shared handle to the server's per-emulator channel map (used by native streaming and
+    /// `CoreUpdater` so browser and native cores always agree).
+    pub fn channels_handle(&self) -> Arc<RwLock<Channels>> {
+        Arc::clone(&self.channels)
+    }
+
     /// The emulators that there is an own core of.
     pub fn own(&self) -> BTreeSet<String> {
-        own_cores(&self.own).into_iter().map(|(id, ..)| id).collect()
+        own_cores(&self.own)
+            .into_iter()
+            .map(|(id, ..)| id)
+            .collect()
     }
 
     /// The channels that are chosen.
@@ -352,21 +381,40 @@ fn own_cores(folder: &Path) -> Vec<(String, String, PathBuf, Option<PathBuf>)> {
     let mut all: Vec<_> = entries
         .filter_map(|entry| {
             let path = entry.path();
-            let id = path.file_name()?.to_str()?.strip_suffix(".wasm")?.to_owned();
-            let meta = std::fs::metadata(&path).ok().filter(|meta| meta.is_file())?;
-            let at = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+            let id = path
+                .file_name()?
+                .to_str()?
+                .strip_suffix(".wasm")?
+                .to_owned();
+            let meta = std::fs::metadata(&path)
+                .ok()
+                .filter(|meta| meta.is_file())?;
+            let at = meta
+                .modified()
+                .ok()?
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?;
             let gpu_path = folder.join(format!("{id}-gpu.mjs"));
             let (gpu_stamp, gpu) = match std::fs::metadata(&gpu_path)
                 .ok()
                 .filter(|m| m.is_file())
                 .and_then(|m| {
-                    let gat = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+                    let gat = m
+                        .modified()
+                        .ok()?
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .ok()?;
                     Some((m.len(), gat.as_millis()))
                 }) {
                 Some((glen, gat)) => (format!(":gpu:{glen}:{gat}"), Some(gpu_path)),
                 None => (String::new(), None),
             };
-            Some((id, format!("own:{}:{}{gpu_stamp}", meta.len(), at.as_millis()), path, gpu))
+            Some((
+                id,
+                format!("own:{}:{}{gpu_stamp}", meta.len(), at.as_millis()),
+                path,
+                gpu,
+            ))
         })
         .collect();
     all.sort_by(|a, b| a.0.cmp(&b.0));
@@ -379,7 +427,10 @@ fn own_used(
     channels: &RwLock<Channels>,
 ) -> Vec<(String, String, PathBuf, Option<PathBuf>)> {
     let channels = channels.read().unwrap_or_else(PoisonError::into_inner);
-    own_cores(folder).into_iter().filter(|(id, ..)| !channels.contains_key(id)).collect()
+    own_cores(folder)
+        .into_iter()
+        .filter(|(id, ..)| !channels.contains_key(id))
+        .collect()
 }
 
 struct Keeper {
@@ -446,8 +497,11 @@ impl Keeper {
                     }
                 };
                 if !check_replies.is_empty() {
-                    let browser_cores =
-                        self.known.read().unwrap_or_else(PoisonError::into_inner).len();
+                    let browser_cores = self
+                        .known
+                        .read()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .len();
                     let summary = CheckSummary {
                         online: true,
                         browser_cores,
@@ -459,7 +513,11 @@ impl Keeper {
                     }
                 }
             } else if !check_replies.is_empty() {
-                let browser_cores = self.known.read().unwrap_or_else(PoisonError::into_inner).len();
+                let browser_cores = self
+                    .known
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .len();
                 let summary = CheckSummary {
                     online: self.online,
                     browser_cores,
@@ -471,8 +529,10 @@ impl Keeper {
                 }
             }
             // What was asked for meanwhile is in the next round.
-            let own: BTreeSet<String> =
-                own_cores(&self.own).into_iter().map(|(id, ..)| id).collect();
+            let own: BTreeSet<String> = own_cores(&self.own)
+                .into_iter()
+                .map(|(id, ..)| id)
+                .collect();
             let some = {
                 let mut coming = self.coming.write().unwrap_or_else(PoisonError::into_inner);
                 let before = coming.len();
@@ -533,7 +593,11 @@ impl Keeper {
         updated.extend(gpu_cleared);
 
         // 2. Pick up any valid cached `web-cores/*.json` added on disk while running.
-        for entry in std::fs::read_dir(&self.kept).into_iter().flatten().flatten() {
+        for entry in std::fs::read_dir(&self.kept)
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
             let path = entry.path();
             if path.extension().is_some_and(|end| end == "json")
                 && let Ok(text) = std::fs::read(&path)
@@ -576,7 +640,9 @@ impl Keeper {
                         .map(|p| std::fs::read(p).map_err(|e| e.to_string()))
                         .transpose()?;
                     let known = self.known.read().unwrap_or_else(PoisonError::into_inner);
-                    let tags = known.get(&id).map(|c| (c.stable.clone(), c.nightly.clone()));
+                    let tags = known
+                        .get(&id)
+                        .map(|c| (c.stable.clone(), c.nightly.clone()));
                     drop(known);
                     let (stable, nightly) = tags.unwrap_or_default();
                     let tags = (stable.as_deref(), nightly.as_deref());
@@ -602,7 +668,11 @@ impl Keeper {
         removed.dedup();
 
         let summary = DiskRefreshSummary {
-            browser_cores: self.known.read().unwrap_or_else(PoisonError::into_inner).len(),
+            browser_cores: self
+                .known
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len(),
             own_cores: own_cores(&self.own).len(),
             added,
             updated,
@@ -619,7 +689,9 @@ impl Keeper {
         wanted: &BTreeSet<String>,
         changed: &dyn Fn(),
     ) -> Result<Vec<String>, (Vec<String>, String)> {
-        let own = own_used(&self.own, &self.channels).into_iter().map(|(id, ..)| id);
+        let own = own_used(&self.own, &self.channels)
+            .into_iter()
+            .map(|(id, ..)| id);
         let own: BTreeSet<String> = own.collect();
         if wanted.is_empty() {
             return Ok(Vec::new());
@@ -650,18 +722,19 @@ impl Keeper {
                 }
                 continue;
             }
-            let kept = download_asset(asset)
-                .and_then(|zip| unzip(&zip))
-                .and_then(|(wasm, gpu_mjs)| {
-                    self.keep(
-                        &emulator.id,
-                        (channel.as_str(), tag),
-                        tags,
-                        &from,
-                        &wasm,
-                        gpu_mjs.as_deref(),
-                    )
-                });
+            let kept =
+                download_asset(asset)
+                    .and_then(|zip| unzip(&zip))
+                    .and_then(|(wasm, gpu_mjs)| {
+                        self.keep(
+                            &emulator.id,
+                            (channel.as_str(), tag),
+                            tags,
+                            &from,
+                            &wasm,
+                            gpu_mjs.as_deref(),
+                        )
+                    });
             match kept {
                 Ok(()) => {
                     let channel = channel.as_str();
@@ -863,7 +936,10 @@ fn tag_of(release: Option<&ManifestRelease>) -> Option<&str> {
 
 fn unzip(zip: &[u8]) -> Result<(Vec<u8>, Option<Vec<u8>>), String> {
     let zip = forge_zip::Archive::open(zip)?;
-    let core = zip.entries().iter().position(|entry| entry.name().ends_with(".wasm"));
+    let core = zip
+        .entries()
+        .iter()
+        .position(|entry| entry.name().ends_with(".wasm"));
     let wasm = zip.read_entry(core.ok_or("there is no core in it")?, LARGEST)?;
     let gpu = zip.entries().iter().position(|entry| {
         let base = entry.name().rsplit('/').next().unwrap_or(entry.name());
@@ -876,7 +952,9 @@ fn unzip(zip: &[u8]) -> Result<(Vec<u8>, Option<Vec<u8>>), String> {
 /// Unpacks a core for a client that cannot.
 pub fn unpack(packed: &[u8]) -> std::io::Result<Vec<u8>> {
     let mut wasm = Vec::new();
-    GzDecoder::new(packed).take(LARGEST).read_to_end(&mut wasm)?;
+    GzDecoder::new(packed)
+        .take(LARGEST)
+        .read_to_end(&mut wasm)?;
     Ok(wasm)
 }
 
@@ -887,7 +965,9 @@ fn without_names(wasm: &[u8]) -> Vec<u8> {
     while at < wasm.len() {
         let start = at;
         let custom = wasm[at] == 0;
-        let Some((size, from)) = number(wasm, at + 1) else { return wasm.to_vec() };
+        let Some((size, from)) = number(wasm, at + 1) else {
+            return wasm.to_vec();
+        };
         let Some(end) = from.checked_add(size).filter(|end| *end <= wasm.len()) else {
             return wasm.to_vec();
         };
@@ -934,8 +1014,12 @@ mod tests {
     #[test]
     fn what_a_debugger_reads_is_left_out_and_nothing_else() {
         let kept: [(u8, &[u8]); 2] = [(1, b"types"), (0, b"\x05other!")];
-        let with: [(u8, &[u8]); 4] =
-            [(1, b"types"), (0, b"\x0b.debug_info12345"), (0, b"\x05other!"), (0, b"\x04namexyz")];
+        let with: [(u8, &[u8]); 4] = [
+            (1, b"types"),
+            (0, b"\x0b.debug_info12345"),
+            (0, b"\x05other!"),
+            (0, b"\x04namexyz"),
+        ];
         assert_eq!(without_names(&module(&with)), module(&kept));
         // What is not as it should be stays as it is.
         let broken = [module(&kept), vec![3, 200]].concat();
@@ -955,20 +1039,28 @@ mod tests {
         });
         let wait = |done: &dyn Fn() -> bool| {
             while !done() {
-                told.recv_timeout(Duration::from_secs(10)).expect("a change");
+                told.recv_timeout(Duration::from_secs(10))
+                    .expect("a change");
             }
         };
         // One that cannot be used is not waited for either.
         wait(&|| cores.coming().is_empty());
         let list = cores.list();
-        assert_eq!(list.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["a"]);
+        assert_eq!(
+            list.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            ["a"]
+        );
         let (first, file) = cores.get("a").expect("it");
         let packed = std::fs::read(&file).expect("its file");
         assert_eq!(unpack(&packed).expect("unpacked"), module(&[(1, b"one")]));
 
         std::fs::write(own.join("a.wasm"), module(&[(1, b"another")])).expect("a core");
         cores.list();
-        wait(&|| cores.get("a").is_some_and(|(core, _)| core.version != first.version));
+        wait(&|| {
+            cores
+                .get("a")
+                .is_some_and(|(core, _)| core.version != first.version)
+        });
         let (second, _) = cores.get("a").expect("it");
         assert_ne!(first.version, second.version);
         assert!(!file.exists(), "the one before is gone");
@@ -1096,7 +1188,11 @@ mod tests {
         cores.check();
         wait(&|| is(&cores, "own", "", "9.9.9"));
         let (own, _) = cores.get("nesemu").expect("a core");
-        assert_eq!(own.stable.as_deref(), Some("0.1.0"), "there is a release too");
+        assert_eq!(
+            own.stable.as_deref(),
+            Some("0.1.0"),
+            "there is a release too"
+        );
         cores.take_from("nesemu", Some(Channel::Stable));
         wait(&|| is(&cores, "stable", "0.1.0", "0.1.0"));
         cores.take_from("nesemu", None);
@@ -1112,7 +1208,8 @@ mod tests {
         z.start_file("emuforge-gpu.mjs", how).expect("shared");
         z.write_all(b"// shared").expect("write shared");
         z.start_file("dcemu-gpu.mjs", how).expect("gpu");
-        z.write_all(b"export const FORMAT = 'PVR2';").expect("write gpu");
+        z.write_all(b"export const FORMAT = 'PVR2';")
+            .expect("write gpu");
         let archive = z.finish().expect("zip").into_inner();
 
         let (wasm, gpu) = unzip(&archive).expect("unzip");
@@ -1136,7 +1233,8 @@ mod tests {
             },
         );
         while cores.get("dcemu").is_none() {
-            told.recv_timeout(Duration::from_secs(5)).expect("own core loaded");
+            told.recv_timeout(Duration::from_secs(5))
+                .expect("own core loaded");
         }
         let (meta, _) = cores.get("dcemu").expect("dcemu meta");
         assert!(meta.requires_gpu);
@@ -1144,7 +1242,10 @@ mod tests {
         let (ver, path) = cores.get_gpu_script("dcemu").expect("gpu script");
         assert_eq!(Some(ver), meta.gpu_script);
         let packed = std::fs::read(&path).expect("read packed gpu");
-        assert_eq!(unpack(&packed).expect("unpack"), b"export const FORMAT = 'PVR2';");
+        assert_eq!(
+            unpack(&packed).expect("unpack"),
+            b"export const FORMAT = 'PVR2';"
+        );
     }
 
     #[tokio::test]
@@ -1173,7 +1274,10 @@ mod tests {
         std::fs::remove_file(&b_file).expect("remove packed b");
 
         let after = cores.refresh_from_disk().await;
-        assert!(after.removed.contains(&"a".to_owned()), "removed a: {after:?}");
+        assert!(
+            after.removed.contains(&"a".to_owned()),
+            "removed a: {after:?}"
+        );
         assert!(cores.get("a").is_none(), "deleted own core must be gone");
         // `b` is still in own-cores, so its missing packed cache is rebuilt cleanly from own-cores.
         assert!(cores.get("b").is_some(), "own core b should be re-packed");

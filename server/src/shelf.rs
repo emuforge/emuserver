@@ -35,15 +35,27 @@ pub struct List {
 
 impl List {
     fn of(library: &Library) -> Self {
-        let games: Vec<(String, Entry)> =
-            library.games.iter().map(|entry| (file_id(&entry.path), entry.clone())).collect();
-        let by_file = games.iter().enumerate().map(|(at, (id, _))| (id.clone(), at)).collect();
+        let games: Vec<(String, Entry)> = library
+            .games
+            .iter()
+            .map(|entry| (file_id(&entry.path), entry.clone()))
+            .collect();
+        let by_file = games
+            .iter()
+            .enumerate()
+            .map(|(at, (id, _))| (id.clone(), at))
+            .collect();
         let by_game = games
             .iter()
             .enumerate()
             .filter_map(|(at, (_, e))| Some(((e.system, e.identity.as_ref()?.id.clone()), at)))
             .collect();
-        Self { games, working: library.working, by_file, by_game }
+        Self {
+            games,
+            working: library.working,
+            by_file,
+            by_game,
+        }
     }
 
     /// The game whose file has this id.
@@ -54,7 +66,10 @@ impl List {
     /// The emulators that play its games.
     pub fn emulators(&self) -> BTreeSet<String> {
         let systems: BTreeSet<usize> = self.games.iter().map(|(_, game)| game.system).collect();
-        systems.into_iter().filter_map(|at| SYSTEMS[at].emulator_id().map(str::to_owned)).collect()
+        systems
+            .into_iter()
+            .filter_map(|at| SYSTEMS[at].emulator_id().map(str::to_owned))
+            .collect()
     }
 
     /// The games that a front end means, as the metadata worker is asked about them. Only what
@@ -75,10 +90,23 @@ impl List {
 /// its file is moved or renamed. A file that nothing is known of has only its place, and so has one
 /// that only its name speaks for: another version or a hack can have the same name.
 pub fn save_key(id: &str, entry: &Entry) -> String {
-    let known = entry.identity.as_ref().filter(|_| entry.id_kind != IdKind::Name);
+    let known = entry
+        .identity
+        .as_ref()
+        .filter(|_| entry.id_kind != IdKind::Name);
     let game = known.map_or_else(|| format!("file-{id}"), |i| i.id.clone());
-    let safe = |c: char| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c } else { '_' };
-    format!("{}-{}", SYSTEMS[entry.system].folder, game.chars().map(safe).collect::<String>())
+    let safe = |c: char| {
+        if c.is_ascii_alphanumeric() || "-_.".contains(c) {
+            c
+        } else {
+            '_'
+        }
+    };
+    format!(
+        "{}-{}",
+        SYSTEMS[entry.system].folder,
+        game.chars().map(safe).collect::<String>()
+    )
 }
 
 /// What a person's memory card of a system is kept by: it goes from game to game.
@@ -118,7 +146,8 @@ impl Shelf {
     pub fn open(
         file: &Path,
         roots: Vec<PathBuf>,
-        cores: Option<CoreUpdater>,
+        cores: Option<Arc<CoreUpdater>>,
+        channels: Arc<RwLock<std::collections::BTreeMap<String, frontend::cores::Channel>>>,
         all_native: bool,
         changed: impl Fn(&List) + Send + 'static,
     ) -> Result<Self, String> {
@@ -129,7 +158,16 @@ impl Shelf {
         std::thread::Builder::new()
             .name("shelf".into())
             .spawn(move || {
-                run(library, &todo, &wake, &to_list, cores.as_ref(), all_native, &changed)
+                run(
+                    library,
+                    &todo,
+                    &wake,
+                    &to_list,
+                    cores.as_deref(),
+                    &channels,
+                    all_native,
+                    &changed,
+                )
             })
             .map_err(|e| e.to_string())?;
         let shelf = Self { list, jobs };
@@ -139,13 +177,18 @@ impl Shelf {
 
     /// The games, as they were last listed.
     pub fn list(&self) -> Arc<List> {
-        self.list.read().unwrap_or_else(PoisonError::into_inner).clone()
+        self.list
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Lists the folders again, and says how many games there are.
     pub async fn scan(&self, roots: Vec<PathBuf>) -> Result<usize, String> {
         let (done, told) = oneshot::channel();
-        self.jobs.send(Job::Scan(roots, Some(done))).map_err(|e| e.to_string())?;
+        self.jobs
+            .send(Job::Scan(roots, Some(done)))
+            .map_err(|e| e.to_string())?;
         told.await.map_err(|e| e.to_string())?
     }
 
@@ -177,7 +220,10 @@ fn folders(roots: &[PathBuf]) -> Vec<(usize, PathBuf)> {
 
 /// Whether games are known by their names only, which their contents have to confirm.
 fn unconfirmed(library: &Library) -> bool {
-    library.games.iter().any(|game| game.id_kind == IdKind::Name && game.failed.is_none())
+    library
+        .games
+        .iter()
+        .any(|game| game.id_kind == IdKind::Name && game.failed.is_none())
 }
 
 /// Lists the folders again. Games that their names tell are listed as such at once, and their
@@ -208,12 +254,25 @@ fn needed(library: &Library, all_native: bool) -> Vec<String> {
     all
 }
 
+fn channel_overrides(
+    channels: &RwLock<std::collections::BTreeMap<String, frontend::cores::Channel>>,
+) -> HashMap<String, frontend::cores::Channel> {
+    channels
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .map(|(k, &v)| (k.clone(), v))
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run(
     mut library: Library,
     jobs: &Receiver<Job>,
     wake: &Sender<Job>,
     list: &RwLock<Arc<List>>,
     cores: Option<&CoreUpdater>,
+    channels: &RwLock<std::collections::BTreeMap<String, frontend::cores::Channel>>,
     all_native: bool,
     changed: &dyn Fn(&List),
 ) {
@@ -251,7 +310,7 @@ fn run(
                 if let Some(cores) = cores {
                     let needed = needed(&library, all_native);
                     if !needed.is_empty() {
-                        cores.sync_async(needed, HashMap::new());
+                        cores.sync_async(needed, channel_overrides(channels));
                     }
                 }
                 done = tell.map(|tell| (tell, result.map(|()| library.games.len())));
@@ -276,7 +335,7 @@ fn run(
             Some(Job::CheckCores) => {
                 if let Some(cores) = cores {
                     let needed = needed(&library, all_native);
-                    cores.sync_async(needed, HashMap::new());
+                    cores.sync_async(needed, channel_overrides(channels));
                 }
                 continue;
             }
@@ -315,27 +374,51 @@ mod tests {
         panic!("the games were not identified");
     }
 
+    fn no_channels() -> Arc<RwLock<std::collections::BTreeMap<String, frontend::cores::Channel>>> {
+        Arc::new(RwLock::new(std::collections::BTreeMap::new()))
+    }
+
     #[tokio::test]
     async fn saves_stay_with_a_game_whatever_its_file_is_called() {
         let home = tempfile::tempdir().expect("a folder");
         let root = home.path().join("library");
-        nes(&root.join("Nintendo - Nintendo Entertainment System (Headered)"), "One.nes", 1);
+        nes(
+            &root.join("Nintendo - Nintendo Entertainment System (Headered)"),
+            "One.nes",
+            1,
+        );
         nes(&root.join("nes"), "Another name.nes", 1);
         nes(&root.join("nes"), "Two.nes", 2);
         let file = home.path().join("library.sqlite");
-        let shelf =
-            Shelf::open(&file, vec![root.clone()], None, false, |_| {}).expect("a library");
+        let shelf = Shelf::open(
+            &file,
+            vec![root.clone()],
+            None,
+            no_channels(),
+            false,
+            |_| {},
+        )
+        .expect("a library");
         let list = known(&shelf, 3).await;
         let key = |name: &str| {
-            let (id, entry) =
-                list.games.iter().find(|(_, e)| e.path.ends_with(name)).expect("a game");
+            let (id, entry) = list
+                .games
+                .iter()
+                .find(|(_, e)| e.path.ends_with(name))
+                .expect("a game");
             save_key(id, entry)
         };
         assert_eq!(key("One.nes"), key("Another name.nes"));
         assert_ne!(key("One.nes"), key("Two.nes"));
         // The same files have the same ids after a restart.
-        let again = Shelf::open(&file, vec![root], None, false, |_| {}).expect("a library");
-        let ids = |list: &Arc<List>| list.games.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
+        let again =
+            Shelf::open(&file, vec![root], None, no_channels(), false, |_| {}).expect("a library");
+        let ids = |list: &Arc<List>| {
+            list.games
+                .iter()
+                .map(|(id, _)| id.clone())
+                .collect::<Vec<_>>()
+        };
         assert_eq!(ids(&known(&again, 3).await), ids(&list));
     }
 
@@ -352,7 +435,11 @@ mod tests {
                 && list.games.iter().all(|(_, e)| e.id_kind == IdKind::Hash)
             {
                 let name = |e: &Entry| e.path.file_name().unwrap().to_string_lossy().into_owned();
-                return list.games.iter().map(|(id, e)| (name(e), save_key(id, e))).collect();
+                return list
+                    .games
+                    .iter()
+                    .map(|(id, e)| (name(e), save_key(id, e)))
+                    .collect();
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -367,9 +454,13 @@ mod tests {
         snes(&root.join("snes"), "Super Mario World (USA).sfc", 1);
         snes(&root.join("snes/changed"), "Super Mario World.sfc", 2);
         let file = home.path().join("library.sqlite");
-        let shelf = Shelf::open(&file, vec![root], None, false, |_| {}).expect("a library");
+        let shelf =
+            Shelf::open(&file, vec![root], None, no_channels(), false, |_| {}).expect("a library");
         let keys = keys(&shelf, 2).await;
-        assert_ne!(keys["Super Mario World (USA).sfc"], keys["Super Mario World.sfc"]);
+        assert_ne!(
+            keys["Super Mario World (USA).sfc"],
+            keys["Super Mario World.sfc"]
+        );
     }
 
     #[tokio::test]
@@ -378,8 +469,15 @@ mod tests {
         let root = home.path().join("library");
         snes(&root.join("snes"), "my dump.sfc", 1);
         let file = home.path().join("library.sqlite");
-        let shelf =
-            Shelf::open(&file, vec![root.clone()], None, false, |_| {}).expect("a library");
+        let shelf = Shelf::open(
+            &file,
+            vec![root.clone()],
+            None,
+            no_channels(),
+            false,
+            |_| {},
+        )
+        .expect("a library");
         let before = keys(&shelf, 1).await["my dump.sfc"].clone();
         let known = "Super Mario World (USA).sfc";
         std::fs::rename(root.join("snes/my dump.sfc"), root.join("snes").join(known)).unwrap();
@@ -404,7 +502,8 @@ mod tests {
         nes(&root.join("fds"), "Disk.nes", 3);
         nes(&root, "One.nes", 1);
         let file = home.path().join("library.sqlite");
-        let shelf = Shelf::open(&file, Vec::new(), None, false, |_| {}).expect("a library");
+        let shelf =
+            Shelf::open(&file, Vec::new(), None, no_channels(), false, |_| {}).expect("a library");
         assert_eq!(shelf.scan(vec![root.clone()]).await, Ok(2));
         assert_eq!(shelf.scan(vec![root.clone(), root]).await, Ok(2));
         assert_eq!(shelf.scan(Vec::new()).await, Ok(0));
@@ -415,13 +514,23 @@ mod tests {
         let home = tempfile::tempdir().expect("a folder");
         nes(&home.path().join("nes"), "One.nes", 1);
         let file = home.path().join("library.sqlite");
-        let shelf = Shelf::open(&file, vec![home.path().into()], None, false, |_| {})
-            .expect("a library");
+        let shelf = Shelf::open(
+            &file,
+            vec![home.path().into()],
+            None,
+            no_channels(),
+            false,
+            |_| {},
+        )
+        .expect("a library");
         let list = known(&shelf, 1).await;
         let id = list.games[0].1.identity.clone().expect("what it is").id;
         let ask = |system: &str, ids: &[&str]| {
             let ids = ids.iter().map(|id| (*id).to_owned()).collect();
-            list.find(&GameRef { system: system.into(), ids })
+            list.find(&GameRef {
+                system: system.into(),
+                ids,
+            })
         };
         let found = ask("nes", &["unknown", &id]).expect("a game");
         assert_eq!(found.versions.len(), 1);
@@ -441,8 +550,13 @@ mod tests {
         std::fs::write(snes_dir.join("Game.sfc"), vec![0u8; 1024]).expect("snes rom");
         let file = home.path().join("library.sqlite");
         let mut library = Library::open(&file, &[]).expect("library");
-        library.rescan(&folders(&[home.path().into()])).expect("rescan");
+        library
+            .rescan(&folders(&[home.path().into()]))
+            .expect("rescan");
         assert!(needed(&library, false).is_empty());
-        assert_eq!(needed(&library, true), vec!["nesemu".to_owned(), "snesemu".to_owned()]);
+        assert_eq!(
+            needed(&library, true),
+            vec!["nesemu".to_owned(), "snesemu".to_owned()]
+        );
     }
 }

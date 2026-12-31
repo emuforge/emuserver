@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::extract::ws::{Message as AxumMsg, WebSocket};
@@ -341,6 +341,8 @@ struct StreamEntry {
 /// Thread-safe registry of active `emuserver-session` child processes.
 pub struct Streams {
     data_dir: PathBuf,
+    own_cores_dir: PathBuf,
+    channels: Arc<std::sync::RwLock<BTreeMap<String, frontend::cores::Channel>>>,
     run_dir: PathBuf,
     entries: Mutex<HashMap<String, StreamEntry>>,
     on_save: SaveCallback,
@@ -370,11 +372,26 @@ pub struct LaunchParams {
 }
 
 impl Streams {
+    #[allow(dead_code)]
     pub fn new(data_dir: PathBuf, on_save: SaveCallback, on_change: ChangeCallback) -> Arc<Self> {
+        let own_cores_dir = frontend::cores::own_cores_dir(&data_dir);
+        let channels = Arc::new(std::sync::RwLock::new(BTreeMap::new()));
+        Self::with_core_config(data_dir, own_cores_dir, channels, on_save, on_change)
+    }
+
+    pub fn with_core_config(
+        data_dir: PathBuf,
+        own_cores_dir: PathBuf,
+        channels: Arc<std::sync::RwLock<BTreeMap<String, frontend::cores::Channel>>>,
+        on_save: SaveCallback,
+        on_change: ChangeCallback,
+    ) -> Arc<Self> {
         let run_dir = data_dir.join("run");
         let _ = std::fs::create_dir_all(&run_dir);
         Arc::new(Self {
             data_dir,
+            own_cores_dir,
+            channels,
             run_dir,
             entries: Mutex::new(HashMap::new()),
             on_save,
@@ -448,9 +465,21 @@ impl Streams {
             "emuserver-session binary not found (set EMUSERVER_SESSION_BIN or build session/)"
                 .to_owned()
         })?;
-        let core_path = find_native_core(&self.data_dir, &params.emulator_id).ok_or_else(|| {
+        let channel_override = self
+            .channels
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&params.emulator_id)
+            .copied();
+        let core_path = find_native_core_with_config(
+            &self.data_dir,
+            &self.own_cores_dir,
+            &params.emulator_id,
+            channel_override,
+        )
+        .ok_or_else(|| {
             format!(
-                "no native forge-c core found for {} (install via hub or set EMUSERVER_NATIVE_CORES_DIR)",
+                "no native forge-c core found for {} (install via hub, place in own-cores/, or set EMUSERVER_NATIVE_CORES_DIR)",
                 params.emulator_id
             )
         })?;
@@ -911,8 +940,31 @@ pub fn find_session_bin() -> Option<PathBuf> {
     None
 }
 
-/// Locates a native `forge-c` shared library for `emulator_id`.
+/// Locates a native `forge-c` shared library for `emulator_id` using default `own-cores/` and
+/// no explicit channel override.
+#[allow(dead_code)]
 pub fn find_native_core(data_dir: &Path, emulator_id: &str) -> Option<PathBuf> {
+    let own = frontend::cores::own_cores_dir(data_dir);
+    find_native_core_with_config(data_dir, &own, emulator_id, None)
+}
+
+/// Canonical native core locator honoring `own-cores/` (and `--cores`), `EMUFORGE_CORES_DIR`,
+/// `EMUSERVER_NATIVE_CORES_DIR`, `<data_dir>/cores/<id>/installed.json` (`"library"`), and the
+/// active per-core channel override, with a local sibling dev-build fallback.
+pub fn find_native_core_with_config(
+    data_dir: &Path,
+    own_cores_dir: &Path,
+    emulator_id: &str,
+    channel_override: Option<frontend::cores::Channel>,
+) -> Option<PathBuf> {
+    let extra = [own_cores_dir.to_path_buf()];
+    if let Some(path) =
+        frontend::cores::active_native_library(data_dir, &extra, emulator_id, channel_override)
+    {
+        return Some(path);
+    }
+
+    // Convenient local sibling repo builds during development (`../<emu>/target/release/`).
     let ext = std::env::consts::DLL_EXTENSION;
     let exact_names = [
         format!("lib{emulator_id}_core.{ext}"),
@@ -920,40 +972,6 @@ pub fn find_native_core(data_dir: &Path, emulator_id: &str) -> Option<PathBuf> {
         format!("{emulator_id}_core.{ext}"),
         format!("{emulator_id}_libretro.{ext}"),
     ];
-
-    if let Ok(raw) = std::env::var("EMUSERVER_NATIVE_CORES_DIR") {
-        for dir in raw.split(':').map(str::trim).filter(|s| !s.is_empty()) {
-            let base = Path::new(dir);
-            for name in &exact_names {
-                let p = base.join(name);
-                if p.is_file() {
-                    return Some(p);
-                }
-            }
-            let sub = base.join(emulator_id);
-            if let Some(found) = first_so_in(&sub, ext) {
-                return Some(found);
-            }
-        }
-    }
-
-    // Standard `frontend::cores::CoreUpdater` install directory: `<data_dir>/cores/<emulator_id>/`.
-    let installed_dir = frontend::cores::cores_dir(data_dir).join(emulator_id);
-    let meta_path = installed_dir.join("installed.json");
-    if let Ok(text) = std::fs::read_to_string(&meta_path)
-        && let Ok(val) = serde_json::from_str::<Value>(&text)
-        && let Some(file) = val["file"].as_str()
-    {
-        let p = installed_dir.join(file);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    if let Some(found) = first_so_in(&installed_dir, ext) {
-        return Some(found);
-    }
-
-    // Convenient local sibling repo builds during development (`../<emu>/target/release/`).
     for prefix in ["..", "../.."] {
         let rel = PathBuf::from(prefix)
             .join(emulator_id)
@@ -970,71 +988,144 @@ pub fn find_native_core(data_dir: &Path, emulator_id: &str) -> Option<PathBuf> {
     None
 }
 
-fn first_so_in(dir: &Path, ext: &str) -> Option<PathBuf> {
-    let entries = std::fs::read_dir(dir).ok()?;
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if p.is_file()
-            && p.extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case(ext))
-        {
-            return Some(p);
-        }
-    }
-    None
-}
-
 /// Returns all emulator ids from the official catalog that currently have a native core on disk.
-pub fn list_available_native_cores(data_dir: &Path) -> Vec<String> {
+pub fn list_available_native_cores_with_config(
+    data_dir: &Path,
+    own_cores_dir: &Path,
+    channels: &BTreeMap<String, frontend::cores::Channel>,
+) -> Vec<String> {
     frontend::cores::CATALOG
         .iter()
-        .filter(|entry| find_native_core(data_dir, entry.emulator_id).is_some())
+        .filter(|entry| {
+            find_native_core_with_config(
+                data_dir,
+                own_cores_dir,
+                entry.emulator_id,
+                channels.get(entry.emulator_id).copied(),
+            )
+            .is_some()
+        })
         .map(|entry| entry.emulator_id.to_owned())
         .collect()
 }
 
 /// Probes and caches `emuforge_hello` JSON metadata for every available native core on disk.
 ///
-/// Used by `/api/streams/capabilities` so pre-launch Core Settings in the browser UI expose
-/// native-only cores (`n64emu`, `xbemu`, `ps2emu`, `dcemu`, `gcemu`, `nx2emu`) and native-only
-/// Vulkan settings on dual WASM+native cores (`ps1emu`).
-pub fn native_core_hellos(data_dir: &Path) -> BTreeMap<String, Value> {
-    type HelloCache = Mutex<HashMap<PathBuf, (u64, u128, Value)>>;
-    static CACHE: OnceLock<HelloCache> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+/// Uses [`frontend::cores::probe_path`] so replacing a `.so` file at the same path on Unix never
+/// returns a stale `dlopen` handle.
+pub fn native_core_hellos_with_config(
+    data_dir: &Path,
+    own_cores_dir: &Path,
+    channels: &BTreeMap<String, frontend::cores::Channel>,
+) -> BTreeMap<String, Value> {
     let mut out = BTreeMap::new();
     for entry in frontend::cores::CATALOG {
-        let Some(path) = find_native_core(data_dir, entry.emulator_id) else {
+        let Some(path) = find_native_core_with_config(
+            data_dir,
+            own_cores_dir,
+            entry.emulator_id,
+            channels.get(entry.emulator_id).copied(),
+        ) else {
             continue;
         };
-        let Ok(meta) = std::fs::metadata(&path) else {
-            continue;
-        };
-        let len = meta.len();
-        let mtime = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_millis());
-        if let Some((c_len, c_mtime, hello)) = cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&path)
-            && *c_len == len
-            && *c_mtime == mtime
-        {
-            out.insert(entry.emulator_id.to_owned(), hello.clone());
-            continue;
-        }
-        if let Ok(found) = forge_c::host::Found::probe(&path) {
-            cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(path, (len, mtime, found.hello.clone()));
-            out.insert(entry.emulator_id.to_owned(), found.hello);
+        if let Ok(found) = frontend::cores::probe_path(&path) {
+            out.insert(entry.emulator_id.to_owned(), found.hello.clone());
         }
     }
+    out
+}
+
+/// Builds complete browser-UI core descriptors for native cores (installed, own, updating, or
+/// errored) so native streaming cores expose the same version, channel switcher, own-build toggle,
+/// progress indicator, and error reporting as browser `.wasm` cores.
+pub fn native_core_info_with_config(
+    data_dir: &Path,
+    own_cores_dir: &Path,
+    channels: &BTreeMap<String, frontend::cores::Channel>,
+    updater: Option<&frontend::cores::CoreUpdater>,
+    allow: impl Fn(&str) -> bool,
+) -> BTreeMap<String, Value> {
+    let extra = [own_cores_dir.to_path_buf()];
+    let own_map = frontend::cores::own_native_cores(data_dir, &extra);
+    let snap = updater.map(frontend::cores::CoreUpdater::snapshot);
+    let mut out = BTreeMap::new();
+
+    for entry in frontend::cores::CATALOG {
+        let id = entry.emulator_id;
+        if !allow(id) {
+            continue;
+        }
+        let override_ch = channels.get(id).copied();
+        let has_own = own_map.contains_key(id);
+        let path = find_native_core_with_config(data_dir, own_cores_dir, id, override_ch);
+        let found = path
+            .as_deref()
+            .and_then(|p| frontend::cores::probe_path(p).ok());
+        let cs = snap.as_ref().and_then(|s| s.cores.get(id));
+        let installed_meta = frontend::cores::read_installed_meta(data_dir, id);
+        let updating = cs.is_some_and(|c| c.updating);
+        let error = cs.and_then(|c| c.error.clone());
+
+        if found.is_none() && !updating && error.is_none() && !has_own {
+            continue;
+        }
+
+        let active_is_own = has_own
+            && path
+                .as_deref()
+                .is_some_and(|p| own_map.get(id).is_some_and(|op| op == p));
+        let channel = if active_is_own {
+            crate::webcores::OWN
+        } else if let Some(meta) = &installed_meta {
+            meta.channel.as_str()
+        } else if found.is_some() {
+            override_ch.map_or("stable", frontend::cores::Channel::as_str)
+        } else {
+            ""
+        };
+        let wanted = match override_ch {
+            Some(ch) => ch.as_str(),
+            None if has_own => crate::webcores::OWN,
+            None => "stable",
+        };
+        let tag = if active_is_own {
+            String::new()
+        } else if let Some(meta) = &installed_meta {
+            meta.tag.clone()
+        } else {
+            String::new()
+        };
+        let stable = cs.and_then(|c| c.latest_stable.clone()).or_else(|| {
+            installed_meta
+                .as_ref()
+                .filter(|m| m.channel == frontend::cores::Channel::Stable)
+                .map(|m| m.tag.clone())
+        });
+        let nightly = cs.and_then(|c| c.latest_nightly.clone()).or_else(|| {
+            installed_meta
+                .as_ref()
+                .filter(|m| m.channel == frontend::cores::Channel::Nightly)
+                .map(|m| m.tag.clone())
+        });
+
+        out.insert(
+            id.to_owned(),
+            serde_json::json!({
+                "id": id,
+                "hello": found.map(|f| f.hello.clone()).unwrap_or(Value::Null),
+                "tag": tag,
+                "channel": channel,
+                "wanted": wanted,
+                "own": has_own,
+                "stable": stable,
+                "nightly": nightly,
+                "updating": updating,
+                "error": error,
+                "native_only": !frontend::cores::plays_in_browsers(id),
+            }),
+        );
+    }
+
     out
 }
 
@@ -1762,5 +1853,90 @@ mod tests {
         std::fs::write(dir.path().join("cards/port1.sav"), vec![0xBB; 64]).unwrap();
         tracker.persist(&on_save, true);
         assert!(saved.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn find_native_core_reads_installed_json_library_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path();
+        let own = data.join("own-cores");
+        let dir = frontend::cores::cores_dir(data).join("gcemu");
+        std::fs::create_dir_all(&dir).unwrap();
+        let ext = std::env::consts::DLL_EXTENSION;
+        let older = dir.join(format!("gcemu_nightly_0000000.{ext}"));
+        let active = dir.join(format!("gcemu_nightly_c4e5d76.{ext}"));
+        std::fs::write(&older, b"old").unwrap();
+        std::fs::write(&active, b"active").unwrap();
+        let meta = frontend::cores::InstalledMeta {
+            emulator: "gcemu".into(),
+            channel: frontend::cores::Channel::Nightly,
+            tag: "c4e5d76".into(),
+            date: "2026-12-30".into(),
+            sha256: None,
+            library: format!("gcemu_nightly_c4e5d76.{ext}"),
+        };
+        std::fs::write(
+            dir.join("installed.json"),
+            serde_json::to_string_pretty(&meta).unwrap(),
+        )
+        .unwrap();
+
+        let found = find_native_core_with_config(data, &own, "gcemu", None);
+        assert_eq!(found, Some(active));
+    }
+
+    #[test]
+    fn find_native_core_swaps_between_own_and_managed_and_falls_back_when_own_deleted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path();
+        let own = data.join("own-cores");
+        let managed_dir = frontend::cores::cores_dir(data).join("ps2emu");
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::create_dir_all(&managed_dir).unwrap();
+        let ext = std::env::consts::DLL_EXTENSION;
+        let own_path = own.join(format!("libps2emu_core.{ext}"));
+        let managed_path = managed_dir.join(format!("ps2emu_stable_0.2.0.{ext}"));
+        std::fs::write(&own_path, b"own").unwrap();
+        std::fs::write(&managed_path, b"managed").unwrap();
+        let meta = frontend::cores::InstalledMeta {
+            emulator: "ps2emu".into(),
+            channel: frontend::cores::Channel::Stable,
+            tag: "0.2.0".into(),
+            date: "2026-12-30".into(),
+            sha256: None,
+            library: format!("ps2emu_stable_0.2.0.{ext}"),
+        };
+        std::fs::write(
+            managed_dir.join("installed.json"),
+            serde_json::to_string_pretty(&meta).unwrap(),
+        )
+        .unwrap();
+
+        // Default (no override) prefers own build on disk.
+        assert_eq!(
+            find_native_core_with_config(data, &own, "ps2emu", None),
+            Some(own_path.clone())
+        );
+        // Explicit Stable/Nightly override prefers managed hub library.
+        assert_eq!(
+            find_native_core_with_config(
+                data,
+                &own,
+                "ps2emu",
+                Some(frontend::cores::Channel::Stable)
+            ),
+            Some(managed_path.clone())
+        );
+        // Switching back to Own activates own build again.
+        assert_eq!(
+            find_native_core_with_config(data, &own, "ps2emu", None),
+            Some(own_path.clone())
+        );
+        // Removing own build from disk seamlessly falls back to managed hub library.
+        std::fs::remove_file(&own_path).unwrap();
+        assert_eq!(
+            find_native_core_with_config(data, &own, "ps2emu", None),
+            Some(managed_path)
+        );
     }
 }

@@ -1116,12 +1116,39 @@ async function refreshLibrary() {
   wasmCoresById = new Map(playableReady.map((c) => [c.id, c]));
   const allowStream = latestServerInfo?.permissions?.allow_stream !== false;
   const nativeHellos = allowStream ? (streamCaps && streamCaps.native_core_hellos) || {} : {};
+  const nativeInfo = allowStream ? (streamCaps && streamCaps.native_core_info) || {} : {};
   const mergedReady = playableReady.map((c) => {
-    const nh = nativeHellos[c.id];
-    return nh ? { ...c, hello: mergeNativeHello(c.hello, nh) } : c;
+    const ni = nativeInfo[c.id];
+    const nh = (ni && ni.hello) || nativeHellos[c.id];
+    const next = nh ? { ...c, hello: mergeNativeHello(c.hello, nh) } : { ...c };
+    if (ni && typeof ni === "object") {
+      next.own = Boolean(next.own || ni.own);
+      next.stable = next.stable || ni.stable || null;
+      next.nightly = next.nightly || ni.nightly || null;
+      next.updating = Boolean(next.updating || ni.updating);
+    }
+    return next;
   });
   const cores = [...playableComing.map((id) => ({ id, coming: true })), ...mergedReady];
   coresById = new Map(cores.map((c) => [c.id, c]));
+  for (const [id, ni] of Object.entries(nativeInfo)) {
+    const existing = coresById.get(id);
+    if ((!existing || existing.coming) && ni && typeof ni === "object") {
+      coresById.set(id, {
+        id,
+        hello: ni.hello || null,
+        tag: ni.tag || "",
+        channel: ni.channel || "",
+        wanted: ni.wanted || "",
+        own: Boolean(ni.own),
+        stable: ni.stable || null,
+        nightly: ni.nightly || null,
+        updating: Boolean(ni.updating || (existing && existing.coming && !ni.hello)),
+        error: ni.error || null,
+        native_only: true,
+      });
+    }
+  }
   for (const [id, hello] of Object.entries(nativeHellos)) {
     if (!coresById.has(id) && hello && typeof hello === "object") {
       coresById.set(id, { id, hello, native_only: true });

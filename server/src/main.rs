@@ -20,6 +20,7 @@ mod web;
 mod webcores;
 mod wt;
 
+use std::collections::HashMap;
 use std::io::SeekFrom;
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
@@ -72,7 +73,9 @@ struct AppState {
     db: Arc<Mutex<Connection>>,
     root_key_hash: String,
     data_dir: PathBuf,
+    own_cores_dir: PathBuf,
     web_cores: Arc<webcores::WebCores>,
+    native_cores: Option<Arc<frontend::cores::CoreUpdater>>,
     pages: web::Pages,
     saves_dir: PathBuf,
     art_dir: PathBuf,
@@ -579,7 +582,8 @@ async fn api_cores(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
     Json(all.collect::<Vec<_>>()).into_response()
 }
 
-/// `PUT /api/cores/{id}/channel`: takes an emulator's core for browsers from another channel.
+/// `PUT /api/cores/{id}/channel`: switches an emulator's browser `.wasm` and/or native streaming
+/// `.so` core between `own`, `stable`, and `nightly`.
 async fn api_core_channel(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -589,46 +593,99 @@ async fn api_core_channel(
     if let Err(resp) = check_admin(&state, &headers) {
         return resp;
     }
-    let asked = asked["channel"].as_str().unwrap_or_default();
-    let channel = frontend::cores::Channel::parse(asked);
-    let known = channel.is_some() || asked == webcores::OWN && state.web_cores.own().contains(&id);
-    if !known || state.web_cores.get(&id).is_none() {
+    let in_catalog =
+        frontend::cores::by_emulator(&id).is_some() || state.web_cores.get(&id).is_some();
+    if !in_catalog {
         return (StatusCode::BAD_REQUEST, "no such core or channel").into_response();
     }
-    if !state.web_cores.online() {
+    let has_own_web = state.web_cores.own().contains(&id);
+    let own_dirs = [state.own_cores_dir.clone()];
+    let has_own_native =
+        frontend::cores::own_native_cores(&state.data_dir, &own_dirs).contains_key(&id);
+    let has_any_own = has_own_web || has_own_native;
+
+    let asked = asked["channel"].as_str().unwrap_or_default();
+    let channel = frontend::cores::Channel::parse(asked);
+    let known = channel.is_some() || (asked == webcores::OWN && has_any_own);
+    if !known {
+        return (StatusCode::BAD_REQUEST, "no such core or channel").into_response();
+    }
+    if channel.is_some() && !state.web_cores.online() {
         return (StatusCode::CONFLICT, "this server does not download cores").into_response();
     }
-    state.web_cores.take_from(&id, channel);
-    let channels = serde_json::to_string(&state.web_cores.channels()).unwrap_or_default();
+
+    state.web_cores.set_channel(&id, channel, has_any_own);
+    let channels_bt = state.web_cores.channels();
+    let channels_map: HashMap<String, frontend::cores::Channel> =
+        channels_bt.iter().map(|(k, &v)| (k.clone(), v)).collect();
+    let channels_json = serde_json::to_string(&channels_bt).unwrap_or_default();
     let kept = state.db().execute(
         "INSERT INTO kv (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2",
-        rusqlite::params![CORE_CHANNELS, channels],
+        rusqlite::params![CORE_CHANNELS, channels_json],
     );
-    match kept {
-        Ok(_) => Json(serde_json::json!({ "ok": true })).into_response(),
-        Err(e) => failed(e.to_string()),
+    if let Err(e) = kept {
+        return failed(e.to_string());
     }
+
+    // Apply immediately to native cores too (instant swap for Own / already-on-disk, background
+    // download when switching to a hub channel).
+    if let Some(updater) = &state.native_cores {
+        let updater = Arc::clone(updater);
+        let emu_id = id.clone();
+        let map = channels_map.clone();
+        let _ = tokio::task::spawn_blocking(move || match channel {
+            None => {
+                let _ = updater.set_channels(map);
+            }
+            Some(ch) => {
+                let _ = updater.set_channels(map);
+                updater.switch_channel_or_own_async(emu_id, Some(ch));
+            }
+        })
+        .await;
+    } else {
+        let data_dir = state.data_dir.clone();
+        let own_dir = state.own_cores_dir.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            frontend::cores::reload_from_disk_with_channels(&data_dir, &[own_dir], &channels_map)
+        })
+        .await;
+    }
+    state.live.library_changed();
+    Json(serde_json::json!({ "ok": true })).into_response()
 }
 
 /// `POST /api/cores/refresh`: reconciles browser (`own-cores/`, `web-cores/`) and native
-/// (`cores/`) cores against disk without contacting the release hub.
+/// (`cores/`, `own-cores/`) cores against disk without contacting the release hub.
 async fn api_cores_refresh(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if let Err(resp) = check_admin(&state, &headers) {
         return resp;
     }
     let web = state.web_cores.refresh_from_disk().await;
-    let data_dir = state.data_dir.clone();
-    let native_scan =
-        tokio::task::spawn_blocking(move || frontend::cores::reload_from_disk(&data_dir))
+    let channels_bt = state.web_cores.channels();
+    let channels_map: HashMap<String, frontend::cores::Channel> =
+        channels_bt.iter().map(|(k, &v)| (k.clone(), v)).collect();
+    let native_scan = if let Some(updater) = &state.native_cores {
+        let updater = Arc::clone(updater);
+        tokio::task::spawn_blocking(move || updater.set_channels(channels_map))
             .await
-            .unwrap_or_default();
-    let native_cores = streams::list_available_native_cores(&state.data_dir);
-    let mut ready_ids: std::collections::BTreeSet<String> = state
-        .web_cores
-        .list()
-        .into_iter()
-        .map(|c| c.id)
-        .collect();
+            .unwrap_or_default()
+    } else {
+        let data_dir = state.data_dir.clone();
+        let own_dir = state.own_cores_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            frontend::cores::reload_from_disk_with_channels(&data_dir, &[own_dir], &channels_map)
+        })
+        .await
+        .unwrap_or_default()
+    };
+    let native_cores = streams::list_available_native_cores_with_config(
+        &state.data_dir,
+        &state.own_cores_dir,
+        &channels_bt,
+    );
+    let mut ready_ids: std::collections::BTreeSet<String> =
+        state.web_cores.list().into_iter().map(|c| c.id).collect();
     ready_ids.extend(native_cores.iter().cloned());
 
     let merge = |a: &[String], b: &[String]| -> Vec<String> {
@@ -665,13 +722,14 @@ async fn api_cores_check(State(state): State<Arc<AppState>>, headers: HeaderMap)
     }
     state.shelf.check_cores();
     let check = state.web_cores.check_now().await;
-    let native_cores = streams::list_available_native_cores(&state.data_dir);
-    let mut ready_ids: std::collections::BTreeSet<String> = state
-        .web_cores
-        .list()
-        .into_iter()
-        .map(|c| c.id)
-        .collect();
+    let channels_bt = state.web_cores.channels();
+    let native_cores = streams::list_available_native_cores_with_config(
+        &state.data_dir,
+        &state.own_cores_dir,
+        &channels_bt,
+    );
+    let mut ready_ids: std::collections::BTreeSet<String> =
+        state.web_cores.list().into_iter().map(|c| c.id).collect();
     ready_ids.extend(native_cores.iter().cloned());
     Json(serde_json::json!({
         "ok": true,
@@ -3298,15 +3356,21 @@ async fn api_stream_capabilities(
             "native_cores": Vec::<String>::new(),
             "native_systems": Vec::<&str>::new(),
             "native_core_hellos": serde_json::Map::new(),
+            "native_core_info": serde_json::Map::new(),
             "default_stream_systems": Vec::<&str>::new(),
         }))
         .into_response();
     }
     let session_bin = streams::find_session_bin().is_some();
-    let native_cores: Vec<String> = streams::list_available_native_cores(&state.data_dir)
-        .into_iter()
-        .filter(|emu| ident.permissions.allows_emulator(emu))
-        .collect();
+    let channels_bt = state.web_cores.channels();
+    let native_cores: Vec<String> = streams::list_available_native_cores_with_config(
+        &state.data_dir,
+        &state.own_cores_dir,
+        &channels_bt,
+    )
+    .into_iter()
+    .filter(|emu| ident.permissions.allows_emulator(emu))
+    .collect();
     let native_systems: Vec<&str> = frontend::SYSTEMS
         .iter()
         .filter(|s| {
@@ -3316,8 +3380,19 @@ async fn api_stream_capabilities(
         })
         .map(|s| s.folder)
         .collect();
-    let mut native_core_hellos = streams::native_core_hellos(&state.data_dir);
+    let mut native_core_hellos = streams::native_core_hellos_with_config(
+        &state.data_dir,
+        &state.own_cores_dir,
+        &channels_bt,
+    );
     native_core_hellos.retain(|emu, _| ident.permissions.allows_emulator(emu));
+    let native_core_info = streams::native_core_info_with_config(
+        &state.data_dir,
+        &state.own_cores_dir,
+        &channels_bt,
+        state.native_cores.as_deref(),
+        |emu| ident.permissions.allows_emulator(emu),
+    );
     let default_stream_systems: Vec<&str> = streams::DEFAULT_STREAM_SYSTEMS
         .iter()
         .copied()
@@ -3332,6 +3407,7 @@ async fn api_stream_capabilities(
         "native_cores": native_cores,
         "native_systems": native_systems,
         "native_core_hellos": native_core_hellos,
+        "native_core_info": native_core_info,
         "default_stream_systems": default_stream_systems,
     }))
     .into_response()
@@ -4643,11 +4719,6 @@ async fn main() {
     let (told, listed) = (live.clone(), live.clone());
     let desk = Desk::open(&data_dir, &library, move |to, tell| told.tell(to, &tell))
         .expect("the metadata cannot be opened");
-    // The native cores say what a disc is. They are the ones that the app uses, from the hub.
-    let loaded = frontend::cores::load_installed(&data_dir);
-    let online = std::env::var("EMUSERVER_CORE_DOWNLOADS").map_or(true, |v| v.trim() != "off");
-    let cores = online.then(|| frontend::cores::CoreUpdater::new(data_dir.clone()));
-    let came = live.clone();
     let channels: webcores::Channels = conn
         .query_row(
             "SELECT value FROM kv WHERE key = ?1",
@@ -4657,6 +4728,25 @@ async fn main() {
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default();
+    let channels_map: HashMap<String, frontend::cores::Channel> =
+        channels.iter().map(|(k, &v)| (k.clone(), v)).collect();
+    // The native cores say what a disc is and power server-side streaming. Honor both `own-cores/`
+    // and persisted channel overrides right from startup.
+    let loaded = frontend::cores::reload_from_disk_with_channels(
+        &data_dir,
+        &[cores_dir.clone()],
+        &channels_map,
+    )
+    .total;
+    let online = std::env::var("EMUSERVER_CORE_DOWNLOADS").map_or(true, |v| v.trim() != "off");
+    let native_cores = online.then(|| {
+        Arc::new(frontend::cores::CoreUpdater::with_own_dirs(
+            data_dir.clone(),
+            vec![cores_dir.clone()],
+            channels_map,
+        ))
+    });
+    let came = live.clone();
     let web_cores = Arc::new(webcores::WebCores::open(
         &data_dir,
         &cores_dir,
@@ -4671,7 +4761,8 @@ async fn main() {
     let shelf = shelf::Shelf::open(
         &library,
         active_roms_dirs.clone(),
-        cores,
+        native_cores.clone(),
+        web_cores.channels_handle(),
         stream_native_cores,
         move |list| {
             wants.want(list.emulators());
@@ -4758,7 +4849,13 @@ async fn main() {
             rooms.sweep();
         }
     });
-    let streams_reg = streams::Streams::new(data_dir.clone(), on_stream_save, on_stream_change);
+    let streams_reg = streams::Streams::with_core_config(
+        data_dir.clone(),
+        cores_dir.clone(),
+        web_cores.channels_handle(),
+        on_stream_save,
+        on_stream_change,
+    );
 
     eprintln!(
         "  streaming: session_bin={}, gpu={}",
@@ -4826,7 +4923,9 @@ async fn main() {
         db,
         root_key_hash,
         data_dir,
+        own_cores_dir: cores_dir,
         web_cores,
+        native_cores,
         pages: web::Pages::default(),
         saves_dir,
         art_dir,
