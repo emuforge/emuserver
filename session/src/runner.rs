@@ -1252,6 +1252,7 @@ pub fn run_session(
                     || (shape - last_shape).abs() > 0.01
                     || look != last_look
                 {
+                    let prev_out = last_presented.map(|(_, s)| (s.width, s.height));
                     last_presented = Some((frame, sizing));
                     last_shape = shape;
                     last_look.clone_from(&look);
@@ -1259,9 +1260,11 @@ pub fn run_session(
                     if frames_presented == 1 && capture.stream_info().is_none() {
                         host.wait_idle();
                     }
-                    display.set_size(w, h);
-                    if let Some(cb) = &on_resize {
-                        cb(w, h);
+                    if prev_out != Some((w, h)) {
+                        display.set_size(w, h);
+                        if let Some(cb) = &on_resize {
+                            cb(w, h);
+                        }
                     }
                     let info = capture.stream_info();
                     let encoder = info
