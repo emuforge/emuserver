@@ -6,7 +6,6 @@
 //! `/api/websockets` alongside canonical game input and `Control` RPC at `/api/game`.
 
 mod audio;
-mod capture;
 mod game_ws;
 mod runner;
 
@@ -25,8 +24,9 @@ use pixelflux::encoders::Codec;
 use selkies::settings::Settings;
 use selkies::stats::StreamSource;
 use selkies::ws::app::{
-    AppCaptureHost, AppDisplay, AppStats, AppSupervisor, DynamicTokens, NoopClipboard, NoopInput,
-    NoopWebcam, PushAudioHost, app_websocket_handler,
+    AppCaptureHost, AppDisplay, AppEncoderKnobs, AppStats, AppSupervisor, DynamicTokens,
+    NoopClipboard, NoopInput, NoopWebcam, PushAudioHost, SingleCaptureFactory,
+    app_websocket_handler,
 };
 use selkies::ws::host::{CaptureHandle, WsDeps};
 use selkies::ws::WsService;
@@ -60,6 +60,8 @@ struct Args {
     /// The video bitrate in kbit/s, or `None` for `Auto`.
     bitrate_kbps: Option<u32>,
     crf: i32,
+    keyframe_interval: f64,
+    vbv: f64,
     audio_bitrate: i32,
     fps: f64,
     listen: Option<String>,
@@ -87,6 +89,8 @@ fn parse_args() -> Result<Args, String> {
     let mut scale = Scale::Auto;
     let mut bitrate_kbps = None;
     let mut crf = 22;
+    let mut keyframe_interval = 4.0;
+    let mut vbv = 4.0;
     let mut audio_bitrate = 128_000;
     let mut fps = 60.0;
     let mut listen = None;
@@ -130,6 +134,14 @@ fn parse_args() -> Result<Args, String> {
             "--crf" => {
                 crf = need("--crf")?.parse().map_err(|_| "invalid --crf")?;
             }
+            "--keyframe-interval" => {
+                keyframe_interval = need("--keyframe-interval")?
+                    .parse()
+                    .map_err(|_| "invalid --keyframe-interval")?;
+            }
+            "--vbv" => {
+                vbv = need("--vbv")?.parse().map_err(|_| "invalid --vbv")?;
+            }
             "--audio-bitrate" => {
                 audio_bitrate = need("--audio-bitrate")?
                     .parse()
@@ -154,6 +166,7 @@ fn parse_args() -> Result<Args, String> {
                      [--rate-control <cbr|crf>] [--bitrate <kbps|auto>] \
                      [--stream-scale <auto|off|2x|3x|4x>] [--crf <n>] [--fullcolor] \
                      [--paint-over] [--turbo] [--cpu] [--cpu-threads <bool>] \
+                     [--keyframe-interval <secs>] [--vbv <frames>] \
                      [--audio-bitrate <bps>] [--fps <f>] \
                      [--listen <host:port> | --unix <path>] [--dump-h264 <file>] \
                      [--dump-opus <file>] [--frames <N>]"
@@ -179,6 +192,8 @@ fn parse_args() -> Result<Args, String> {
         scale,
         bitrate_kbps,
         crf,
+        keyframe_interval,
+        vbv,
         audio_bitrate,
         fps,
         listen,
@@ -218,7 +233,12 @@ fn install_selkies_settings(args: &Args) {
         args.bitrate_kbps.unwrap_or(FIRST_AUTO_KBPS).to_string(),
     );
     env.insert("SELKIES_VIDEO_CRF", args.crf.to_string());
-    env.insert("SELKIES_VIDEO_CBR_MODE", is_cbr.to_string());
+    env.insert(
+        "SELKIES_RATE_CONTROL_MODE",
+        if is_cbr { "cbr" } else { "crf" }.into(),
+    );
+    env.insert("SELKIES_CONGESTION_CONTROL", "true".into());
+    env.insert("SELKIES_KEYFRAME_INTERVAL", args.keyframe_interval.to_string());
     env.insert("SELKIES_VIDEO_FULLCOLOR", args.fullcolor.to_string());
     env.insert("SELKIES_USE_PAINT_OVER_QUALITY", args.paint_over.to_string());
     env.insert("SELKIES_FRAMERATE", (args.fps.round() as i32).to_string());
@@ -330,31 +350,38 @@ async fn main() {
     let prefer_dmabuf = !args.use_cpu;
     let is_cbr = !args.rate_control.eq_ignore_ascii_case("crf");
     let capture = AppCaptureHost::new(prefer_dmabuf);
-    let initial_capture = CaptureSettings {
+    let initial_knobs = AppEncoderKnobs {
+        codec: Some(codec_from_encoder(&args.encoder)),
+        cbr: Some(is_cbr),
+        crf: Some(args.crf),
+        vbv_multiplier: Some(args.vbv),
+        keyframe_interval_s: Some(args.keyframe_interval),
+        cbr_cleanup: Some(args.paint_over),
+        paint_over: Some(args.paint_over),
+        streaming_mode: Some(args.turbo),
+        fullcolor: Some(args.fullcolor),
+        use_cpu: Some(args.use_cpu),
+        cpu_encode_threading: Some(args.cpu_threads),
+        encode_node_index: Some(if args.use_cpu { -1 } else { 0 }),
+        ..AppEncoderKnobs::continuous_motion()
+    };
+    let knobs = Arc::new(Mutex::new(initial_knobs.clone()));
+    capture.set_knobs(initial_knobs);
+    let _ = capture.start(CaptureSettings {
         width: 640,
         height: 480,
         target_fps: args.fps,
-        codec: codec_from_encoder(&args.encoder),
-        video_crf: args.crf,
         video_bitrate_kbps: args.bitrate_kbps.unwrap_or(FIRST_AUTO_KBPS) as i32,
         video_cbr_mode: is_cbr,
-        video_fullcolor: args.fullcolor,
-        use_paint_over_quality: args.paint_over,
-        video_streaming_mode: args.turbo,
-        use_cpu: args.use_cpu,
-        cpu_encode_threading: args.cpu_threads,
-        encode_node_index: if args.use_cpu { -1 } else { 0 },
+        acknowledge_references: true,
         ..Default::default()
-    };
-    let capture_settings = Arc::new(Mutex::new(initial_capture.clone()));
-    let kept = capture::KeptCapture::new(Arc::clone(&capture));
-    kept.choose(initial_capture);
+    });
 
     let audio = match PushAudioHost::new(AudioCaptureSettings {
         sample_rate: audio::TARGET_RATE,
         channels: 2,
         opus_bitrate: args.audio_bitrate.clamp(32_000, 510_000),
-        frame_duration_ms: 20.0,
+        frame_duration_ms: 10.0,
         // A game's music rests on digital silence many times a second: gated, every rest would
         // stop the stream and the player would fill its cushion again at each, late by it.
         use_silence_gate: false,
@@ -376,7 +403,7 @@ async fn main() {
         tokens: tokens.clone(),
         clipboard: Arc::new(NoopClipboard),
         display: display.clone(),
-        captures: Arc::new(capture::KeptFactory(Arc::clone(&kept))),
+        captures: SingleCaptureFactory::new(Arc::clone(&capture)),
         audio: audio.clone(),
         webcam: Arc::new(NoopWebcam),
         stats: AppStats::new(),
@@ -384,6 +411,7 @@ async fn main() {
         metrics: None,
     });
     ws_service.attach_input(Arc::new(NoopInput));
+    ws_service.set_app_managed_primary(true);
 
     let meta = Arc::new(Mutex::new(SessionMeta {
         hello: Value::Null,
@@ -448,6 +476,14 @@ async fn main() {
             ws.handle_opcode_video_bitrate(f64::from(kbps), "primary").await;
         });
     });
+    let fps_handle = tokio::runtime::Handle::current();
+    let ws_for_fps = Arc::clone(&ws_service);
+    let on_fps: Arc<dyn Fn(f64) + Send + Sync> = Arc::new(move |fps| {
+        let ws = Arc::clone(&ws_for_fps);
+        fps_handle.spawn(async move {
+            ws.handle_opcode_fps(fps, "primary").await;
+        });
+    });
 
     let runner_cfg = RunnerConfig {
         core_path: args.core.clone(),
@@ -477,6 +513,7 @@ async fn main() {
                 event_tx,
                 Some(on_resize),
                 Some(on_bitrate),
+                Some(on_fps),
                 stop_flag,
             )
         })
@@ -530,6 +567,7 @@ async fn main() {
                 emu_event_tx,
                 Some(on_resize),
                 Some(on_bitrate),
+                Some(on_fps),
                 emu_stop,
             );
             if let Err(e) = res {
@@ -545,9 +583,9 @@ async fn main() {
         meta,
         tokens,
         supervisor,
+        ws: Arc::clone(&ws_service),
         capture: capture_for_game,
-        kept,
-        capture_settings,
+        knobs,
         counters,
         monitor,
     };

@@ -11,10 +11,10 @@ use axum::response::IntoResponse;
 use forge_app::standalone::{ANALOG, AXES, Input, PLAYERS, Pointer};
 use futures::{SinkExt, StreamExt};
 use parking_lot::Mutex;
-use pixelflux::CaptureSettings;
 use selkies::stats::resources::ResourceMonitor;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use selkies::ws::app::{AppCaptureHost, AppSupervisor, DynamicTokens};
+use selkies::ws::WsService;
+use selkies::ws::app::{AppCaptureHost, AppEncoderKnobs, AppSupervisor, DynamicTokens};
 use selkies::ws::host::TokenEntry;
 use forge_stream::game::ToGame;
 use serde::Deserialize;
@@ -33,12 +33,12 @@ pub struct GameWsState {
     pub meta: Arc<Mutex<SessionMeta>>,
     pub tokens: Arc<DynamicTokens>,
     pub supervisor: Arc<AppSupervisor>,
-    /// The stream's capture, which starts again with the stream's own settings.
+    /// Selkies WebSockets service synced when rate control or CRF changes live.
+    pub ws: Arc<WsService>,
+    /// The stream's capture, configured through [`AppEncoderKnobs`].
     pub capture: Arc<AppCaptureHost>,
-    /// The capture as Selkies sees it, which keeps the encode settings chosen here.
-    pub kept: Arc<crate::capture::KeptCapture>,
-    /// The settings that it runs with now.
-    pub capture_settings: Arc<Mutex<CaptureSettings>>,
+    /// Current application-owned encoder overrides.
+    pub knobs: Arc<Mutex<AppEncoderKnobs>>,
     /// What the stream encoded.
     pub counters: Arc<Counters>,
     /// The server's load.
@@ -94,25 +94,28 @@ fn figures(state: &GameWsState, before: (u64, u64, u64), seconds: f64) -> forge_
     }
 }
 
-/// One of the stream's own settings, by its id in the menu, into the capture's settings; `false`
-/// for an id that is not one of them.
-fn stream_setting(settings: &mut CaptureSettings, id: &str, value: &str) -> bool {
+/// Apply one of the stream's own settings, by its id in the menu, into [`AppEncoderKnobs`];
+/// returns `false` for an unrecognized id or invalid value.
+fn stream_setting(knobs: &mut AppEncoderKnobs, id: &str, value: &str) -> bool {
     let on = matches!(value.trim().to_ascii_lowercase().as_str(), "on" | "true" | "1" | "yes");
     match id {
-        "stream_encoder" => settings.codec = crate::codec_from_encoder(value),
-        "stream_fullcolor" => settings.video_fullcolor = on,
-        "stream_rate_control" => settings.video_cbr_mode = !value.trim().eq_ignore_ascii_case("crf"),
+        "stream_encoder" => knobs.codec = Some(crate::codec_from_encoder(value)),
+        "stream_fullcolor" => knobs.fullcolor = Some(on),
+        "stream_rate_control" => knobs.cbr = Some(!value.trim().eq_ignore_ascii_case("crf")),
         "stream_crf" => match value.trim().parse::<i32>() {
-            Ok(crf) => settings.video_crf = crf.clamp(10, 51),
+            Ok(crf) => knobs.crf = Some(crf.clamp(10, 51)),
             Err(_) => return false,
         },
-        "stream_paint_over" => settings.use_paint_over_quality = on,
-        "stream_turbo" => settings.video_streaming_mode = on,
-        "stream_use_cpu" => {
-            settings.use_cpu = on;
-            settings.encode_node_index = if on { -1 } else { 0 };
+        "stream_paint_over" => {
+            knobs.paint_over = Some(on);
+            knobs.cbr_cleanup = Some(on);
         }
-        "stream_cpu_threads" => settings.cpu_encode_threading = on,
+        "stream_turbo" => knobs.streaming_mode = Some(on),
+        "stream_use_cpu" => {
+            knobs.use_cpu = Some(on);
+            knobs.encode_node_index = Some(if on { -1 } else { 0 });
+        }
+        "stream_cpu_threads" => knobs.cpu_encode_threading = Some(on),
         _ => return false,
     }
     true
@@ -448,16 +451,29 @@ async fn handle_game_socket(state: GameWsState, socket: WebSocket) {
                 let _ = out_tx.send(forge_stream::game::FromGame::Pong { at }.to_text()).await;
             }
             ToGame::Stream { id, value } => {
-                let mut settings = state.capture_settings.lock();
-                if !stream_setting(&mut settings, &id, &value) {
-                    continue;
+                let updated = {
+                    let mut knobs = state.knobs.lock();
+                    if !stream_setting(&mut knobs, &id, &value) {
+                        continue;
+                    }
+                    knobs.clone()
+                };
+                state.capture.set_knobs(updated.clone());
+                match id.as_str() {
+                    "stream_rate_control" => {
+                        let mode = if updated.cbr == Some(false) { "crf" } else { "cbr" };
+                        state.ws.handle_opcode_rate_control(mode, "primary").await;
+                    }
+                    "stream_crf" => {
+                        if let Some(crf) = updated.crf {
+                            state.ws.handle_opcode_crf(i64::from(crf), "primary").await;
+                        }
+                    }
+                    "stream_encoder" => {
+                        let _ = state.cmd_tx.try_send(SessionCommand::RecomputeBitrate);
+                    }
+                    _ => {}
                 }
-                if let Some((width, height)) = state.capture.dimensions() {
-                    settings.width = width as _;
-                    settings.height = height as _;
-                }
-                settings.video_bitrate_kbps = state.meta.lock().kbps as _;
-                state.kept.choose(settings.clone());
             }
             ToGame::Quit => {
                 let _ = state.cmd_tx.send(SessionCommand::Quit).await;

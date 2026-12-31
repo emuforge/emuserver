@@ -49,6 +49,8 @@ pub enum SessionCommand {
     SetView(View),
     /// A bitrate in kbit/s, or `None` for `Auto`.
     SetBitrate(Option<u32>),
+    /// Recompute `Auto` bitrate and shape metadata after a live encoder/codec switch.
+    RecomputeBitrate,
     SaveNow {
         reply: oneshot::Sender<Result<(), String>>,
     },
@@ -747,6 +749,76 @@ impl Timing {
     }
 }
 
+/// Measures the actual presentation cadence of `Pace::Own` cores over 1-second windows so
+/// 30 fps (or 20 fps) 3D games do not get starved by a 60 fps CBR bit-budget divider.
+///
+/// Snaps measured rates to standard game cadences and requires two consecutive agreeing windows
+/// before reporting a change, avoiding encoder rate-control churn on transient frame drops.
+struct PresentFpsTracker {
+    console_fps: f64,
+    active_fps: f64,
+    candidate: Option<f64>,
+    window_start: Instant,
+    frames: u32,
+}
+
+impl PresentFpsTracker {
+    fn new(console_fps: f64) -> Self {
+        Self {
+            console_fps,
+            active_fps: console_fps,
+            candidate: None,
+            window_start: Instant::now(),
+            frames: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.candidate = None;
+        self.window_start = Instant::now();
+        self.frames = 0;
+    }
+
+    fn snap(measured: f64, ceiling: f64) -> f64 {
+        let candidates = [20.0, 24.0, 30.0, 40.0, 50.0, 60.0, ceiling];
+        for c in candidates {
+            if c <= ceiling + 1.0 && (measured - c).abs() <= (c * 0.12).max(2.5) {
+                return c.min(ceiling);
+            }
+        }
+        measured.round().clamp(15.0, ceiling)
+    }
+
+    fn record(&mut self, now: Instant) -> Option<f64> {
+        self.frames += 1;
+        let elapsed = now.saturating_duration_since(self.window_start).as_secs_f64();
+        if elapsed < 1.0 {
+            return None;
+        }
+        let measured = f64::from(self.frames) / elapsed;
+        self.window_start = now;
+        self.frames = 0;
+        if measured < 12.0 {
+            // Loading screen or stall; keep the previous cadence.
+            self.candidate = None;
+            return None;
+        }
+        let snapped = Self::snap(measured, self.console_fps);
+        if (snapped - self.active_fps).abs() < 2.0 {
+            self.candidate = None;
+            return None;
+        }
+        if self.candidate.is_some_and(|prev| (prev - snapped).abs() < 2.0) {
+            self.active_fps = snapped;
+            self.candidate = None;
+            Some(snapped)
+        } else {
+            self.candidate = Some(snapped);
+            None
+        }
+    }
+}
+
 /// Frames the game ran, for the stats' rate of the game itself.
 pub static STEPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -867,6 +939,7 @@ pub fn run_session(
     event_tx: broadcast::Sender<SessionEvent>,
     on_resize: Option<Arc<dyn Fn(u32, u32) + Send + Sync>>,
     on_bitrate: Option<Arc<dyn Fn(u32) + Send + Sync>>,
+    on_fps: Option<Arc<dyn Fn(f64) + Send + Sync>>,
     stop_flag: Arc<AtomicBool>,
 ) -> Result<RunSummary, String> {
     let found = Found::probe(&cfg.core_path)?;
@@ -1013,6 +1086,10 @@ pub fn run_session(
     let mut last_autosave = Instant::now();
     let pace = session.pace();
     let frame_rate = session.console_ref().frame_rate().clamp(15.0, 240.0);
+    let mut fps_tracker = PresentFpsTracker::new(frame_rate);
+    if let Some(cb) = &on_fps {
+        cb(frame_rate);
+    }
     let frame_period = Duration::from_secs_f64(1.0 / frame_rate);
     let mut next_tick = Instant::now();
     let started = Instant::now();
@@ -1071,6 +1148,9 @@ pub fn run_session(
                 }
                 SessionCommand::SetBitrate(kbps) => {
                     bitrate = kbps;
+                    last_presented = None;
+                }
+                SessionCommand::RecomputeBitrate => {
                     last_presented = None;
                 }
                 SessionCommand::SaveNow { reply } => {
@@ -1132,6 +1212,7 @@ pub fn run_session(
                 held_since = Instant::now();
                 host.repeat();
             }
+            fps_tracker.reset();
             next_tick = Instant::now() + frame_period;
             continue;
         }
@@ -1159,6 +1240,12 @@ pub fn run_session(
             host.flush_cpu();
             if let Some((frame, sizing)) = host.presented {
                 frames_presented += 1;
+                if pace == Pace::Own
+                    && let Some(new_fps) = fps_tracker.record(Instant::now())
+                    && let Some(cb) = &on_fps
+                {
+                    cb(new_fps);
+                }
                 let shape = display_shape;
                 let look = Look::of(&session);
                 if last_presented != Some((frame, sizing))
@@ -1363,6 +1450,25 @@ pub fn run_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn present_fps_tracker_snaps_30fps_games_after_two_stable_windows() {
+        let mut tracker = PresentFpsTracker::new(60.0);
+        let t0 = Instant::now();
+        tracker.window_start = t0;
+        // 30 frames over 1.0 s: first window arms candidate, does not switch yet.
+        let mut switched = None;
+        for i in 1..=30 {
+            switched = tracker.record(t0 + Duration::from_millis(i * 34));
+        }
+        assert_eq!(switched, None);
+        // Second 1.0 s window at 30 fps confirms and switches encoder fps to 30.0.
+        let t1 = tracker.window_start;
+        for i in 1..=30 {
+            switched = tracker.record(t1 + Duration::from_millis(i * 34));
+        }
+        assert_eq!(switched, Some(30.0));
+    }
 
     const BUTTONS: [Button; 4] = [
         Button { name: "a", pad: "south" },
