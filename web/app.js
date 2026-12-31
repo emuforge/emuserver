@@ -462,6 +462,7 @@ let coreAspect = 0;
 // The shape with dots that are as wide as they are high, where the core says it.
 let squareAspect = 0;
 let appSettings = {
+  fullscreen: false,
   volume: 100,
   show_fps: false,
 };
@@ -2057,15 +2058,40 @@ function takeScreenshot() {
 // What the app's own menu did, one after another.
 let menuDoes = Promise.resolve();
 
+function isImmediateGestureMenuAction(action) {
+  return (
+    (action.action === "set" && action.owner === "app" && action.id === "fullscreen")
+    || action.action === "open"
+    || action.action === "screenshot"
+  );
+}
+
 function takeMenuActions() {
   const length = ui.ef_menu_take_actions();
   if (!length) return;
   const game = activeGame;
   for (const action of readOutJson(length)) {
+    // Fullscreen, popup links, and downloads require live browser user activation, so run them
+    // synchronously instead of deferring behind the async menu promise chain.
+    if (isImmediateGestureMenuAction(action)) {
+      if (game === activeGame) {
+        Promise.resolve(doMenuAction(action)).catch((e) => menuTold(String(e.message || e)));
+      }
+      continue;
+    }
     menuDoes = menuDoes
       .then(() => (game === activeGame ? doMenuAction(action) : undefined))
       .catch((e) => menuTold(String(e.message || e)));
   }
+}
+
+// Runs fullscreen and other browser-gesture-gated UI actions synchronously inside the originating
+// pointer/key handler before transient user activation expires on the next animation frame.
+function flushUserGestureActions() {
+  if (!ui) return;
+  const whole = ui.ef_take_fullscreen();
+  if (whole) applyAppSetting("fullscreen", whole === 2);
+  if (activeGame) takeMenuActions();
 }
 
 async function doMenuAction(msg) {
@@ -2389,6 +2415,11 @@ function setPaused(next) {
     sendGameInput();
     feCanvas.classList.remove("hidden");
     feCanvas.classList.add("over-game");
+    const fullscreenNow = Boolean(currentFullscreenElement());
+    if (appSettings.fullscreen !== fullscreenNow) {
+      appSettings.fullscreen = fullscreenNow;
+      ui.ef_fullscreen_changed(fullscreenNow ? 1 : 0);
+    }
     const opening = writeUtf8(JSON.stringify({
       slot: activeStateSlot,
       save: saveSize,
@@ -2421,7 +2452,7 @@ async function executeHotkey(action) {
       ui.ef_toggle_settings();
       requestDraw();
     } else if (action === "fullscreen") {
-      applyAppSetting("fullscreen", !document.fullscreenElement);
+      applyAppSetting("fullscreen", !currentFullscreenElement());
     }
     return;
   }
@@ -2467,7 +2498,7 @@ async function executeHotkey(action) {
       toast(fastForward ? t("toast.fastForwardOn") : t("toast.fastForwardOff"));
       break;
     case "fullscreen":
-      applyAppSetting("fullscreen", !document.fullscreenElement);
+      applyAppSetting("fullscreen", !currentFullscreenElement());
       break;
     case "coop_bar":
       if (activeRoom && ui) {
@@ -2912,7 +2943,7 @@ function takeBar(asked = readOutJson(ui.ef_bar_take())) {
     if (does === "reload") {
       if (activeRoom?.game) openRoomGame(activeRoom, activeRoom.game);
     } else if (does === "fullscreen") {
-      applyAppSetting("fullscreen", !document.fullscreenElement);
+      applyAppSetting("fullscreen", !currentFullscreenElement());
     } else if (does === "menu") {
       if (!isPaused) setPaused(true);
     } else if (does.room) {
@@ -3229,6 +3260,7 @@ function attachInputListeners() {
       e.preventDefault();
       if (e.repeat && btn > BTN.Right && (btn < BTN.L1 || btn > BTN.R2)) return;
       ui.ef_press(btn);
+      flushUserGestureActions();
       requestDraw();
     }
   });
@@ -3240,10 +3272,8 @@ function attachInputListeners() {
     typeText(text);
   });
 
-  document.addEventListener("fullscreenchange", () => {
-    ui?.ef_fullscreen_changed(document.fullscreenElement ? 1 : 0);
-    drawBar();
-  });
+  document.addEventListener("fullscreenchange", syncBrowserFullscreenState);
+  document.addEventListener("webkitfullscreenchange", syncBrowserFullscreenState);
 
   window.addEventListener("keyup", (e) => {
     keyHeld.delete(e.code);
@@ -3304,6 +3334,7 @@ function attachInputListeners() {
     }
     const how = e.button === 2 ? 2 : 0;
     ui.ef_point(x, y, how);
+    flushUserGestureActions();
     requestDraw();
   });
 
@@ -3313,12 +3344,16 @@ function attachInputListeners() {
     if (e.pointerType === "touch") {
       syncClock();
       lastTouchAt = performance.now();
-      if (ui.ef_touch(2, e.pointerId, x, y)) requestDraw();
+      if (ui.ef_touch(2, e.pointerId, x, y)) {
+        flushUserGestureActions();
+        requestDraw();
+      }
       return;
     }
     if (dragging) {
       dragging = false;
       ui.ef_drag(2, x, y);
+      flushUserGestureActions();
       requestDraw();
     }
   });
@@ -3343,6 +3378,7 @@ function attachInputListeners() {
     if (lastPointerType === "touch" || performance.now() - lastTouchAt < 500) return;
     const [x, y] = canvasPoint(e);
     ui.ef_point(x, y, 1);
+    flushUserGestureActions();
     requestDraw();
   });
 
@@ -3430,13 +3466,64 @@ function attachInputListeners() {
   });
 }
 
+function currentFullscreenElement() {
+  return document.fullscreenElement || document.webkitFullscreenElement || null;
+}
+
+function requestBrowserFullscreen() {
+  const el = document.documentElement;
+  const fn = el.requestFullscreen || el.webkitRequestFullscreen;
+  if (typeof fn !== "function") {
+    syncBrowserFullscreenState();
+    return;
+  }
+  try {
+    const res = fn.call(el);
+    if (res && typeof res.then === "function") {
+      res.then(syncBrowserFullscreenState, syncBrowserFullscreenState);
+    }
+  } catch {
+    syncBrowserFullscreenState();
+  }
+}
+
+function exitBrowserFullscreen() {
+  const fn = document.exitFullscreen || document.webkitExitFullscreen;
+  if (typeof fn !== "function") {
+    syncBrowserFullscreenState();
+    return;
+  }
+  try {
+    const res = fn.call(document);
+    if (res && typeof res.then === "function") {
+      res.then(syncBrowserFullscreenState, syncBrowserFullscreenState);
+    }
+  } catch {
+    syncBrowserFullscreenState();
+  }
+}
+
+function syncBrowserFullscreenState() {
+  const active = Boolean(currentFullscreenElement());
+  appSettings.fullscreen = active;
+  ui?.ef_fullscreen_changed(active ? 1 : 0);
+  drawBar();
+  resizeCanvas();
+  requestDraw();
+}
+
 function applyAppSetting(id, value) {
-  if (id in appSettings) appSettings[id] = value;
+  if (id in appSettings && id !== "fullscreen") appSettings[id] = value;
   if (id === "fullscreen") {
-    if (value && !document.fullscreenElement) {
-      document.documentElement.requestFullscreen?.().catch(() => {});
-    } else if (!value && document.fullscreenElement) {
-      document.exitFullscreen?.().catch(() => {});
+    const want = Boolean(value);
+    const active = Boolean(currentFullscreenElement());
+    appSettings.fullscreen = active;
+    if (want && !active) {
+      requestBrowserFullscreen();
+    } else if (!want && active) {
+      exitBrowserFullscreen();
+    } else {
+      syncBrowserFullscreenState();
     }
   } else if (id === "aspect" || id === "integer_scale") {
     // The menu's session has them, which says where the picture is.
@@ -4511,6 +4598,8 @@ async function bootFrontend(guest = false) {
     syncClock();
     const { w, h, dpr, touch } = viewport();
     ui.ef_init(w, h, dpr, touch ? 1 : 0);
+    appSettings.fullscreen = Boolean(currentFullscreenElement());
+    ui.ef_fullscreen_changed(appSettings.fullscreen ? 1 : 0);
     syncBrowserLocale();
     probeDecodes();
     const gpu = chooseDrawing();

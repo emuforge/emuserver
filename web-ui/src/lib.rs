@@ -47,6 +47,8 @@ struct WebState {
     /// The game that the worker runs, and whether the menu is open over it.
     game: Option<Running>,
     menu_open: bool,
+    /// Whether the browser window itself is currently fullscreen.
+    browser_fullscreen: bool,
     /// Where the discs were when the menu opened.
     disc: usize,
     hotkeys: Hotkeys,
@@ -324,6 +326,7 @@ pub extern "C" fn ef_init(width: u32, height: u32, scale: f32, touch: u32) {
             loading: None,
             game: None,
             menu_open: false,
+            browser_fullscreen: false,
             disc: 0,
             hotkeys,
             hotkey_tracker: HotkeyTracker::default(),
@@ -735,6 +738,8 @@ pub extern "C" fn ef_set_settings(ptr: *const u8, len: usize) {
     let parsed = Settings::parse(raw);
     with_state(|st| {
         st.front.settings = parsed.clone();
+        st.front.settings.fullscreen = st.browser_fullscreen;
+        st.front.home.is_fullscreen = st.browser_fullscreen;
         frontend::i18n::apply(parsed.language.as_deref());
         st.front.home.set_layout(parsed.view);
         st.front.home.set_theme_spec(parsed.theme.clone());
@@ -1235,6 +1240,9 @@ pub extern "C" fn ef_game_comes(ptr: *const u8, len: usize) -> usize {
         let using_touch = st.touch || st.front.settings.mobile_mode;
         let stream_resolved = frontend::core_settings::resolve_stream_settings(emu_name, &profile);
         let mut chosen = running.choose(&profile, controls.as_deref(), touch, using_touch);
+        // Browser fullscreen requires a user gesture, so the in-game menu must reflect the actual
+        // live window state rather than a saved profile preference.
+        running.sync_fullscreen(st.browser_fullscreen);
         if let Some(obj) = chosen.as_object_mut() {
             obj.insert("stream".into(), serde_json::json!(stream_resolved));
         }
@@ -1269,6 +1277,7 @@ pub extern "C" fn ef_game_runs(ptr: *const u8, len: usize) {
         return;
     };
     with_state(|st| {
+        let fullscreen = st.browser_fullscreen;
         if let Some(running) = st.game.as_mut() {
             // The core said what it is before, so this is as good.
             let _ = running.runs(
@@ -1280,6 +1289,7 @@ pub extern "C" fn ef_game_runs(ptr: *const u8, len: usize) {
                 },
                 &info,
             );
+            running.sync_fullscreen(fullscreen);
         }
     });
 }
@@ -1459,11 +1469,13 @@ pub extern "C" fn ef_menu_open(ptr: *const u8, len: usize) {
     };
     with_state(|st| {
         st.cancel_touch();
+        let fullscreen = st.browser_fullscreen;
         let Some(running) = st.game.as_mut() else {
             return;
         };
         running.clear_touch();
         running.opens(&opening);
+        running.sync_fullscreen(fullscreen);
         let menu = st.front.home.in_game();
         menu.open(running);
         st.disc = menu.disc();
@@ -2624,9 +2636,16 @@ pub extern "C" fn ef_take_fullscreen() -> u32 {
 /// The browser has the page on the whole screen, or no longer.
 #[unsafe(no_mangle)]
 pub extern "C" fn ef_fullscreen_changed(on: u32) {
+    let on = on != 0;
     with_state(|st| {
-        st.front.fullscreen_changed(on != 0);
-        st.bar.set_fullscreen(on != 0);
+        st.browser_fullscreen = on;
+        st.front.fullscreen_changed(on);
+        st.bar.set_fullscreen(on);
+        if let Some(running) = st.game.as_mut()
+            && running.sync_fullscreen(on)
+        {
+            st.front.mark_changed();
+        }
     });
 }
 

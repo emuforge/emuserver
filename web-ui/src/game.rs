@@ -243,6 +243,25 @@ impl Running {
         Ok(())
     }
 
+    /// Keeps the in-game menu's `fullscreen` app setting aligned with the browser window's live
+    /// fullscreen state without emitting a redundant action back to the page.
+    pub fn sync_fullscreen(&mut self, on: bool) -> bool {
+        let target = i32::from(on);
+        let Some(setting) = self
+            .session
+            .settings()
+            .into_iter()
+            .find(|s| s.owner == Owner::App && s.id == "fullscreen")
+        else {
+            return false;
+        };
+        if setting.value == target {
+            return false;
+        }
+        self.session.set(setting.index, target);
+        true
+    }
+
     /// Effective display aspect ratio (matching the app's `aspect` setting, core aspect, or theme).
     fn aspect_and_integer(&self, core: f64, square: f64) -> (Option<f64>, bool) {
         let settings = self.session.settings();
