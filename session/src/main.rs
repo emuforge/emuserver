@@ -473,7 +473,7 @@ async fn main() {
     let on_bitrate: Arc<dyn Fn(u32) + Send + Sync> = Arc::new(move |kbps| {
         let ws = Arc::clone(&ws_for_bitrate);
         bitrate_handle.spawn(async move {
-            ws.handle_opcode_video_bitrate(f64::from(kbps), "primary").await;
+            ws.set_app_video_bitrate(f64::from(kbps), "primary").await;
         });
     });
     let fps_handle = tokio::runtime::Handle::current();

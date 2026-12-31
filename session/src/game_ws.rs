@@ -462,11 +462,11 @@ async fn handle_game_socket(state: GameWsState, socket: WebSocket) {
                 match id.as_str() {
                     "stream_rate_control" => {
                         let mode = if updated.cbr == Some(false) { "crf" } else { "cbr" };
-                        state.ws.handle_opcode_rate_control(mode, "primary").await;
+                        state.ws.set_app_rate_control(mode, "primary").await;
                     }
                     "stream_crf" => {
                         if let Some(crf) = updated.crf {
-                            state.ws.handle_opcode_crf(i64::from(crf), "primary").await;
+                            state.ws.set_app_crf(i64::from(crf), "primary").await;
                         }
                     }
                     "stream_encoder" => {
