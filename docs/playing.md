@@ -1,12 +1,14 @@
 # Playing
 
 Choose a game and press **Play**. The emulator comes once, is kept by the browser, and runs there. The server only
-sends files.
+sends files. 22 of emuforge's 26 emulators play locally in browsers as WebAssembly, including GPU-accelerated Nintendo 64
+and Dreamcast on browsers with a hardware GPU.
 
-**Stream** runs the game on the server instead, and sends its picture and sound: for a console no browser can run
-(Xbox, N64), or a device too small for one. A console that only streams shows **Stream** where **Play** would be.
-[How games stream from the server](streaming.md) says how it works and what it needs. A streamed game has the same menu,
-with its **Streaming** settings first.
+**Stream** runs the game on the server instead, and sends its picture and sound: used by default for the 4 native-only
+consoles (Xbox, PlayStation 2, GameCube, and Switch 2), and available for heavier 3D cores (such as N64 and Dreamcast)
+or any console on a phone or a browser without a hardware GPU. A console that only streams shows **Stream** where
+**Play** would be. [How games stream from the server](streaming.md) says how it works and what it needs. A streamed
+game has the same menu, with its **Streaming** settings first.
 
 **Co-op** streams a game that others can join, with a link, or from the red **LIVE** light on their home screen. Four can
 play, more can watch, and the room has webcams, voices and a chat ([Playing together](coop.md)).
@@ -36,12 +38,13 @@ back too. The game stops meanwhile.
 What you change there is for this game only, and starts a profile for it:
 
 - **Volume,** in steps of five, or finer with the mouse.
-- **Save States** and **Game Saves** ([more about them](saves.md)).
+- **Save States** (with a cancelable progress dialog while uploading or downloading) and **Game Saves**
+  ([more about them](saves.md)).
 - **Controls.**
-- **Video:** scaling in whole steps, the shape of the picture, filters such as those of an old television, and what the
-  emulator itself offers.
+- **Video:** fullscreen (synced with the browser's fullscreen state), scaling in whole steps, the shape of the picture,
+  filters such as those of an old television, and what the emulator itself offers.
 - **Audio,** where the emulator has more than a volume.
-- **Change Disc** for a PlayStation game with several.
+- **Change Disc** for multi-disc games where the emulator supports disc swapping (such as PlayStation).
 
 ![A console's settings](pictures/console-dark.webp)
 
@@ -65,13 +68,17 @@ kept on the server and go with you.
 
 | | Browser | App |
 |---|---|---|
-| N64, Xbox | no | yes |
-| All other consoles and the arcade | yes | yes |
+| 2D consoles, PlayStation, DS, Vectrex, and Arcade (20 cores) | yes (GPU or CPU) | yes |
+| Nintendo 64, Dreamcast (2 GPU-accelerated WebAssembly cores) | yes with hardware GPU, or **Stream** from server | yes |
+| Xbox, PlayStation 2, GameCube, Switch 2 (4 native-only cores) | **Stream** from server | yes |
 | Buttons on a touch screen | yes | yes |
 | Changing discs | PlayStation | PlayStation |
 
-## Themes
+## Themes and languages
 
-The interface has the app's themes, in dark and light: **Settings → Appearance**. Each person chooses their own.
+The interface has the app's themes, in dark and light: **Settings → Appearance**. It also supports 16 languages
+(`en`, `es`, `pt`, `fr`, `de`, `it`, `nl`, `pl`, `ru`, `tr`, `vi`, `da`, `ja`, `zh-CN`, `zh-TW`, `ko`), detected
+automatically from your browser's language preferences and overridable per profile in **Settings → Appearance**. Each
+person chooses their own.
 
 ![Another theme](pictures/themes-dark.webp)

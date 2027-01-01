@@ -168,7 +168,8 @@ All of this is at `https://auth.NAME.duckdns.org`, signed in as an admin:
 VoidAuth sends no email unless a mail server is [set up](https://voidauth.app/#/Configuration) for it. The links are copied
 by hand without one.
 
-The [app](app.md) signs in with a device key, which an admin makes for the person ([keys](people.md#keys)). A sign-in
+The [app](app.md) signs in with an App Key, which an admin (or a user with **Can create own app keys**) creates for the
+device ([App Keys](people.md#app-keys-and-permissions)). A sign-in
 lasts 720 hours in this stack, and the person's device keys sleep when it has ended, until they sign in again in a browser.
 Guests with an [invite
 link](coop.md#start-a-room) need no account.

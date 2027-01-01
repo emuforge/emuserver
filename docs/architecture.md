@@ -29,32 +29,45 @@ both always agree.
 
 ```text
 server/            the program
-  src/main.rs        the HTTP API, sending files, starting up
+  src/main.rs        the HTTP API, CLI key subcommand, docs proxy, sending files, starting up
   src/shelf.rs       the library on a thread of its own
-  src/live.rs        what everybody is told as it happens
+  src/live.rs        what everybody is told as it happens (SSE)
   src/saves.rs       saves and savestates
-  src/webcores.rs    the cores for browsers: channels, downloads, checks
+  src/webcores.rs    the cores for browsers: channels, sidecar GPU scripts, downloads, disk reconciliation
+  src/access.rs      roles, two-level profile/key permissions, system scoping, kids catalog
   src/admin.rs       folders, profiles, keys
-  src/auth.rs        signing in
-  src/web.rs         the page's own files
-  src/streams.rs     streamed games: their sessions
+  src/auth.rs        signing in, sessions, secret hashing
+  src/accounts.rs    external logins, OIDC and forward-auth endpoints
+  src/signin.rs      sign-in settings persistence
+  src/oidc.rs        OpenID Connect PKCE client
+  src/proxy_auth.rs  forward-auth header self-check
+  src/gate.rs        front-door middleware (proxy check, CSRF, bans)
+  src/lockout.rs     wrong-key lockouts and IP bans
+  src/net.rs         trusted proxies and X-Forwarded-* parsing
+  src/web.rs         the page's own files, pre-compressed serving
+  src/streams.rs     streamed games: sessions, save staging, native core lookup
   src/wt.rs          shared QUIC/HTTP/3 WebTransport listener, UDP probe, and selkies-wt FEC bridge
   src/rooms.rs       rooms: their links, seats and chat, and each person's sockets to the game
-  tests/             the server over HTTP, and the app's client against it
+  tests/             the server over HTTP, access boundaries, and the app's client against it
 session/           emuserver-session: one streamed game, an emulator and a Selkies stream
-  src/runner.rs      the emulator, each frame's size and damage, its sound
-  src/game_ws.rs     the game's socket: buttons, the menu, the size on the screen
+  src/main.rs        Selkies WsService, AppEncoderKnobs, and Unix domain socket server
+  src/runner.rs      the emulator, DMA-BUF ring + encode thread, scaling/bitrate, live FPS
+  src/audio.rs       audio sink, Pace::Own pacing, and 48 kHz resampling for pcmflux
+  src/game_ws.rs     the game's socket: buttons, the menu, the size on the screen, encoder knobs
 web-ui/            the app as WebAssembly
   src/lib.rs         the functions that a page calls
   src/game.rs        the game in the worker, as the app's menu sees it
   src/overlay.rs     the screen while a game loads
 web/               the page
   app.js             what the browser hears, and what the app asks for
-  core-worker.js     runs an emulator
-  interface-picture.js, game-picture.js    draw with WebGL 2
+  core-worker.js     runs an emulator (with MessageChannel ticks and GPU packet sync)
+  i18n.js, translations.js                 16-locale web chrome synced with WASM
+  interface-picture.js, game-picture.js    draw with WebGL 2 (or CPU fallback)
   picture-worker.js  unpacks covers and banners
   audio-worklet.js   plays the sound
-  cache.js           what the browser keeps
+  cache.js           Cache API ROM cache and IndexedDB local save fallback
+  mango-hud.js       stream stats overlay
+  room-media.js, room-media-worker.js      co-op webcams and voices
   stream-worker.js   a streamed game: its sockets and WebCodecs, with forge-stream
   stream-client.js   a streamed game as the page sees it
   wt-socket.js       browser WebTransport carrier (QUIC datagrams + control stream)
@@ -76,12 +89,15 @@ In `/config`, or `EMUSERVER_DATA_DIR`:
 
 | Path | Contents |
 |---|---|
-| `root_key` | Generated admin root key (`efr_...`, mode `0600`). |
-| `emuserver.sqlite` | `sessions`, `profiles`, `api_keys` (hashed secrets, profile, expiry, last use, revocation), `rom_folders`, `saves` (versions, each with the core and build that wrote it), `play_history`, and `kv` (settings per profile). |
+| `root_key` | Generated admin server key (`efr_...`, mode `0600`). |
+| `emuserver.sqlite` | `sessions`, `profiles` (including virtual-user roles and access policies), `api_keys` (hashed secrets, profile, permissions, expiry, last use, revocation), `kids_games`, `rom_folders`, `saves` (versions, each with the core and build that wrote it), `play_history`, and `kv` (settings and core channels). |
 | `library.sqlite` | The frontend's own library and metadata, as in the app: what each file is, and what is known of each game. |
-| `web-cores/`, `cores/` | Downloaded cores: for browsers, and the native ones that say what a disc is. |
+| `web-cores/`, `cores/`, `own-cores/` | Downloaded browser cores (`.wasm` + `<id>-gpu.mjs`), native cores (`lib<id>_libretro.so`) used for disc/arcade identification and server streaming, and admin-supplied local overrides. |
+| `cache/<emulator>/` | Persistent shader, JIT (`hot/`), and compiled program (`programs/`) caches shared across streaming sessions. |
+| `docs_cache/` | 24-hour cached official emuforge markdown docs served through `/api/docs/{repo}/{path}`. |
 | `pictures/` | Downloaded and resized artwork served via `/api/art/{key}`. |
-| `saves/<profile>/<system>-<game>/` | Battery saves and states. A game is known by what is in it, so its saves stay with it when its file is renamed or moved. |
+| `saves/<profile>/<system>-<game>/` | Battery saves, memory cards, title save archives, and savestates. A game is known by what is in it, so its saves stay with it when its file is renamed or moved. |
+| `tailscale/` | Persistent `tailscaled.state` when built-in Tailscale is enabled. |
 
 Game files under configured ROM folders are strictly read-only and never modified, moved, or deleted.
 
@@ -130,12 +146,17 @@ with more delay.
 
 ## Signing in
 
-- **The root key** (`efr_...`) signs in the admin.
-- **Pairing keys** (`efk_<id>_<secret>`) sign in a profile's devices. Each has a name, and an expiry if
-  the admin wants one. The server keeps only the SHA-256 of `emuserver-key <secret>`.
-- **Who may do what:** every profile can play, has its own saves, settings and shortcuts, and can look
-  up what is known of a game. Only the admin changes folders, profiles, keys and metadata; others get a
-  `403`.
+- **The server key** (`efr_...`) signs in the admin.
+- **Profile Keys and App Keys** (`efk_<id>_<secret>`) sign in virtual-user profiles and their devices.
+  Creating a profile mints its primary Profile Key (`is_profile_key: true`); profiles with
+  `can_issue_keys: true` can mint narrower Level-2 App Keys (`is_profile_key: false`) bounded by
+  `intersect(profile_policy, key_permissions)`. The server keeps only the SHA-256 of
+  `emuserver-key <secret>`.
+- **External accounts** sign in through OpenID Connect or forward-auth headers ([how](signin.md)).
+- **Who may do what:** each profile and key carries a role (`admin`, `user`, or `kids`), capability
+  flags (`allow_web`, `allow_app`, `allow_stream`, `allow_download`, `allow_multiplayer`,
+  `allow_save_sync`), and optional `allowed_systems`. Only admins change folders, cores, profiles,
+  and metadata; others get a `403`.
 - **QR codes** are made by the frontend (`frontend::qr`): for the app the key with the server's address
   (`efk_<id>_<secret>@<url>`), and for a browser `<url>/#key=efk_<id>_<secret>`, whose last part a
   browser does not send, so that no log has it.
@@ -202,12 +223,12 @@ not come yet.
 
 | | Browser | App |
 |---|---|---|
-| Library, search, versions | yes | yes |
+| Library, search, versions, 16 UI languages, Settings -> Docs | yes | yes |
 | Metadata: cached, scans, search, edits, artwork | yes | yes |
-| Pairing | key or link | a pairing key from the clipboard |
-| Playing | cores as WebAssembly | downloads a cartridge once; reads a disc as it is needed |
-| Discs | CHD, and CUE with its files, are streamed; a ZIP is downloaded | the same, and CCI and XISO |
-| Changing the disc of a running game | yes | yes |
-| Saves: battery, PlayStation/Dreamcast card, Xbox saved games | the first two | yes |
-| Savestates on the server | yes | yes, but the Xbox's, which stay on the device |
+| Pairing / Sign-in | server key, Profile/App Key link, OIDC, or forward-auth | QR code or pairing key |
+| Playing | 22 WebAssembly cores (including GPU-accelerated N64 and Dreamcast); 4 native-only consoles (Xbox, PS2, GC, Switch 2) and any other core via **Stream** | all 26 native cores; downloads cartridges once, streams discs on demand |
+| Discs | CHD, CUE with its files, Dreamcast `.gdi`/`.cdi`, ISO, and M3U are streamed; a ZIP is downloaded | the same, plus GameCube `.rvz`/`.wia`/`.gcm`/`.ciso`/`.gcz` and Xbox `.cci`/`.xiso` |
+| Changing the disc of a running game | PlayStation | PlayStation |
+| Saves: battery, PS1/PS2/DC/GC/N64 memory cards, Xbox HDD saves, Switch 2 saves | yes (native via browser cores or server streaming; IndexedDB fallback when Save Sync is off) | yes (local disk fallback when Save Sync is off) |
+| Savestates on the server | yes | yes, except large file-backed states (such as Xbox), which stay on the device |
 | The list of saves, to take another into use | yes | yes |

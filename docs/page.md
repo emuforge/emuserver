@@ -17,9 +17,9 @@ canvases and a few messages.
 
 ## How the app runs in a page
 
-`web-ui/` is a small Rust crate around the `frontend` library. It has about eighty functions with names such as `ef_point`,
-`ef_pads` and `ef_set_games`, and imports nothing: no bindings, no framework, and nothing of a browser. All it has is its
-memory and those functions.
+`web-ui/` is a small Rust crate around the `frontend` library. It exports over a hundred C-ABI functions with names such
+as `ef_point`, `ef_pads`, `ef_set_games`, and `ef_set_locale`, and imports nothing: no bindings, no framework, and
+nothing of a browser. All it has is its memory and those functions.
 
 That makes the way of talking simple. The page **tells** it what happened: the pointer moved, these buttons are held, this
 answer came from the server. Then it **asks** what is wanted: `ef_take_launch` says which game to start,
@@ -62,12 +62,19 @@ each of the screen's, so the browser scales nothing and the picture stays sharp.
 
 ## How a game runs
 
-The core runs in a worker of its own, at the console's own speed. For each frame, the worker is given what the players hold,
-steps the core, and hands over the picture and the sound. A page that is busy misses a picture, and the game does not fall behind.
+The core runs in a worker of its own, at the console's own speed. For each frame, the worker is given what the players
+hold, steps the core (using `MessageChannel` for zero-delay catch-up ticks), and hands over the picture and the sound.
+GPU-accelerated WebAssembly cores (`n64emu`, `dcemu`) pair with a sidecar `<id>-gpu.mjs` renderer and synchronize GPU
+packet presentation to `requestAnimationFrame`. A page that is busy misses a picture, and the game does not fall behind.
 Sound goes to an audio worklet, which plays it with little delay.
 
 A quick press is held for three frames at least, as a busy page can tell of a press and its end at once, and some games look at
 the buttons only every second frame.
+
+`web/i18n.js` resolves the browser's `navigator.languages` across all 16 supported locales, forwards the hint to WASM
+via `ef_set_locale`, and honors any explicit `language = <code>` override stored in `settings.txt`. When **Save Sync**
+is disabled for a profile or App Key, browser saves and savestates are persisted locally in IndexedDB
+(`emuserver-local-saves-v1`) instead of being uploaded to the server.
 
 ## What the browser keeps
 

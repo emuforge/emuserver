@@ -49,7 +49,7 @@ in the container can write to them.
 ## The first sign-in
 
 1. Open `https://yourhost:8443`. The server made its certificate itself, so the browser asks if you trust it.
-2. Get the root key, which is the admin's:
+2. Get the server key (stored in `/config/root_key`), which is the admin's:
 
    ```bash
    docker exec emuserver cat /config/root_key
@@ -57,8 +57,8 @@ in the container can write to them.
 
 3. Paste it into the page. Your games are listed at once, and get their names and emulators while you look.
 
-Keep the root key for yourself. Other people and devices get [keys of their own](people.md). A browser stays signed
-in for 30 days.
+Keep the server key for yourself. Other people and devices get [profiles and keys of their own](people.md). A browser
+stays signed in for 30 days.
 
 ## What happens at the first start
 
@@ -328,8 +328,8 @@ See [How games stream from the server](streaming.md#transports-websockets-webtra
 ## What to back up
 
 `/config`. It has the saves of everybody, the profiles and keys, your own names and pictures, and the settings. What
-can be had again is in `web-cores`, `cores` and `pictures`. Stop the container first, or use a snapshot, as its
-databases are written to while it runs.
+can be had again is in `web-cores`, `cores`, `cache`, `docs_cache` and `pictures`. Stop the container first, or use a
+snapshot, as its databases are written to while it runs.
 
 ## What can be set
 
@@ -340,7 +340,7 @@ databases are written to while it runs.
 | `EMUSERVER_PUBLIC_URL` | The address that people open, for keys, QR codes and links. Without it, it is the one that you opened. |
 | `EMUSERVER_TRUSTED_PROXIES` | The [reverse proxy](reverse-proxy.md#what-to-add) in front of it, by name or address. |
 | `EMUSERVER_BAN_SECONDS` | How long an address that guesses keys is [banned](internet.md#bans): an hour, without it. |
-| `EMUSERVER_CORE_DOWNLOADS` | `off`: no emulators are downloaded, and those in `/config/own-cores` are used. |
+| `EMUSERVER_CORE_DOWNLOADS` | `off`: no emulators are downloaded, and browser/native cores in `/config/own-cores` are used. |
 | `EMUSERVER_STREAM_CPU` | `true`: streams are encoded on the CPU even where there is a GPU. |
 | `DRI_NODE` | Optional: DRM render node (for example `/dev/dri/renderD129`) used for hardware video encoding on multi-GPU hosts. |
 | `EMUSERVER_WEBTRANSPORT` | `true`: enables the opt-in QUIC/HTTP/3 WebTransport UDP streaming listener (publish `8443:8443/udp`). |

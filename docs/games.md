@@ -36,23 +36,25 @@ These are some of the names that are known, and spaces, dashes and capitals do n
 | Vectrex | `vectrex` | `.vec` `.bin` |
 | Arcade | `arcade`, `mame`, `fbneo` | MAME's ZIPs |
 
-A cartridge can be in a `.zip`. Discs are `.chd`, `.cue` with its files, or either in a `.zip`.
+A cartridge can be in a `.zip`. Discs are `.chd`, `.cue` with its files, Dreamcast `.gdi`/`.cdi`, GameCube
+`.rvz`/`.wia`/`.gcm`/`.ciso`/`.gcz`, PlayStation 2 `.iso`, Xbox `.iso`/`.xiso`/`.cci`, or `.chd`/`.cue` in a `.zip`.
 
 Folders in a console's folder are fine, up to three deep: one for each disc, for a region or for a series. A folder
 with a file `noload.txt` in it is left out.
 
 ## Discs
 
-**`.chd` is the best choice:** it is one file, about half as large, and it is [read in parts](discs.md), so the game
-starts at once. `.cue` with its files is read in parts too. A disc in a `.zip` is fetched whole before it starts.
+**`.chd` is the best choice for CD/DVD consoles** (and `.rvz` for GameCube, `.cci` for Xbox): it is one file, about
+half as large, and it is [read in parts](discs.md), so the game starts at once. `.cue` and `.gdi` sets with their
+track files are read in parts too. A disc in a `.zip` is fetched whole before it starts.
 
 The discs of one game belong together when their names differ only by `(Disc 1)`, `(Disc 2)`. An `.m3u` with their
 names works too.
 
 ## New games
 
-Choose **Settings → Library → Rescan All Folders**, or start the container again. Everybody who has the page or the app
-open sees the new games at once.
+Choose **Settings → Library → Rescan All Folders**, or start the container again. A live rescan banner reports progress
+and added/removed counts, and everybody who has the page or the app open sees the new games at once.
 
 More folders are added in **Settings → Server**. They have to be in the container, so give it another volume first.
 

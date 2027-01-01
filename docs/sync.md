@@ -16,8 +16,9 @@ disagree.
 
 ## Saves
 
-A save has a kind (a battery, a memory card, an Xbox game's folders, a savestate), the game it belongs to, its date, the device, and the core and
-build that wrote it. The game is known by its content, so a save finds it under any file name.
+A save has a kind (a battery, a PlayStation / PlayStation 2 / Dreamcast / GameCube / N64 memory card, Xbox HDD title
+folders, a Switch 2 save archive, or a savestate), the game it belongs to, its date, the device, and the core and build
+that wrote it. The game is known by its content, so a save finds it under any file name.
 
 **One save of each kind is in use.** Before a game starts, the app compares three things by their SHA-256: the save that is here, the one in use on
 the server, and the one that both had the last time.
@@ -37,8 +38,10 @@ seen**: this device's save goes there first, and only then does another one take
 After the game, what it kept goes to the server, if it changed. If the server cannot be reached, the game still starts with the save that is here, and
 the comparison does the right thing the next time.
 
-**In a browser** there is no save on the device. The page fetches the one in use, gives it to the core, and sends what the game writes: at most every
-five seconds, and at the end.
+**In a browser,** the page fetches the save in use, gives it to the core, and sends what the game writes: at most every
+five seconds, and at the end. When an admin disables **Save Sync** (`allow_save_sync: false`) for a profile or App Key,
+the browser keeps saves and savestates locally in IndexedDB (`emuserver-local-saves-v1`) instead of reading or writing
+on the server.
 
 **One time of play is one save.** A game that saves twenty times in an evening writes over the same one. The next evening is another.
 

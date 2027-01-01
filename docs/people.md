@@ -95,13 +95,14 @@ curl -X PATCH https://games.example.com/api/server/profiles/ID \
 
 | | Admin | An admin's device (with a key) | Others | A guest with a link |
 |---|---|---|---|---|
-| Play and save, their own settings | yes | yes | yes | no |
-| Open a room, and stream | yes | yes | yes | no |
-| Be in a room | yes | yes | yes | the link's room alone |
-| See the other profiles, folders and keys | yes | yes | no | no |
+| Play and save, their own settings | yes | yes | yes (subject to profile/key capabilities) | no |
+| Open a room, and stream | yes | yes | yes (when permitted) | no |
+| Be in a room | yes | yes | yes (when permitted) | the link's room alone |
+| Create and revoke own Level-2 App Keys | yes | no | when `can_issue_keys` is enabled | no |
+| See the other profiles, folders and all keys | yes | yes | no | no |
 | Change names and pictures of games | yes | yes | no | no |
 | Folders, emulators, making and deleting profiles | yes | yes | no | no |
-| Keys, logins, sign-in settings | yes | no | no | no |
+| Admin-wide keys, logins, sign-in settings | yes | no | no | no |
 
 A phone that is lost can so make no new keys for whoever finds it: revoke its key, and it is out.
 

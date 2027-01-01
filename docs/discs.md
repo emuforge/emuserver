@@ -11,7 +11,10 @@ sends what the game asks for, when it asks, and the game starts at once, in a br
 | Mega CD | the same | the same |
 | PC Engine CD | the same | the same |
 | Neo Geo CD | `.chd`, `.cue` with its files | the same |
-| Xbox | not in browsers | `.iso`, `.xiso`, `.cci` |
+| Dreamcast | `.chd`, `.gdi` with its tracks, `.cdi`, `.cue` with its files, `.iso`, `.m3u` (or **Stream** from server) | the same |
+| PlayStation 2 | runs on server via **Stream** | `.chd`, `.iso`, `.cue` with its files |
+| GameCube | runs on server via **Stream** | `.rvz`, `.wia`, `.iso`, `.gcm`, `.ciso`, `.gcz` |
+| Xbox | runs on server via **Stream** | `.iso`, `.xiso`, `.cci` |
 
 It is one mechanism for all of them. No console has a way of its own, and a new emulator with discs has streaming from its first
 build.
@@ -49,6 +52,7 @@ kind of image into one thing: a disc with tracks, of which any sector can be rea
 | It reads | What it does |
 |---|---|
 | `.cue` with its files | Reads the sheet, and then each track in its own file or at its place in a large one. |
+| `.gdi` with its tracks, `.cdi` | Reads Dreamcast GD-ROM / CDI track layouts and streams companion track files on demand. |
 | `.chd`, CDs and DVDs | Reads the map once, and unpacks only the piece that a sector is in. |
 | `.chd`, hard disks | The same, for arcade machines. |
 | `.iso` | Reads sectors as they are. |
@@ -64,7 +68,8 @@ It also does what a real disc has and an image may leave out:
 
 It knows no console. The speed of the drive, its errors and its timing belong to each emulator.
 
-The Xbox's `.cci` is read by xbemu itself, through the same sources.
+Xbox `.cci` images (`xbemu`) and GameCube compressed/raw containers (`.rvz`, `.wia`, `.gcm`, `.ciso`, `.gcz` in `gcemu`)
+are read by their own cores through the same `ReadAt` streaming sources.
 
 ## Why CHD fits so well
 
@@ -145,4 +150,3 @@ computer can serve many players, and the games are never written to.
 
 - Changing discs while a game runs works for the PlayStation.
 - Arcade games with a hard disk or CD of their own do not come from a server.
-- DVD consoles that emuforge adds later use the same way: forge-disc reads their discs already.

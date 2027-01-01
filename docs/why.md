@@ -26,8 +26,9 @@ The page's screens are the app's, from the same source. A theme, a menu or a fix
 
 An emuforge emulator is one core in Rust, and that core is built for Linux, Windows, macOS, Android, iOS and WebAssembly. A
 browser is one of the places that a release is built for, on the same day as the others. There is no port that is months
-behind. The 6 heavier 3D consoles (N64, Xbox, PlayStation 2, Dreamcast, GameCube, and Switch 2) stream from the server
-to browsers and run natively in the app.
+behind. 22 of the 26 emulators run locally in browsers as WebAssembly (including GPU-accelerated N64 and Dreamcast on
+browsers with a hardware GPU), and the 4 native-only 3D consoles (Xbox, PlayStation 2, GameCube, and Switch 2) stream
+from the server to browsers while all 26 run natively in the app.
 
 Performance is a top priority, as many people play on small computers. What makes a core faster makes it faster in a
 browser too.

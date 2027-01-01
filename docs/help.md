@@ -22,9 +22,10 @@ docker logs -f emuserver
 ## A game is there, but does not start
 
 - **"the server has no ... for browsers yet":** it could not get the emulator. `docker logs` says why. **Settings → Cores →
-  Check Now** tries again.
-- **N64 and Xbox** games run on the server for a browser: choose **Stream** ([streaming](streaming.md)). The [app](app.md) plays
-  them itself.
+  Check Now** tries again, and **Refresh** reconciles cores added or removed in `/config/own-cores`.
+- **Xbox, PlayStation 2, GameCube, and Switch 2** games run on the server for a browser: choose **Stream**
+  ([streaming](streaming.md)). **N64 and Dreamcast** play locally in browsers with a hardware GPU and also use
+  **Stream** on phones or browsers in CPU-drawing mode. The [app](app.md) plays all 26 systems locally.
 - **An arcade game** needs its whole set, with the files of its parent. A game that also needs a hard disk or CD
   (`.chd` in a folder of its own) does not play from a server yet.
 

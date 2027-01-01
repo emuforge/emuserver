@@ -4,9 +4,10 @@
 
 | Folder | What it has |
 |---|---|
-| `server/` | The program: the library, people and keys, saves, metadata, and the files of the page. |
+| `server/` | The program: the library, people and keys, saves, metadata, streaming/rooms registry, and the files of the page. |
+| `session/` | `emuserver-session`: one streamed game, an emulator (`forge-c`) and a Selkies stream. |
 | `web-ui/` | The frontend's screens as WebAssembly, for the page. |
-| `web/` | The page around them: input, the cores' workers, sound and pictures. `tools/icons.sh` makes `web/icons/` from the logo. |
+| `web/` | The page around them: input, 16-locale chrome, the cores' workers, sound, WebTransport, and pictures. `tools/icons.sh` makes `web/icons/` from the logo. |
 | `root/`, `Dockerfile` | The container. |
 | `tools/` | Building, packaging and checks. |
 
@@ -33,10 +34,14 @@ EMUSERVER_ROMS_DIR="$HOME/Roms" ./target/release/emuserver
 | `EMUSERVER_CERT`, `EMUSERVER_KEY` | `ssl/cert.pem`, `ssl/cert.key` in the data folder | Read again when they change. |
 | `EMUSERVER_DATA_DIR` | `~/.local/share/emuserver` | Everything that it keeps, with the root key and other secrets: never a folder of a repository. |
 | `EMUSERVER_ROMS_DIR` | `./roms` | Game folders, with `:` between them. |
-| `EMUSERVER_CORES_DIR` | `./cores` | Cores of your own (`<id>.wasm`, plus optional `<id>-gpu.mjs`), in place of the hub's. |
+| `EMUSERVER_CORES_DIR` | `./cores` | Cores of your own (`<id>.wasm`, optional `<id>-gpu.mjs`, and native `lib<id>_libretro.so`), in place of the hub's. |
+| `EMUSERVER_NATIVE_CORES_DIR` | none | Extra directory searched for native `forge-c` shared libraries when running `emuserver-session` locally. |
+| `EMUSERVER_SESSION_BIN` | `emuserver-session` beside `emuserver` | Path to the `emuserver-session` binary. |
+| `EMUSERVER_STREAM_CPU` | off | `true`: force CPU video encoding for streams even when a GPU is available. |
 | `EMUSERVER_WEB_DIR` | `./web` | The page. |
 | `EMUSERVER_PUBLIC_URL` | the request's | The address that keys are for. |
 | `EMUSERVER_CORE_DOWNLOADS` | on | `off`: nothing comes from the hub. |
+| `EMUSERVER_DOCS_BASE_URL` | GitHub raw `emuforge` | Base URL used by `/api/docs/{repo}/{path}` (useful for local doc proxy tests). |
 | `EMUSERVER_WEBTRANSPORT` | off | `true`: enables the shared QUIC/HTTP/3 WebTransport UDP listener on the HTTPS port (`8443/udp` in Docker). |
 | `EMUSERVER_WEBTRANSPORT_PORT` | none | Enables WebTransport on this UDP port and advertises it in offers (for reverse-proxy setups). |
 | `EMUSERVER_ROOM_TIMES` | `120,60,600,60,10,25,300` | For tests, in seconds: how long someone at a room's door waits for the host, may not ask again after a no, and after being removed; how long a room with others in it waits for its host; how often a quiet socket is pinged, and how long one may be silent; how long a paused game waits for its host. |
@@ -91,5 +96,8 @@ are: the same base, `root/` with the services of s6, and the program runs as `ab
 Each push to `main` builds and tests everything, and makes a pre-release by the commit's name and the
 images `dev` and `<commit>`.
 
-For a stable one, write it into `releases.md`, set the version in `Cargo.toml`, and push an annotated
-tag `0.0.0` whose message is the release notes. Its images are `0.0.0` and `latest`.
+For a stable release, write the `## <VERSION>` section at the top of `docs/releases.md`, bump the
+version in `Cargo.toml` and `session/Cargo.toml`, verify `tools/check.sh`, and cut the annotated tag
+with `./harness release emuserver <VERSION>` (or `--with-main` to push `main` and the tag together).
+CI publishes the GitHub Release with clean `SHA256SUMS`, build provenance attestations, showcase
+media/demo archives, and the container images `<VERSION>` and `latest`.

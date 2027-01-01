@@ -23,10 +23,12 @@ curl -k -H "Authorization: Bearer $KEY" https://yourhost:8443/api/games
 | `GET` | `/api/auth/config` | public | The ways in that the server offers. |
 | `GET` | `/api/auth/oidc/login`, `/api/auth/oidc/callback` | public | The way to an OpenID Connect provider, and back ([signing in](signin.md)). |
 | `GET` | `/api/auth/proxy`, `/api/rooms/proxy-check` | public | Which made-up sign-in headers arrived: the check of a proxy that signs people in. Configured header names (`headers`) are included only for signed-in callers, and `forged` is populated only from trusted proxies. |
-| `GET` | `/api/cores` | auth | The cores that play in a browser: sizes, release (`tag`, `channel`), the releases that there are (`stable`, `nightly`), the channel that is `wanted`, and what each says of itself (`hello`). |
-| `PUT` | `/api/cores/{id}/channel` | admin | Takes a core from another channel: `{"channel": "stable"}`, `"nightly"`, or `"own"` for the one in the folder of own cores. |
-| `POST` | `/api/cores/check` | admin | Looks for newer cores now. |
+| `GET` | `/api/cores` | auth | The cores that play in a browser: sizes, release (`tag`, `channel`), the releases that there are (`stable`, `nightly`), the channel that is `wanted`, whether an `own` build exists, `requires_gpu` / `gpu_script`, and what each says of itself (`hello`). |
+| `PUT` | `/api/cores/{id}/channel` | admin | Switches an emulator's browser `.wasm` and/or native streaming `.so` core to another channel: `{"channel": "stable"}`, `"nightly"`, or `"own"` for the build in `/config/own-cores`. |
+| `POST` | `/api/cores/refresh` | admin | Reconciles browser (`own-cores/`, `web-cores/`) and native (`cores/`, `own-cores/`) cores against disk without contacting the release hub, returning `{ ok, browser_cores, native_cores, own_cores, total_cores, added, updated, removed, changed }`. |
+| `POST` | `/api/cores/check` | admin | Reconciles disk and queries the release hub for newer browser and native cores now, returning `{ ok, online, browser_cores, native_cores, total_cores, updated, error }`. |
 | `GET` | `/api/cores/coming` | auth | The emulators whose first core the server is still getting: a game of theirs that is started waits for it. |
+| `GET` | `/api/cores/{id}/gpu.mjs` | auth | Optional packed sidecar GPU renderer script for GPU-accelerated WebAssembly cores (`n64emu`, `dcemu`); `?v=` is its content hash. |
 | `GET` | `/api/cores/{id}` | auth | The core, packed; `?v=` is its version, and that address never changes what it has. |
 | `GET` | `/api/games` | auth | Each permitted game's file (`frontend::remote::RemoteGame`), filtered by role, `allowed_systems`, Kids catalog, and (for strictly web-only non-streaming accounts) installed `.wasm` cores. |
 | `GET` | `/api/events` | auth | Server-sent events ([below](#events)). |
@@ -40,6 +42,7 @@ curl -k -H "Authorization: Bearer $KEY" https://yourhost:8443/api/games
 | `GET` | `/api/saves` | auth | All of a person's saves, by game (`[]` when `allow_save_sync` is `false`). |
 | `GET/DELETE` | `/api/saves/{id}` | auth | A save's bytes (`404` when `allow_save_sync` is `false`); or deletes it (`403` when `allow_save_sync` is `false`). |
 | `POST` | `/api/saves/{id}/use` | auth | Every device plays on with this save (`403` when `allow_save_sync` is `false`). |
+| `GET/PUT` | `/api/saves/{id}/picture` | auth | Serves or uploads the savestate thumbnail PNG for save `{id}` (`404`/`403` when `allow_save_sync` is `false`). |
 | `POST` | `/api/library/rescan`, `/api/server/rescan` | admin | Re-scans read-only folders, broadcasts SSE `rescan` status (`scanning` / `complete` / `error`), and returns `{ ok, games, total, added, removed, message }`. |
 | `GET` | `/api/server/info` | auth | Live server overview, public URL, active profile, `role`, `can_issue_keys`, `permissions`, and `kids_games`. Admins see all folders/profiles/keys; profiles with `can_issue_keys` see their own Level-2 App Keys. |
 | `GET/POST` | `/api/server/profiles` | auth/admin | Lists virtual-user profiles (`role`, `can_issue_keys`, `permissions`, `key_count`; non-admins see only their own), or (admin) creates one with baseline access policy and immediately mints its primary Profile Key (`{ profile, key, pairing_string, browser_url, key_info }`). |

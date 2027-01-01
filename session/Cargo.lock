@@ -1337,7 +1337,7 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
 name = "emuserver-session"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -1602,6 +1602,7 @@ checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
 name = "forge-app"
 version = "0.1.0"
 dependencies = [
+ "ab_glyph",
  "android-activity",
  "block2 0.6.2",
  "cpal",

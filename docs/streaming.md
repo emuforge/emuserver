@@ -67,9 +67,9 @@ and then costs nothing.
 
 Every setting is in the menu over a streamed game, under **Streaming**, and each starts on **Auto**:
 
-- **Transport** (shown only when `EMUSERVER_WEBTRANSPORT=true` and the client passes the UDP smoke test) switches
-  this device between **WebSockets** (TCP) and **WebTransport** (low-latency QUIC/UDP with FEC) without restarting the
-  game.
+- **Transport** (shown only when `EMUSERVER_WEBTRANSPORT=true` or `EMUSERVER_WEBTRANSPORT_PORT` is set and the client
+  passes the UDP smoke test) switches this device between **WebSockets** (TCP) and **WebTransport** (low-latency
+  QUIC/UDP with FEC) without restarting the game.
 - **Stream scaling** draws the game at the size it takes on your screen, the way the app draws it in a window. The page
   tells the server the game's size on your screen in real pixels, after the **Video** settings (the shape of the
   picture, whole steps), and the server draws exactly that, with sharp pixels: whole steps stay hard-edged, and only
@@ -107,10 +107,13 @@ A streamed game can be a room that others play in, watch and talk in: [Playing t
 
 ## In the code
 
-- `session/`: `emuserver-session`, one emulator and one Selkies stream. `runner.rs` runs the emulator, sizes each frame
-  (`forge_app::stream`, the one rule for sizes and bitrates), and says how much of it changed. `capture.rs` stands for
-  Selkies' capture, and keeps the encoder settings the game's menu chose when Selkies starts it again. Selkies comes
-  from its own repository at the commit `session/Cargo.toml` pins.
+- `session/`: `emuserver-session`, one emulator and one Selkies stream. `main.rs` wires Selkies' `WsService`,
+  `AppEncoderKnobs`, and app-managed primary congestion control over a private Unix domain socket; `runner.rs` runs the
+  emulator, sizes each frame (`forge_app::stream`, the one rule for sizes and bitrates), tracks live FPS, dispatches
+  DMA-BUF or CPU frames onto the dedicated encode thread, and broadcasts resize events only when encoded output
+  dimensions change; `audio.rs` paces `Pace::Own` cores at their native sound rate and resamples audio to 48 kHz for
+  `pcmflux`; `game_ws.rs` handles buttons, pause menu control, and live encoder knobs. Selkies comes from its own
+  repository at the commit `session/Cargo.toml` pins.
 - `server/src/streams.rs`: starts and ends sessions. `server/src/wt.rs`: shared `quinn` QUIC/HTTP/3 WebTransport
   listener, ephemeral 13-day ECDSA certificate rotation, UDP smoke-test probe, and `selkies-wt` FEC bridge to each
   session's private Unix socket.

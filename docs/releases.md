@@ -1,35 +1,133 @@
 # Releases
 
-## 0.1.5
+## 0.2.0
 
-### What is new
+**emuserver leaves alpha.** This milestone aligns emuserver across all 26 emuforge emulators (each now shipping stable
+releases) and `emuforge` frontend `0.3.0`, adding GPU-accelerated browser WebAssembly cores, opt-in QUIC/HTTP/3
+WebTransport streaming with Reed-Solomon FEC, a two-level Profile and App Key access-control model with Kids mode and
+a Save Sync trust boundary, 16-language localization, a built-in documentation viewer, unified browser/native core
+channel management, Selkies streaming engine upgrades, and comprehensive front-door security hardening.
 
-- **Dreamcast (`dcemu`), GameCube (`gcemu`), and Switch 2 (`nx2emu`):** full library discovery, default server-side
-  streaming, Dreamcast VMU and GameCube memory card sync (`cards/port1.sav`, `cards/port2.sav`), Switch 2 `saves/`
-  archive persistence across streaming sessions, and persistent `programs/` cache symlinks alongside `shaders/` and
-  `hot/`. All 26 emuforge emulators are now aligned between `frontend` and `emuserver`.
-- **Selkies HEAD sync (`ac3d326b3`):** updated `emuserver` (`selkies-wt`) and `emuserver-session` (`selkies`,
-  `pixelflux`, `pcmflux`) with GPU DMA-BUF/VA-API/VCN/x264 encoder fixes (including refusing Intel Battlemage
-  compressed DMA-BUFs on iHD VA-API), zero-copy `PushAudioEncoder::push_i16` + panic recovery, congestion control
-  improvements (padding trains, stall resilience, slow-reader audio bounds), and security hardening.
-- **Proxy-safe stream RTT probes (`_ping,1`):** `web/stream-worker.js` now advertises `_ping,1` and responds to
-  Selkies' `_ping,<n>` probes with `_pong,<n>`, keeping RTT measurements accurate behind reverse proxies that terminate
-  WebSocket protocol pings.
+### New systems and GPU-accelerated browser cores
 
-### Fixed
+- **Dreamcast (`dcemu`), GameCube (`gcemu`), and Switch 2 (`nx2emu`):** full library discovery, disc/container
+  identification, on-demand disc streaming (including Dreamcast `.gdi` with companion track resolution and `.cdi` in
+  both browsers and the app, plus GameCube `.rvz`/`.wia`/`.gcm`/`.ciso`/`.gcz` in the app), Dreamcast VMU and GameCube
+  memory card sync (`cards/port1.sav`, `cards/port2.sav`), Switch 2 `saves/` archive persistence across streaming
+  sessions, and persistent `programs/` cache symlinks alongside `shaders/` and `hot/`. All 26 emuforge emulators are
+  now aligned between `frontend` and `emuserver`.
+- **GPU-accelerated WebAssembly cores in browsers (`n64emu`, `dcemu`):** 22 of the 26 emulators now run locally in the
+  browser as WebAssembly. `emuserver` packs and serves companion `<id>-gpu.mjs` GPU renderer scripts
+  (`/api/cores/{id}/gpu.mjs`), exposes `requires_gpu` metadata, automatically hides local browser Play when a browser
+  falls back to CPU drawing (`?draw=cpu` or software WebGL) while keeping server-side streaming available, synchronizes
+  GPU packet presentation to `requestAnimationFrame`, and uses zero-delay `MessageChannel` worker catch-up ticks.
 
-- **Front-door auth and proxy hardening:** parse `X-Forwarded-For` right-to-left on raw bytes so client-injected
-  garbage or non-ASCII bytes on the left cannot evade IP bans behind a trusted reverse proxy; restrict untrusted-proxy
-  lockout grace to non-internet peers so direct internet clients cannot bypass lockouts or bans with a forged
-  `X-Forwarded-For` header; treat unexpected HTTP statuses (`204`/`205`, `301`/`308`, `400`/`404`/`405`, `5xx`) during
-  forward-auth self-checks as `unreachable` instead of `guarded`; hide configured proxy header names on `/api/auth/proxy`
-  from unauthenticated callers and clear `forged` for untrusted peers; validate live session `?wt=` tickets (and stream
-  ownership) before upgrading `/webtransport/line` WebSockets; require active accounts on `/api/webtransport/probe`; and
-  remove the redundant `x-forwarded-proto` insert on direct HTTPS connections.
-- **Touch controls in a co-op room:** in the browser, the buttons and sticks are drawn where they are pressed, above
-  the room's bar. They were stretched over the whole height of the page.
-- **An invite link to a room that has ended:** the page says that the room has ended or the link is no longer valid,
-  in place of loading without end.
+### Opt-in WebTransport (QUIC / HTTP/3 UDP streaming)
+
+- **Shared QUIC/HTTP/3 UDP listener (`EMUSERVER_WEBTRANSPORT`, `EMUSERVER_WEBTRANSPORT_PORT`):** opt-in low-latency
+  UDP streaming with Reed-Solomon FEC video datagrams (`selkies-wt`, `web/wt-socket.js`, `web/wt-repair.js`), unreliable
+  Opus audio datagrams, and companion liveness WebSockets. Uses an auto-rotating 13-day ECDSA certificate pinned by
+  SHA-256 hash (`serverCertificateHashes`) so WebTransport works even when HTTPS uses a self-signed certificate, and
+  supports direct UDP (`8443/udp`) or a dedicated UDP port behind an HTTP reverse proxy
+  ([install guide](install.md#webtransport-optional-low-latency-udp-streaming),
+  [streaming](streaming.md#transports-websockets-webtransport-webrtc)).
+- **Automatic UDP smoke test and single-encode Co-op mixing:** browsers (`POST /api/webtransport/probe`) and the native
+  app verify real QUIC/UDP datagram round-trips before showing **Transport** (`WebSockets` / `WebTransport`) in
+  **Menu -> Streaming**, switch transports live without restarting the game, persist the preference across launches and
+  co-op joins, and mix WebTransport and WebSocket participants off the same single encode in Co-op rooms (tagging TCP
+  fallback participants with a `WebSockets` / `WS` badge). Clients without WebTransport support (such as Safari/iOS) or
+  behind HTTP tunnels stay on WebSockets automatically.
+
+### Access control: Profiles, App Keys, Kids mode, and Save Sync boundary
+
+- **Two-level virtual-user access model ([People and devices](people.md)):**
+  - **Level-1 Profiles** act as key-based virtual users with a baseline access policy (`role`: `admin`, `user`, or
+    `kids`, `can_issue_keys`, capability flags, `allowed_systems`, and Kids settings) and mint a primary **Profile Key**
+    (`efk_...`) on creation with QR code, browser link, and pairing string, plus one-click **Regen Key** rotation
+    (`POST /api/server/profiles/{id}/regenerate-key`) that cuts stale sessions without affecting child App Keys.
+  - **Level-2 Scoped App Keys** allow profiles with **Can create own app keys** (`can_issue_keys: true`) to mint, edit,
+    and revoke narrower device keys strictly bounded by `intersect(profile_policy, key_permissions)` so privilege
+    escalation is impossible.
+  - Removed legacy kiosk, switch-profile, and kids passkey flows in favor of the unified role and policy model.
+- **Kids catalog and external login defaults:** admins can tag or untag games from the library (**Add to Kids** /
+  **Remove from Kids**, `/api/kids/games`) to curate what `kids` profiles see, and configure a default profile policy
+  (`EMUSERVER_NEW_USER_POLICY` or **New User Default Policy** in **Settings -> Server -> Sign-in**) for newly created
+  OIDC and forward-auth logins.
+- **Save Sync trust boundary (`allow_save_sync`) and local save fallback:** disabling **Save Sync** on a profile or App
+  Key blocks server save/savestate reads and writes and runs streamed sessions with ephemeral storage (never staging or
+  persisting DB saves), falling back cleanly to browser IndexedDB (`emuserver-local-saves-v1`, separate from ROM cache
+  clearing) or local disk in the native app.
+- **CLI key management:** added `emuserver key create`, `list`, and `revoke` for scripting and headless setup.
+
+### Localization and built-in documentation viewer
+
+- **16-language localization:** web chrome (`web/index.html`, `web/app.js`, `web/i18n.js`, `web/translations.js`) and
+  the embedded WASM frontend are translated across 16 locales (`en`, `es`, `pt`, `fr`, `de`, `it`, `nl`, `pl`, `ru`,
+  `tr`, `vi`, `da`, `ja`, `zh-CN`, `zh-TW`, `ko`), resolving `navigator.languages`, forwarding to WASM
+  (`ef_set_locale`), and honoring `language = <code>` overrides in `settings.txt`.
+- **In-app documentation viewer (`Settings -> Docs`):** `/api/docs/{repo}/{path}` proxies and caches official emuforge
+  markdown documentation for `emuserver`, `frontend`, and every official emulator in `<data_dir>/docs_cache/` for 24
+  hours, with stale-cache fallback when upstream is unreachable.
+
+### Core management, streaming engine, and UX improvements
+
+- **Unified browser and native core channels ([The emulators](cores.md)):** **Settings -> Cores** (sorted
+  alphabetically) now switches both browser `.wasm` cores and native `forge-c` streaming cores together across **Own
+  Build**, **Stable**, and **Nightly**. `/config/own-cores` accepts `.wasm`, `<id>-gpu.mjs`, and native `.so` builds;
+  **Refresh** (`POST /api/cores/refresh`) and **Check Now** (`POST /api/cores/check`) reconcile added, modified, or
+  deleted core files on disk without restarting and return structured summaries.
+- **Selkies streaming engine upgrades (`ac3d326b3`):**
+  - Adopted Selkies `AppEncoderKnobs`, app-managed primary congestion control, isolated `WsService` helpers, live FPS
+    tracking, and dimension-change-only stream resize broadcasts.
+  - Updated `selkies`, `selkies-wt`, `pixelflux`, and `pcmflux` with GPU DMA-BUF/VA-API/VCN/x264 encoder fixes
+    (including refusing Intel Battlemage compressed DMA-BUFs on iHD VA-API), zero-copy `PushAudioEncoder::push_i16`
+    with panic recovery, and congestion-control improvements (padding trains, stall resilience, slow-reader audio
+    bounds).
+  - Paced `Pace::Own` streaming audio sinks at each core's native `sound_rate` with 48 kHz resampling, and added
+    proxy-safe `_ping,1` / `_pong` RTT probes in `web/stream-worker.js` so reverse proxies terminating WebSocket
+    protocol pings do not skew congestion control.
+- **Browser UX and container polish:**
+  - Added staged login boot spinner, live folder rescan SSE status with `total` / `added` / `removed` counts, gzip
+    uncompressed progress tracking (`X-Uncompressed-Length`), save-state and disc busy dialogs with a **Cancel** button
+    and request abort, in-game fullscreen toggles executed inside the user gesture with synchronized browser state, and
+    native client download links in the web UI.
+  - Added `arm64` V4L2 and SBC video driver packages to the container image and updated NVIDIA driver setup guidance for
+    host drivers **580+** and **595.80+** ([A GPU for streaming](install.md#a-gpu-for-streaming)).
+
+### Security hardening and fixes
+
+- **Front-door auth, proxy, and WebTransport hardening:**
+  - Parse `X-Forwarded-For` right-to-left on raw bytes so client-injected left-side or non-ASCII bytes cannot evade IP
+    bans behind a trusted reverse proxy.
+  - Restrict untrusted-proxy lockout grace to non-internet peers so direct internet clients cannot bypass lockouts or
+    bans with a forged `X-Forwarded-For` header.
+  - Treat unexpected HTTP statuses (`204`/`205`, `301`/`308`, `400`/`404`/`405`, `5xx`) during forward-auth self-checks
+    as `unreachable` instead of `guarded`.
+  - Hide configured proxy header names on `/api/auth/proxy` from unauthenticated callers and clear `forged` for
+    untrusted peers.
+  - Validate live session `?wt=` tickets and stream ownership before upgrading `/webtransport/line` WebSockets, require
+    active accounts (or valid room invites/tickets) on `/api/webtransport/probe`, and remove redundant
+    `x-forwarded-proto` insertion on direct HTTPS connections.
+- **Co-op and browser fixes:**
+  - Touch controls in co-op rooms now fit cleanly above the room bar instead of stretching across the full viewport.
+  - Opening an invite link to an ended room now shows a clear ended message instead of loading indefinitely.
+  - Fixed profile modal double-prompting and stopped returning `403` on live ROM play reads when `allow_download` is
+    disabled (while keeping local library downloads gated).
+
+### Published artifacts
+
+- **Container image (multi-arch `amd64` + `arm64v8`):** `ghcr.io/emuforge/emuserver:0.2.0` and
+  `ghcr.io/emuforge/emuserver:latest`
+- **Standalone Linux archives:** `emuserver-0.2.0-x86_64-linux.tar.gz` and `emuserver-0.2.0-aarch64-linux.tar.gz`
+- **Verification:** `SHA256SUMS` and GitHub build provenance attestations (`gh attestation verify`)
+
+### Documentation
+
+[Install it and sign in](install.md) | [Your games](games.md) | [Playing](playing.md) |
+[Playing together](coop.md) | [Saves and savestates](saves.md) | [The app with your server](app.md) |
+[People and devices](people.md) | [How games stream from the server](streaming.md) |
+[How discs are streamed](discs.md) | [The emulators](cores.md) | [Architecture](architecture.md) |
+[HTTP API](api.md) | [Development](development.md)
 
 ## 0.1.4
 

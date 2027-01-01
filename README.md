@@ -10,11 +10,8 @@ any browser, plays them there, and keeps your saves and savestates for every dev
 [emuforge](https://github.com/emuforge/frontend) app pairs with it, and plays the same library with
 its native cores. Discs are read as they are needed, and not downloaded first.
 
-> [!NOTE]
-> **emuserver is in alpha.** It works, and it is new: expect rough edges, and back up `/config` before an update.
-> [The release notes](docs/releases.md) say what that means, what is there and what is not yet.
-
-It comes with no games, and its emulators need no BIOS.
+It comes with no games, and its emulators need no BIOS. Its interface is available in 16 languages
+and includes an in-app documentation viewer (**Settings -> Docs**).
 
 ## Supported Architectures
 
@@ -42,29 +39,35 @@ The application can be accessed at:
 
 It makes its own certificate when it first starts, so your browser asks if you trust it.
 
-**The first sign-in** takes the root key, which is in `/config/root_key`. The log never has it:
+**The first sign-in** takes the server key, which is in `/config/root_key`. The log never has it:
 
 ```bash
 docker exec emuserver cat /config/root_key
 ```
 
-**Other people and devices** get their own: make a profile for each person in Settings -> Server, and
-a key for each device. A key comes as a QR code, as a link for a browser, and as text for the app. In
-the app, copy that text and choose Settings -> Server -> Pair Server. The app shows the server's
-certificate and asks if you accept it.
+**Other people and devices** get their own: create a profile for each person in **Settings -> Server ->
+Profiles** to mint their primary **Profile Key** (QR code, browser link, and pairing text), and issue
+scoped **App Keys** (roles `admin`, `user`, or `kids`, per-system limits, and optional local-only saves)
+for individual devices ([how](docs/people.md)). In the app, scan the QR code or copy the pairing text
+and choose **Settings -> Server -> Pair Server**. The app shows the server's certificate and asks if
+you accept it.
 
 ### Games
 
-`/roms` has a folder for each system, with the names that other front ends use too: `nes`, `snes`,
-`genesis` or `megadrive`, `segacd`, `psx`, `n64`, `gba`, `neogeo`, `arcade` and
+`/roms` has a folder for each of the 26 supported systems, with the names that other front ends use too:
+`nes`, `snes`, `genesis` or `megadrive`, `segacd`, `psx`, `ps2`, `dc`, `gc`, `xbox`, `nx2`, `n64`,
+`gba`, `neogeo`, `arcade` and
 [many more](https://github.com/emuforge/frontend/blob/main/docs/library.md). A disc can have a folder
 of its own in there. The games are only read, and `:ro` makes sure of it.
 
 ### Streaming games from the server
 
-**Stream** runs a game on the server and sends its picture and sound, for what a device cannot run itself
-(Xbox, PlayStation 2, Dreamcast, GameCube, Switch 2, and N64 on a phone or browser). It is [Selkies](https://selkies.io/), built in: the server's GPU draws and encodes
-each frame without a copy, and every stream setting follows your screen by itself
+22 of emuforge's 26 emulators run locally in the browser as WebAssembly (including GPU-accelerated N64
+and Dreamcast on browsers with a hardware GPU). **Stream** runs any game on the server and sends its
+picture and sound: used by default for the 4 native-only 3D consoles (Xbox, PlayStation 2, GameCube,
+and Switch 2), and available for heavier 3D cores (such as N64 and Dreamcast) on phones or devices
+without a hardware GPU. It is [Selkies](https://selkies.io/), built in: the server's GPU draws and
+encodes each frame without a copy, and every stream setting follows your screen by itself
 ([how](docs/streaming.md)).
 
 #### GPU acceleration
@@ -259,11 +262,16 @@ outside the container.
 | `-e PGID=1000` | for GroupID - see below for explanation |
 | `-e TZ=Etc/UTC` | specify a timezone to use, see this [list](https://en.wikipedia.org/wiki/List_of_tz_database_time_zones#List). |
 | `-e EMUSERVER_PUBLIC_URL=` | Optional: the address that keys and QR codes are for, such as `https://games.example.com`. Without it, it is the one that you opened. |
-| `-e EMUSERVER_CORE_DOWNLOADS=` | Optional: `off`, and the emulators are not downloaded from emuforge. Those in `/config/own-cores` are used then. |
+| `-e EMUSERVER_CORE_DOWNLOADS=` | Optional: `off`, and the emulators are not downloaded from emuforge. Browser and native cores in `/config/own-cores` are used then. |
+| `-e EMUSERVER_STREAM_CPU=` | Optional: `true` forces CPU video encoding for streams even when a GPU is mounted. |
 | `-e EMUSERVER_WEBTRANSPORT=` | Optional: `true` enables opt-in QUIC/HTTP/3 WebTransport UDP streaming on the HTTPS port (`8443/udp` by default). |
 | `-e EMUSERVER_WEBTRANSPORT_PORT=` | Optional: enables WebTransport on a dedicated UDP port (for example `8443`) and advertises that port to clients, allowing WebTransport behind a TCP reverse proxy. |
 | `-v /config` | Everything that emuserver keeps: settings, people, saves, pictures, its certificate and the emulators that it downloaded. |
 | `-v /roms:ro` | Your games, a folder for each system. They are only read. |
+
+Additional options for multi-GPU selection (`DRI_NODE`), CGNAT breakout (`CLOUDFLARED_*`,
+`TAILSCALE_*`), reverse proxies (`EMUSERVER_TRUSTED_PROXIES`), and external sign-in (`EMUSERVER_OIDC_*`,
+`EMUSERVER_PROXY_AUTH_*`) are listed in [the install guide](docs/install.md#what-can-be-set).
 
 ## Environment variables from files (Docker secrets)
 
