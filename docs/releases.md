@@ -17,6 +17,13 @@
 
 ### Fixed
 
+- **Front-door auth and proxy hardening:** parse `X-Forwarded-For` right-to-left so client-injected garbage on the left
+  cannot evade IP bans behind a trusted reverse proxy; restrict untrusted-proxy lockout grace to non-internet peers so
+  direct internet clients cannot bypass lockouts or bans with a forged `X-Forwarded-For` header; reject `301`/`308`,
+  `400`/`404`/`405`, and `5xx` responses during forward-auth self-checks instead of treating them as `guarded`; hide
+  configured proxy header names on `/api/auth/proxy` from unauthenticated callers; validate `?wt=` tickets before
+  upgrading `/api/rooms/{id}/webtransport/line` WebSockets; require active accounts on `/api/webtransport/probe`; and
+  remove the redundant `x-forwarded-proto` insert on direct HTTPS connections.
 - **Touch controls in a co-op room:** in the browser, the buttons and sticks are drawn where they are pressed, above
   the room's bar. They were stretched over the whole height of the page.
 - **An invite link to a room that has ended:** the page says that the room has ended or the link is no longer valid,

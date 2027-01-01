@@ -281,7 +281,7 @@ This needs `EMUSERVER_PUBLIC_URL`, and the proxy in `EMUSERVER_TRUSTED_PROXIES`.
 |---|---|
 | `guarded` | All is well: the proxy sets the headers itself. |
 | `open` | A made-up name came through, so nobody is signed in by the headers. The proxy does not ask for a sign-in here, or it does not set one of the two headers. |
-| `unreachable` | The server could not reach the proxy to ask. Give the proxy its `aliases` as above. |
+| `unreachable` | The server could not reach the proxy to ask, or got a permanent redirect (`301`/`308`) or error status (`400`/`404`/`5xx`) instead of emuserver or a sign-in challenge. Check `EMUSERVER_PUBLIC_URL` (use the final `https://` address) and give the proxy its `aliases` as above. |
 
 `EMUSERVER_PROXY_AUTH_UNCHECKED=true` leaves the check out. Do that only where it cannot work, and after you tried
 yourself that this answers with a sign-in page or a refusal:

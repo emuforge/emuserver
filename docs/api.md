@@ -22,7 +22,7 @@ curl -k -H "Authorization: Bearer $KEY" https://yourhost:8443/api/games
 | `POST` | `/api/auth/logout` | public | Ends the browser's session. `logout_url` is where a sign-in from elsewhere ends. |
 | `GET` | `/api/auth/config` | public | The ways in that the server offers. |
 | `GET` | `/api/auth/oidc/login`, `/api/auth/oidc/callback` | public | The way to an OpenID Connect provider, and back ([signing in](signin.md)). |
-| `GET` | `/api/auth/proxy`, `/api/rooms/proxy-check` | public | Which made-up sign-in headers arrived: the check of a proxy that signs people in. |
+| `GET` | `/api/auth/proxy`, `/api/rooms/proxy-check` | public | Which made-up sign-in headers arrived: the check of a proxy that signs people in. Configured header names (`headers`) are included only for signed-in callers and trusted-proxy sign-in requests. |
 | `GET` | `/api/cores` | auth | The cores that play in a browser: sizes, release (`tag`, `channel`), the releases that there are (`stable`, `nightly`), the channel that is `wanted`, and what each says of itself (`hello`). |
 | `PUT` | `/api/cores/{id}/channel` | admin | Takes a core from another channel: `{"channel": "stable"}`, `"nightly"`, or `"own"` for the one in the folder of own cores. |
 | `POST` | `/api/cores/check` | admin | Looks for newer cores now. |
@@ -80,7 +80,7 @@ A [streamed game](streaming.md) has these, each behind the same sign-in. `{id}` 
 | Method | Path | Auth | Notes |
 |---|---|---|---|
 | `GET` | `/api/streams/capabilities` | auth | Whether this server streams, whether `webtransport` is enabled, and which consoles it supports. |
-| `POST` | `/api/webtransport/probe` | auth or `?invite=` | Issues a short-lived WebTransport offer (`{ port, hashes, ticket }`) for the client UDP datagram smoke test (`0x0B` echo). Returns `204` when WebTransport is disabled. |
+| `POST` | `/api/webtransport/probe` | auth, `?invite=`, or `?room=&ticket=` | Issues a short-lived WebTransport offer (`{ port, hashes, ticket }`) for the client UDP datagram smoke test (`0x0B` echo). Requires an active (non-held, non-disabled) account, a valid room invite, or a valid room ticket. Returns `204` when WebTransport is disabled. |
 | `GET` | `/api/streams` | auth | The streams that this person may see. |
 | `POST` | `/api/streams` | auth | Starts one: the game, and the Streaming settings it starts with. |
 | `PATCH` | `/api/streams/{id}` | auth | Changes whether others see it. |
@@ -105,7 +105,7 @@ A room is around a streamed game, and has [a bar](coop.md#the-bar). `{id}` is th
 | `GET` | `/api/rooms/{id}/ws` | auth or `?invite=` | The room's WebSocket, whose messages are forge-stream's `room`: who is there, the chat, the controllers. Someone with no invite asks with `?wants=player` or `viewer`: they hear `waiting`, and then `welcome`, or `ended` with the reason. The `ticket` in `welcome` is for the two below, and good as long as this socket is open. A room that is not there, or that this person does not see, is a `404`. A host who closes it with no code, or 1000, leaves, and the room ends; one whose connection ends in another way may open it again: within five minutes when they were alone, as their game is paused, and within one when others are in the room. |
 | `GET` | `/api/rooms/{id}/media` | `?ticket=` | The video and the sound over WebSockets. |
 | `POST` | `/api/rooms/{id}/webtransport` | `?ticket=` | Issues a one-time WebTransport offer (`{ port, hashes, ticket }`) for this room member's media stream (shares the single room encode with WebSocket members). Returns `204` when WebTransport is disabled. |
-| `GET` | `/api/rooms/{id}/webtransport/line` | `?wt=` | Companion liveness WebSocket that ends the room member's QUIC WebTransport session immediately on disconnect. |
+| `GET` | `/api/rooms/{id}/webtransport/line` | `?wt=` | Companion liveness WebSocket that ends the room member's QUIC WebTransport session immediately on disconnect. Returns `404` before upgrade when `?wt=` does not match a live ticket. |
 | `GET` | `/api/rooms/{id}/game` | `?ticket=` | The game's WebSocket, held to what this member may do: a viewer's buttons and settings are refused. |
 
 ## Events
