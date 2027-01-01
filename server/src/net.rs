@@ -247,10 +247,14 @@ pub fn client_ip(proxies: &Proxies, headers: &HeaderMap) -> Option<IpAddr> {
     }
     let all: Vec<_> = headers.get_all("x-forwarded-for").iter().collect();
     for value in all.into_iter().rev() {
-        let Ok(text) = value.to_str() else {
-            return Some(peer);
-        };
-        for one in text.rsplit(',').map(str::trim).filter(|s| !s.is_empty()) {
+        for raw in value.as_bytes().rsplit(|&b| b == b',') {
+            let Ok(text) = std::str::from_utf8(raw) else {
+                return Some(peer);
+            };
+            let one = text.trim();
+            if one.is_empty() {
+                continue;
+            }
             match one.trim_matches(['[', ']']).parse::<IpAddr>() {
                 Ok(ip) => {
                     let ip = canonical(ip);
@@ -549,6 +553,20 @@ mod tests {
             bannable(&proxies, &spoofed_left),
             Some("198.51.100.7".to_owned()),
             "client garbage on the left cannot evade IP bans"
+        );
+        let mut obs_text = from("10.0.0.5", &[]);
+        obs_text.insert(
+            "x-forwarded-for",
+            HeaderValue::from_bytes(b"\x80, 198.51.100.7").unwrap(),
+        );
+        assert_eq!(
+            client_ip(&proxies, &obs_text),
+            Some("198.51.100.7".parse().unwrap()),
+            "non-ASCII bytes on the left do not poison the proxy's appended address"
+        );
+        assert_eq!(
+            bannable(&proxies, &obs_text),
+            Some("198.51.100.7".to_owned())
         );
         let direct_spoof = from("203.0.113.9", &[("x-forwarded-for", "1.1.1.1")]);
         assert!(

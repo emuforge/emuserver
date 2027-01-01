@@ -289,6 +289,7 @@ impl Tickets {
         getrandom::fill(&mut secret).map_err(|e| format!("random ticket failed: {e}"))?;
         let now = Instant::now();
         let line = Arc::new(Line::default());
+        let register_line = matches!(kind, TicketKind::Session { .. });
         {
             let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
             waiting.retain(|t| now.saturating_duration_since(t.issued) < TICKET_LIFE);
@@ -302,7 +303,7 @@ impl Tickets {
                 line: Arc::clone(&line),
             });
         }
-        {
+        if register_line {
             let mut lines = self.lines.lock().unwrap_or_else(PoisonError::into_inner);
             lines.retain(|(_, w)| w.strong_count() > 0);
             lines.push((secret, Arc::downgrade(&line)));
@@ -324,6 +325,11 @@ impl Tickets {
 
     fn line(&self, text: &str) -> Option<Arc<Line>> {
         let secret = URL_SAFE_NO_PAD.decode(text).ok()?;
+        let now = Instant::now();
+        {
+            let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+            waiting.retain(|t| now.saturating_duration_since(t.issued) < TICKET_LIFE);
+        }
         let lines = self.lines.lock().unwrap_or_else(PoisonError::into_inner);
         let (_, weak) = lines.iter().find(|(s, _)| constant_time_eq(s, &secret))?;
         weak.upgrade()

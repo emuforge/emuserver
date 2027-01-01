@@ -22,7 +22,7 @@ curl -k -H "Authorization: Bearer $KEY" https://yourhost:8443/api/games
 | `POST` | `/api/auth/logout` | public | Ends the browser's session. `logout_url` is where a sign-in from elsewhere ends. |
 | `GET` | `/api/auth/config` | public | The ways in that the server offers. |
 | `GET` | `/api/auth/oidc/login`, `/api/auth/oidc/callback` | public | The way to an OpenID Connect provider, and back ([signing in](signin.md)). |
-| `GET` | `/api/auth/proxy`, `/api/rooms/proxy-check` | public | Which made-up sign-in headers arrived: the check of a proxy that signs people in. Configured header names (`headers`) are included only for signed-in callers and trusted-proxy sign-in requests. |
+| `GET` | `/api/auth/proxy`, `/api/rooms/proxy-check` | public | Which made-up sign-in headers arrived: the check of a proxy that signs people in. Configured header names (`headers`) are included only for signed-in callers, and `forged` is populated only from trusted proxies. |
 | `GET` | `/api/cores` | auth | The cores that play in a browser: sizes, release (`tag`, `channel`), the releases that there are (`stable`, `nightly`), the channel that is `wanted`, and what each says of itself (`hello`). |
 | `PUT` | `/api/cores/{id}/channel` | admin | Takes a core from another channel: `{"channel": "stable"}`, `"nightly"`, or `"own"` for the one in the folder of own cores. |
 | `POST` | `/api/cores/check` | admin | Looks for newer cores now. |
@@ -89,7 +89,7 @@ A [streamed game](streaming.md) has these, each behind the same sign-in. `{id}` 
 | `POST` | `/api/streams/{id}/state/save`, `/state/load` | auth | A savestate in a slot, the same slots as in a browser or the app. |
 | `GET` | `/api/streams/{id}/ws` | its host, or an admin | Selkies' WebSocket: the video, the sound and its settings. Everybody else comes through a room. |
 | `POST` | `/api/streams/{id}/webtransport` | its host, or an admin | Issues a one-time WebTransport offer (`{ port, hashes, ticket }`) bridged to this stream's media session. Returns `204` when WebTransport is disabled. |
-| `GET` | `/api/streams/{id}/webtransport/line` | its host, or an admin (`?wt=`) | Companion liveness WebSocket that ends the QUIC WebTransport session immediately when the client disconnects. |
+| `GET` | `/api/streams/{id}/webtransport/line` | its host, or an admin (`?wt=`) | Companion liveness WebSocket that ends the QUIC WebTransport session immediately when the client disconnects. Returns `404` before upgrade when `{id}` is not accessible or `?wt=` does not match a live session ticket. |
 | `GET` | `/api/streams/{id}/game` | its host, or an admin | The game's WebSocket: buttons, the menu, the size on the screen (`view`), stream scaling and bitrate, and what the stream runs at (`shape`). |
 
 ## Rooms

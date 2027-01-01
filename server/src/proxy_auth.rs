@@ -168,17 +168,21 @@ pub fn answer(
     expose_headers: bool,
 ) -> Value {
     let wanted = names(settings);
-    let forged: Vec<String> = wanted
-        .iter()
-        .filter(|name| {
-            headers
-                .get(name.as_str())
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|v| v.contains(FORGED))
-        })
-        .cloned()
-        .collect();
     let trusted = proxies.trusts_peer(headers);
+    let forged: Vec<String> = if trusted {
+        wanted
+            .iter()
+            .filter(|name| {
+                headers
+                    .get(name.as_str())
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.contains(FORGED))
+            })
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
     if trusted && !forged.is_empty() {
         let mut kept = check.lock();
         for name in &forged {
@@ -211,7 +215,7 @@ enum Said {
 }
 
 fn read(status: u16, body: &str) -> Said {
-    if (200..300).contains(&status) {
+    if status == 200 {
         let value: Value = serde_json::from_str(body).unwrap_or(Value::Null);
         if value.get("emuserver").and_then(Value::as_str) != Some(MARK) {
             // Another page, such as the provider's sign-in page served as 200.
@@ -292,12 +296,10 @@ fn run(targets: &[Target], names: &[String], cookies: &str) -> Outcome {
                         continue 'asked;
                     }
                     Ok(Said::BadStatus(status)) => {
-                        if why.is_empty() {
-                            why = format!(
-                                "{} answered HTTP {status} (check EMUSERVER_PUBLIC_URL and proxy routing)",
-                                target.url
-                            );
-                        }
+                        why = format!(
+                            "{} answered HTTP {status} (check EMUSERVER_PUBLIC_URL and proxy routing)",
+                            target.url
+                        );
                         continue 'asked;
                     }
                     Ok(Said::Open(forged)) => {
@@ -766,13 +768,17 @@ mod tests {
         assert_eq!(said["forged"], json!(["Remote-User"]));
         assert_eq!(said["trusted"], true);
         assert!(said.get("headers").is_none(), "unauthenticated callers do not see configured header names");
+        let untrusted = from("203.0.113.9", &[("remote-user", FORGED)]);
+        let untrusted_said = answer(&check, &settings(), &proxies, &untrusted, false);
+        assert_eq!(untrusted_said["trusted"], false);
+        assert_eq!(untrusted_said["forged"], json!([]), "untrusted callers cannot probe configured header names");
         let exposed = answer(&check, &settings(), &proxies, &headers, true);
         assert_eq!(exposed["headers"], json!(["Remote-User", "Remote-Groups"]));
         assert_eq!(named(&settings(), &headers), None);
         for ok in [302, 303, 307, 401, 403] {
             assert_eq!(read(ok, ""), Said::Guarded, "status {ok}");
         }
-        for bad in [301, 308, 400, 404, 405, 500, 502, 503] {
+        for bad in [204, 205, 301, 308, 400, 404, 405, 500, 502, 503] {
             assert_eq!(read(bad, ""), Said::BadStatus(bad), "status {bad}");
         }
         assert_eq!(read(200, "<html>sign in</html>"), Said::Guarded);

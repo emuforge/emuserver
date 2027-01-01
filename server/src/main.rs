@@ -4015,15 +4015,19 @@ async fn api_stream_wt(
 async fn api_stream_wt_line(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
     Query(q): Query<WtLineQuery>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    if let Err(resp) = check_auth(&state, &headers) {
+    if let Err(resp) = resolve_stream_socket(&state, &headers, &id) {
         return resp;
     }
     let Some(wt) = state.wt.clone() else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    if !wt.has_line(&q.wt) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let ticket = q.wt;
     ws.on_upgrade(move |socket| async move { wt.watch_line(&ticket, socket).await })
 }

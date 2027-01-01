@@ -606,11 +606,18 @@ fn front_door_hardening_hides_proxy_headers_blocks_held_probe_and_enforces_bans_
         ("EMUSERVER_WEBTRANSPORT", "true".into()),
     ]);
 
-    // Unauthenticated callers on /api/auth/proxy do not learn configured header names.
+    // Unauthenticated callers on /api/auth/proxy do not learn configured header names, even if
+    // they send a user header through an unverified/unsettled proxy.
     let unauth = get(&format!("{}/api/auth/proxy", server.url), &[]).json();
     assert!(unauth.get("headers").is_none(), "{unauth}");
+    let unverified = get(
+        &format!("{}/api/auth/proxy", server.url),
+        &[("Remote-User", "alice")],
+    )
+    .json();
+    assert!(unverified.get("headers").is_none(), "{unverified}");
 
-    // Authenticated callers (or trusted proxy requests carrying a user header) still get them.
+    // Signed-in callers still receive the configured header names for browser self-checks.
     let authed = get(
         &format!("{}/api/auth/proxy", server.url),
         &[("authorization", &server.bearer())],
@@ -620,16 +627,6 @@ fn front_door_hardening_hides_proxy_headers_blocks_held_probe_and_enforces_bans_
         authed["headers"],
         json!(["Remote-User", "Remote-Groups"]),
         "{authed}"
-    );
-    let proxied = get(
-        &format!("{}/api/auth/proxy", server.url),
-        &[("Remote-User", "alice")],
-    )
-    .json();
-    assert_eq!(
-        proxied["headers"],
-        json!(["Remote-User", "Remote-Groups"]),
-        "{proxied}"
     );
 
     // Held logins cannot mint WebTransport probe offers.
