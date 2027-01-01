@@ -3773,7 +3773,7 @@ async fn api_room_ws(
     ws: WebSocketUpgrade,
 ) -> Response {
     let Some(room) = state.rooms.get(&id) else {
-        return not_found("room not found");
+        return not_found("room not found or access denied");
     };
     let ident = accounts::identify(&state, &headers);
     let invited = q.invite.as_deref().and_then(|token| room.invited(token));
@@ -3915,7 +3915,7 @@ async fn api_wt_probe(
     headers: HeaderMap,
     Query(q): Query<WtProbeQuery>,
 ) -> Response {
-    let allowed = accounts::identify_any(&state, &headers).is_some()
+    let allowed = accounts::identify(&state, &headers).is_some()
         || (!q.invite.is_empty() && state.rooms.has_invite(&q.invite))
         || (!q.room.is_empty()
             && !q.ticket.is_empty()
@@ -3977,6 +3977,9 @@ async fn api_room_wt_line(
     let Some(wt) = state.wt.clone() else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    if !wt.has_line(&q.wt) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let ticket = q.wt;
     ws.on_upgrade(move |socket| async move { wt.watch_line(&ticket, socket).await })
 }
@@ -5239,7 +5242,6 @@ async fn serve_secure(app: Router, bind: SocketAddr, cert: PathBuf, key: PathBuf
             if let Some(Ok(host)) = host {
                 headers.entry(header::HOST).or_insert(host);
             }
-            headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
             headers.insert(net::HTTPS_HEADER, HeaderValue::from_static("1"));
             next.run(request)
         },

@@ -592,3 +592,83 @@ fn new_user_default_policy_applies_to_oidc_logins_and_can_be_edited_per_profile(
     assert_eq!(after["permissions"]["allow_save_sync"], true);
     assert_eq!(after["permissions"]["allowed_systems"], Value::Null);
 }
+
+#[test]
+fn front_door_hardening_hides_proxy_headers_blocks_held_probe_and_enforces_bans_with_garbage_xff() {
+    let provider = Provider::start();
+    let server = Server::start(&[
+        ("EMUSERVER_TRUSTED_PROXIES", "127.0.0.1".into()),
+        ("EMUSERVER_PROXY_AUTH_USER_HEADER", "Remote-User".into()),
+        ("EMUSERVER_PROXY_AUTH_GROUPS_HEADER", "Remote-Groups".into()),
+        ("EMUSERVER_OIDC_ISSUER", provider.issuer.clone()),
+        ("EMUSERVER_OIDC_CLIENT_ID", "emuserver".into()),
+        ("EMUSERVER_OIDC_CLIENT_SECRET", "s3cret".into()),
+        ("EMUSERVER_WEBTRANSPORT", "true".into()),
+    ]);
+
+    // Unauthenticated callers on /api/auth/proxy do not learn configured header names.
+    let unauth = get(&format!("{}/api/auth/proxy", server.url), &[]).json();
+    assert!(unauth.get("headers").is_none(), "{unauth}");
+
+    // Authenticated callers (or trusted proxy requests carrying a user header) still get them.
+    let authed = get(
+        &format!("{}/api/auth/proxy", server.url),
+        &[("authorization", &server.bearer())],
+    )
+    .json();
+    assert_eq!(
+        authed["headers"],
+        json!(["Remote-User", "Remote-Groups"]),
+        "{authed}"
+    );
+    let proxied = get(
+        &format!("{}/api/auth/proxy", server.url),
+        &[("Remote-User", "alice")],
+    )
+    .json();
+    assert_eq!(
+        proxied["headers"],
+        json!(["Remote-User", "Remote-Groups"]),
+        "{proxied}"
+    );
+
+    // Held logins cannot mint WebTransport probe offers.
+    let held_cookie = provider
+        .sign_in(&server, json!({ "sub": "h-1", "preferred_username": "helduser" }))
+        .expect("oidc sign-in");
+    let probe = send(
+        "POST",
+        &format!("{}/api/webtransport/probe", server.url),
+        &[("cookie", &held_cookie)],
+        "",
+    );
+    assert_eq!(probe.status, 401, "{}", probe.body);
+
+    // Unauthenticated room WebTransport /line rejects bogus tickets with 404 before upgrade.
+    let bogus_line = get(
+        &format!("{}/api/rooms/77/webtransport/line?wt=bogus", server.url),
+        &[
+            ("connection", "Upgrade"),
+            ("upgrade", "websocket"),
+            ("sec-websocket-version", "13"),
+            ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
+        ],
+    );
+    assert_eq!(bogus_line.status, 404, "{}", bogus_line.body);
+
+    // Client-injected garbage on the left of X-Forwarded-For cannot evade IP bans behind a proxy.
+    for i in 0..10 {
+        let resp = send(
+            "POST",
+            &format!("{}/api/auth/login", server.url),
+            &[("x-forwarded-for", "garbage, 203.0.113.55")],
+            &json!({ "key": format!("efk_deadbeef_{i:048x}") }).to_string(),
+        );
+        assert_eq!(resp.status, 401, "guess {i}: {}", resp.body);
+    }
+    let banned = get(
+        &format!("{}/api/auth/config", server.url),
+        &[("x-forwarded-for", "garbage, 203.0.113.55")],
+    );
+    assert_eq!(banned.status, 403, "{}", banned.body);
+}

@@ -245,21 +245,23 @@ pub fn client_ip(proxies: &Proxies, headers: &HeaderMap) -> Option<IpAddr> {
     if !proxies.trusts(peer) {
         return Some(peer);
     }
-    let mut chain: Vec<IpAddr> = Vec::new();
-    for value in headers.get_all("x-forwarded-for") {
+    let all: Vec<_> = headers.get_all("x-forwarded-for").iter().collect();
+    for value in all.into_iter().rev() {
         let Ok(text) = value.to_str() else {
             return Some(peer);
         };
-        for one in text.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        for one in text.rsplit(',').map(str::trim).filter(|s| !s.is_empty()) {
             match one.trim_matches(['[', ']']).parse::<IpAddr>() {
-                Ok(ip) => chain.push(canonical(ip)),
+                Ok(ip) => {
+                    let ip = canonical(ip);
+                    if !proxies.trusts(ip) {
+                        return Some(ip);
+                    }
+                }
                 // One that is no address: nothing before it can be believed.
                 Err(_) => return Some(peer),
             }
         }
-    }
-    if let Some(ip) = chain.into_iter().rev().find(|ip| !proxies.trusts(*ip)) {
-        return Some(ip);
     }
     if let Some(cf) = headers
         .get("cf-connecting-ip")
@@ -394,10 +396,13 @@ pub fn bannable(proxies: &Proxies, headers: &HeaderMap) -> Option<String> {
         .then(|| source(proxies, headers))
 }
 
-/// Whether a request came through a proxy that is not in `EMUSERVER_TRUSTED_PROXIES`: everybody
-/// behind it has its address then.
+/// Whether a request came through a local/private proxy that is not in
+/// `EMUSERVER_TRUSTED_PROXIES`: everybody behind it shares its address then.
+/// Public internet peers are never treated as shared proxies so direct clients cannot
+/// opt out of lockout or IP bans by adding a forged `X-Forwarded-For` header.
 pub fn behind_a_stranger(proxies: &Proxies, headers: &HeaderMap) -> bool {
-    headers.contains_key("x-forwarded-for") && !proxies.trusts_peer(headers)
+    headers.contains_key("x-forwarded-for")
+        && peer(headers).is_some_and(|p| !proxies.trusts(p) && !on_the_internet(p))
 }
 
 /// Says once for each address in the log that a proxy there is not believed, which is the usual reason
@@ -526,6 +531,40 @@ mod tests {
             client_ip(&proxies, &garbage),
             Some("10.0.0.5".parse().unwrap())
         );
+        let spoofed_left = from("10.0.0.5", &[("x-forwarded-for", "nonsense, 198.51.100.7")]);
+        assert_eq!(
+            client_ip(&proxies, &spoofed_left),
+            Some("198.51.100.7".parse().unwrap()),
+            "client garbage on the left does not poison the proxy's appended address"
+        );
+        let spoofed_chained = from(
+            "10.0.0.5",
+            &[("x-forwarded-for", "nonsense, 198.51.100.7, 10.0.0.5")],
+        );
+        assert_eq!(
+            client_ip(&proxies, &spoofed_chained),
+            Some("198.51.100.7".parse().unwrap())
+        );
+        assert_eq!(
+            bannable(&proxies, &spoofed_left),
+            Some("198.51.100.7".to_owned()),
+            "client garbage on the left cannot evade IP bans"
+        );
+        let direct_spoof = from("203.0.113.9", &[("x-forwarded-for", "1.1.1.1")]);
+        assert!(
+            !behind_a_stranger(&proxies, &direct_spoof),
+            "a public internet client cannot spoof X-Forwarded-For to bypass lockout or bans"
+        );
+        assert_eq!(
+            bannable(&proxies, &direct_spoof),
+            Some("203.0.113.9".to_owned())
+        );
+        let local_untrusted = from("172.17.0.2", &[("x-forwarded-for", "203.0.113.9")]);
+        assert!(
+            behind_a_stranger(&proxies, &local_untrusted),
+            "an untrusted Docker/LAN proxy is still recognized"
+        );
+        assert_eq!(bannable(&proxies, &local_untrusted), None);
         assert_eq!(
             client_ip(&proxies, &HeaderMap::new()),
             None,

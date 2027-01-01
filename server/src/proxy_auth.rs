@@ -156,10 +156,17 @@ fn key_of(settings: &Settings, url: &str) -> Vec<String> {
     key
 }
 
-/// What a request carried when it arrived, for the check and for the page: the names of the
-/// sign-in headers, those that carried the made-up value, and whether it came from a trusted proxy.
+/// What a request carried when it arrived, for the check and for the page: those of the sign-in
+/// headers that carried the made-up value, whether it came from a trusted proxy, and (for callers
+/// that are already signed in) the names of the sign-in headers.
 /// A made-up value that arrived through a trusted proxy is kept: the proxy left it to the visitor.
-pub fn answer(check: &Check, settings: &Settings, proxies: &Proxies, headers: &HeaderMap) -> Value {
+pub fn answer(
+    check: &Check,
+    settings: &Settings,
+    proxies: &Proxies,
+    headers: &HeaderMap,
+    expose_headers: bool,
+) -> Value {
     let wanted = names(settings);
     let forged: Vec<String> = wanted
         .iter()
@@ -182,7 +189,11 @@ pub fn answer(check: &Check, settings: &Settings, proxies: &Proxies, headers: &H
             forged.join(", ")
         );
     }
-    json!({ "emuserver": MARK, "headers": wanted, "forged": forged, "trusted": trusted })
+    if expose_headers {
+        json!({ "emuserver": MARK, "headers": wanted, "forged": forged, "trusted": trusted })
+    } else {
+        json!({ "emuserver": MARK, "forged": forged, "trusted": trusted })
+    }
 }
 
 /// What an answer to the check says.
@@ -194,23 +205,34 @@ enum Said {
     Open(Vec<String>),
     /// It arrived, but not from a trusted proxy.
     Around,
+    /// The address answered with a status that is neither emuserver nor a forward-auth challenge
+    /// (for example 301/308 redirect, 404 wrong host/path, or 5xx upstream error).
+    BadStatus(u16),
 }
 
 fn read(status: u16, body: &str) -> Said {
-    let value: Value = serde_json::from_str(body).unwrap_or(Value::Null);
-    if !(200..300).contains(&status) || value.get("emuserver").and_then(Value::as_str) != Some(MARK) {
-        // Another page, such as the provider's sign-in page served as 200.
-        return Said::Guarded;
+    if (200..300).contains(&status) {
+        let value: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+        if value.get("emuserver").and_then(Value::as_str) != Some(MARK) {
+            // Another page, such as the provider's sign-in page served as 200.
+            return Said::Guarded;
+        }
+        if value.get("trusted").and_then(Value::as_bool) != Some(true) {
+            return Said::Around;
+        }
+        let forged: Vec<String> = value
+            .get("forged")
+            .and_then(Value::as_array)
+            .map(|all| all.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+            .unwrap_or_default();
+        return if forged.is_empty() { Said::Guarded } else { Said::Open(forged) };
     }
-    if value.get("trusted").and_then(Value::as_bool) != Some(true) {
-        return Said::Around;
+    // Standard forward-auth challenges: temporary redirects to a login page and 401/403 refusals.
+    if matches!(status, 302 | 303 | 307 | 401 | 403) {
+        Said::Guarded
+    } else {
+        Said::BadStatus(status)
     }
-    let forged: Vec<String> = value
-        .get("forged")
-        .and_then(Value::as_array)
-        .map(|all| all.iter().filter_map(Value::as_str).map(str::to_owned).collect())
-        .unwrap_or_default();
-    if forged.is_empty() { Said::Guarded } else { Said::Open(forged) }
 }
 
 /// Asks somewhere with made-up sign-in headers, and the cookies given.
@@ -267,6 +289,15 @@ fn run(targets: &[Target], names: &[String], cookies: &str) -> Outcome {
                             "{} does not lead through a proxy in EMUSERVER_TRUSTED_PROXIES",
                             target.url
                         );
+                        continue 'asked;
+                    }
+                    Ok(Said::BadStatus(status)) => {
+                        if why.is_empty() {
+                            why = format!(
+                                "{} answered HTTP {status} (check EMUSERVER_PUBLIC_URL and proxy routing)",
+                                target.url
+                            );
+                        }
                         continue 'asked;
                     }
                     Ok(Said::Open(forged)) => {
@@ -562,6 +593,9 @@ mod tests {
                         ("200 OK", forged(&["Remote-Groups"]))
                     }
                     "cookie" => ("401 Unauthorized", String::new()),
+                    "redirect_301" => ("301 Moved Permanently", String::new()),
+                    "not_found" => ("404 Not Found", String::new()),
+                    "bad_gateway" => ("502 Bad Gateway", String::new()),
                     _ => ("302 Found", String::new()),
                 };
                 let _ = write!(
@@ -609,6 +643,10 @@ mod tests {
             "the groups header of a signed-in visitor"
         );
         assert_eq!(check_at("http://127.0.0.1:1", "").state, "unreachable");
+        for bad_mode in ["redirect_301", "not_found", "bad_gateway"] {
+            let bad = check_at(&entrance(bad_mode), "");
+            assert_eq!(bad.state, "unreachable", "{bad_mode}: {}", bad.detail);
+        }
         let around = check_at(&entrance("around"), "");
         assert_eq!(around.state, "unreachable");
         assert!(around.detail.contains("EMUSERVER_TRUSTED_PROXIES"), "{}", around.detail);
@@ -681,6 +719,7 @@ mod tests {
             &settings,
             &proxies,
             &from("127.0.0.1", &[("remote-groups", FORGED)]),
+            true,
         );
         assert!(!check.believed(&settings, &proxies, &request));
         assert_eq!(
@@ -723,11 +762,19 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(net::PEER_HEADER, HeaderValue::from_static("10.0.0.5"));
         headers.insert("remote-user", HeaderValue::from_static(FORGED));
-        let said = answer(&check, &settings(), &proxies, &headers);
+        let said = answer(&check, &settings(), &proxies, &headers, false);
         assert_eq!(said["forged"], json!(["Remote-User"]));
         assert_eq!(said["trusted"], true);
+        assert!(said.get("headers").is_none(), "unauthenticated callers do not see configured header names");
+        let exposed = answer(&check, &settings(), &proxies, &headers, true);
+        assert_eq!(exposed["headers"], json!(["Remote-User", "Remote-Groups"]));
         assert_eq!(named(&settings(), &headers), None);
-        assert_eq!(read(302, ""), Said::Guarded);
+        for ok in [302, 303, 307, 401, 403] {
+            assert_eq!(read(ok, ""), Said::Guarded, "status {ok}");
+        }
+        for bad in [301, 308, 400, 404, 405, 500, 502, 503] {
+            assert_eq!(read(bad, ""), Said::BadStatus(bad), "status {bad}");
+        }
         assert_eq!(read(200, "<html>sign in</html>"), Said::Guarded);
         assert_eq!(
             read(

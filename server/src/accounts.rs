@@ -209,12 +209,16 @@ pub async fn api_auth_config(State(state): State<Arc<AppState>>, headers: Header
 /// signs people in.
 pub async fn api_proxy_check(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let settings = settings(&state);
+    let expose_headers = (state.proxies.trusts_peer(&headers)
+        && proxy_auth::named(&settings, &headers).is_some())
+        || identify_any(&state, &headers).is_some();
     no_store(
         Json(proxy_auth::answer(
             &state.proxy_check,
             &settings,
             &state.proxies,
             &headers,
+            expose_headers,
         ))
         .into_response(),
     )

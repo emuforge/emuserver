@@ -435,6 +435,12 @@ impl WebTransport {
         })
     }
 
+    /// Returns `true` if `ticket` matches a live WebTransport session or pending offer.
+    #[must_use]
+    pub fn has_line(&self, ticket: &str) -> bool {
+        self.tickets.line(ticket).is_some()
+    }
+
     /// Attaches a companion `/line` WebSocket to a ticket's session so closing the socket ends the
     /// QUIC session promptly.
     pub async fn watch_line(&self, ticket: &str, mut ws: WebSocket) {
