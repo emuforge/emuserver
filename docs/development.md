@@ -46,11 +46,14 @@ Browsers want HTTPS, or this computer, for gamepads, for clipboards and for soun
 ## Test
 
 ```sh
-cargo test -p emuserver                       # the server over HTTP, HTTPS, and live native WebTransport UDP probe, plus the app's screens against it
-node tools/check-i18n.mjs                     # verify 16-locale key and placeholder parity for web chrome
+tools/check.sh                                # full CI-parity precheck: deps.txt pins, shellcheck, JS syntax, 16-locale i18n, and --locked server/wasm/session checks
 python3 tools/browser-check.py --roms FOLDER  # the page in Chromium (needs Playwright for Python)
 python3 tools/signin-check.py                 # signing in on the page, with a made-up provider
 ```
+
+`tools/check.sh` can also run individual steps (for example `tools/check.sh scripts i18n tests`). When local `../forge`
+or `../frontend` is on a different commit than `deps.txt`, it stages temporary checkouts at the exact `deps.txt` pins
+so `--locked` checks match CI.
 
 ```sh
 python3 tools/media-check.py --roms FOLDER --cores FOLDER   # a room's webcams and voices, in three browsers
