@@ -3712,7 +3712,7 @@ async function uploadSave(gameId, kind, bytes, note = "auto") {
 // The systems with discs. What a disc's core reads is fetched as it is needed (`FileReader`); a disc in
 // a ZIP can only be unpacked from its start, so that is fetched whole.
 const DISC_SYSTEMS = new Set(["psx", "ps2", "dc", "gc", "md", "pcengine", "neogeo"]);
-const isStreamed = (game) => DISC_SYSTEMS.has(game?.system) && /\.(chd|cue|iso|m3u)$/i.test(game.file);
+const isStreamed = (game) => DISC_SYSTEMS.has(game?.system) && /\.(chd|cue|gdi|cdi|iso|m3u)$/i.test(game.file);
 
 // What the worker opens a game from: its files, with where they are read, or its bytes.
 async function gameSource(game, id, onProgress, signal) {

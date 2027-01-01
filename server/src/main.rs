@@ -1176,6 +1176,81 @@ async fn api_game_rom(
     send_file(&entry.path, &headers).await
 }
 
+/// Resolves all files needed to stream a disc game (the primary file, `.cue`/`.m3u`/`.sbi`
+/// companions via `frontend::games::files_of`, plus Dreamcast `.gdi` track files beside it).
+fn game_stream_files(path: &Path) -> Vec<PathBuf> {
+    let mut all = frontend::games::files_of(path);
+    let mut idx = 0;
+    while let Some(cur) = all.get(idx).cloned() {
+        idx += 1;
+        if cur
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("gdi"))
+        {
+            for track in gdi_tracks(&cur) {
+                if !all.contains(&track) {
+                    all.push(track);
+                }
+            }
+        }
+    }
+    all
+}
+
+/// Parses companion track file paths referenced by a Dreamcast `.gdi` sheet beside `path`.
+fn gdi_tracks(path: &Path) -> Vec<PathBuf> {
+    let Some(folder) = path.parent() else {
+        return Vec::new();
+    };
+    let Ok(bytes) = std::fs::read(path) else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let mut lines = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty());
+    // First non-empty line is the track count.
+    if lines.next().and_then(|l| l.parse::<usize>().ok()).is_none() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for line in lines {
+        let mut rest = line;
+        let mut ok = true;
+        for _ in 0..4 {
+            match rest.split_once(char::is_whitespace) {
+                Some((_, after)) => rest = after.trim_start(),
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok || rest.is_empty() {
+            continue;
+        }
+        let raw_name = if let Some(after_quote) = rest.strip_prefix('"') {
+            match after_quote.split_once('"') {
+                Some((quoted, _)) => quoted,
+                None => continue,
+            }
+        } else {
+            rest.split_once(char::is_whitespace)
+                .map_or(rest, |(name, _)| name)
+        };
+        let clean = raw_name.rsplit(['/', '\\']).next().unwrap_or("").trim();
+        if clean.is_empty() || clean == "." || clean == ".." {
+            continue;
+        }
+        let candidate = forge_disc::opened::beside(folder, clean);
+        if candidate.is_file() && !out.contains(&candidate) {
+            out.push(candidate);
+        }
+    }
+    out
+}
+
 /// `GET /api/games/{id}/files`: the files that a game is in, its own first: a disc's tracks, and a
 /// playlist's discs. Each has its path from the game's folder, and its size.
 async fn api_game_files(
@@ -1194,7 +1269,7 @@ async fn api_game_files(
     let path = entry.path;
     let found = tokio::task::spawn_blocking(move || {
         let folder = path.parent().unwrap_or(Path::new(""));
-        (frontend::games::files_of(&path).iter())
+        (game_stream_files(&path).iter())
             .filter_map(|file| {
                 let name = file
                     .strip_prefix(folder)
@@ -5280,6 +5355,33 @@ mod range_tests {
         assert_eq!(
             parse_byte_range("bytes=0-", four_gib),
             Some((0, four_gib - 1))
+        );
+    }
+
+    #[test]
+    fn game_stream_files_includes_gdi_companion_tracks_and_quoted_names() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let gdi = dir.path().join("Game (USA).gdi");
+        let t1 = dir.path().join("track01.bin");
+        let t2 = dir.path().join("track 02.raw");
+        let t3 = dir.path().join("track03.bin");
+        std::fs::write(&t1, b"t1").unwrap();
+        std::fs::write(&t2, b"t2").unwrap();
+        std::fs::write(&t3, b"t3").unwrap();
+        std::fs::write(
+            &gdi,
+            "3\n1 0 4 2352 track01.bin 0\n2 450 0 2352 \"track 02.raw\" 0\n3 45000 4 2352 C:\\rip\\track03.bin 0\n",
+        )
+        .unwrap();
+
+        let files = game_stream_files(&gdi);
+        let names: Vec<String> = files
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["Game (USA).gdi", "track01.bin", "track 02.raw", "track03.bin"]
         );
     }
 }
