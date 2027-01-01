@@ -8,8 +8,9 @@
   streaming, Dreamcast VMU and GameCube memory card sync (`cards/port1.sav`, `cards/port2.sav`), Switch 2 `saves/`
   archive persistence across streaming sessions, and persistent `programs/` cache symlinks alongside `shaders/` and
   `hot/`. All 26 emuforge emulators are now aligned between `frontend` and `emuserver`.
-- **Selkies HEAD sync (`ee2d3e7ae`):** updated `emuserver-session` (`selkies`, `pixelflux`, `pcmflux`) with GPU
-  DMA-BUF/VA-API/VCN/x264 encoder fixes, zero-copy `PushAudioEncoder::push_i16` + panic recovery, congestion control
+- **Selkies HEAD sync (`ac3d326b3`):** updated `emuserver` (`selkies-wt`) and `emuserver-session` (`selkies`,
+  `pixelflux`, `pcmflux`) with GPU DMA-BUF/VA-API/VCN/x264 encoder fixes (including refusing Intel Battlemage
+  compressed DMA-BUFs on iHD VA-API), zero-copy `PushAudioEncoder::push_i16` + panic recovery, congestion control
   improvements (padding trains, stall resilience, slow-reader audio bounds), and security hardening.
 - **Proxy-safe stream RTT probes (`_ping,1`):** `web/stream-worker.js` now advertises `_ping,1` and responds to
   Selkies' `_ping,<n>` probes with `_pong,<n>`, keeping RTT measurements accurate behind reverse proxies that terminate

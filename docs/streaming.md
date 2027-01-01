@@ -95,8 +95,10 @@ A streamed game can be a room that others play in, watch and talk in: [Playing t
 
 ## What it needs
 
-- **A GPU for the best of it.** Give the container `/dev/dri` (Intel and AMD) or the NVIDIA runtime ([Install](install.md#a-gpu-for-streaming)).
-  Without one, streams are encoded on the CPU.
+- **A GPU for the best of it.** Pass `--device /dev/dri` for Intel and AMD, or
+  `--runtime nvidia --gpus all --device /dev/nvidia-modeset` for NVIDIA (host driver **580+**, with **595.80+**
+  needing no kernel parameters or dummy plug; [Install](install.md#a-gpu-for-streaming)). Without one, streams are
+  encoded on the CPU.
 - **The emulator's library for the server.** emuserver downloads it from the hub with the browser's emulators, for each
   console of your library.
 - **A connection.** A stream at 1080 rows takes about 10 Mbps.

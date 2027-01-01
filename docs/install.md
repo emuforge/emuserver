@@ -104,28 +104,136 @@ Everything that is yours is in `/config` and stays. The emulators are newer by t
 
 ## A GPU for streaming
 
-A [streamed](streaming.md) game runs and is encoded on the server. Give the container the GPU:
+A [streamed](streaming.md) game runs and is encoded on the server. A GPU is optional: a server with no GPU encodes on
+its CPU (a cheap VPS handles a 2D console at a modest size). When a GPU is mounted into the container, it is detected
+automatically for zero-copy rendering and hardware encoding, and `init-video` configures device permissions for `abc`
+at startup. Set `EMUSERVER_STREAM_CPU=true` to force CPU encoding even when a GPU is mounted.
 
-- **Intel and AMD:** add the render node, and a group that may open it (`getent group render` says its number).
+### Intel and AMD (open-source drivers)
 
-  ```yaml
-      devices:
-        - /dev/dri:/dev/dri
-      group_add:
-        - "993"
+One flag is all it takes; you do not need `--group-add` or `group_add`:
+
+```bash
+docker run -d \
+  --name=emuserver \
+  -e PUID=1000 \
+  -e PGID=1000 \
+  -e TZ=Etc/UTC \
+  -p 8443:8443 \
+  -v /path/to/emuserver/config:/config \
+  -v /path/to/roms:/roms:ro \
+  --device /dev/dri \
+  --restart unless-stopped \
+  ghcr.io/emuforge/emuserver:latest
+```
+
+Compose:
+
+```yaml
+services:
+  emuserver:
+    image: ghcr.io/emuforge/emuserver:latest
+    container_name: emuserver
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=Etc/UTC
+    devices:
+      - /dev/dri:/dev/dri
+    volumes:
+      - /path/to/emuserver/config:/config
+      - /path/to/roms:/roms:ro
+    ports:
+      - 8443:8443
+    restart: unless-stopped
+```
+
+On multi-GPU hosts, list `/dev/dri` on the host and set `DRI_NODE=/dev/dri/renderD129` (for example) to select the
+encoding render node. On older Intel GPUs (10th gen and lower), `init-video` detects and sets
+`LIBVA_DRIVER_NAME=i965` automatically unless you pin it yourself.
+
+### NVIDIA (proprietary drivers)
+
+Install the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/) on the host:
+
+```bash
+sudo nvidia-ctk runtime configure --runtime=docker
+sudo systemctl restart docker
+```
+
+Host driver **580 or newer** is required. Install it from the `.run` file downloaded directly from NVIDIA
+(distribution-packaged drivers frequently cause problems; on Unraid, use the production branch of the NVIDIA Driver
+Plugin).
+
+- **Driver 595.80 and newer (recommended):** no kernel parameters and no dummy plug are needed. The only host
+  requirement is that `/dev/nvidia-modeset` exists; on some systems you may need to run this once (or at boot) to
+  activate the device:
+
+  ```bash
+  sudo nvidia-modprobe --modeset
   ```
 
-- **NVIDIA:** the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/), and
+  Then force bind-mount `/dev/nvidia-modeset` alongside the GPU as shown below.
 
-  ```yaml
-      runtime: nvidia
-      environment:
-        - NVIDIA_VISIBLE_DEVICES=all
-        - NVIDIA_DRIVER_CAPABILITIES=all
-  ```
+- **Driver 580 to 594:** works, with host preparation:
+  - **Kernel parameters:** add `nvidia-drm.modeset=1 nvidia_drm.fbdev=1` to the host bootloader. On GRUB systems, add
+    them to `GRUB_CMDLINE_LINUX_DEFAULT` in `/etc/default/grub`, then run `sudo update-grub` and reboot. On Unraid,
+    add them to the `append` line in `/boot/syslinux/syslinux.cfg`.
+  - **Dummy plug:** on truly headless hosts, a physical dummy plug may be needed so DRM initializes properly.
+  - Still force bind-mount `/dev/nvidia-modeset` alongside the GPU as shown below.
 
-With `docker run`, that is `--device /dev/dri:/dev/dri --group-add 993`, or `--runtime nvidia` with the same two
-variables. A server with no GPU streams too, encoded on its CPU; a cheap VPS handles a 2D console at a modest size.
+Always pass `--device /dev/nvidia-modeset` (or bind-mount `/dev/nvidia-modeset:/dev/nvidia-modeset` in Compose); it is
+required for proper Vulkan support. `NVIDIA_DRIVER_CAPABILITIES=all` is already set inside the image.
+
+Docker run:
+
+```bash
+docker run -d \
+  --name=emuserver \
+  -e PUID=1000 \
+  -e PGID=1000 \
+  -e TZ=Etc/UTC \
+  -p 8443:8443 \
+  -v /path/to/emuserver/config:/config \
+  -v /path/to/roms:/roms:ro \
+  --runtime nvidia \
+  --gpus all \
+  --device /dev/nvidia-modeset \
+  --restart unless-stopped \
+  ghcr.io/emuforge/emuserver:latest
+```
+
+Compose:
+
+```yaml
+services:
+  emuserver:
+    image: ghcr.io/emuforge/emuserver:latest
+    container_name: emuserver
+    runtime: nvidia
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=Etc/UTC
+    devices:
+      - /dev/nvidia-modeset:/dev/nvidia-modeset
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [compute, video, graphics, utility]
+    volumes:
+      - /path/to/emuserver/config:/config
+      - /path/to/roms:/roms:ro
+    ports:
+      - 8443:8443
+    restart: unless-stopped
+```
+
+For deeper host troubleshooting and Unraid notes, see the upstream
+[Selkies GPU Acceleration](https://docs.linuxserver.io/selkies/user-guide/gpu/) guide.
 
 ## WebTransport (optional, low-latency UDP streaming)
 
@@ -234,6 +342,7 @@ databases are written to while it runs.
 | `EMUSERVER_BAN_SECONDS` | How long an address that guesses keys is [banned](internet.md#bans): an hour, without it. |
 | `EMUSERVER_CORE_DOWNLOADS` | `off`: no emulators are downloaded, and those in `/config/own-cores` are used. |
 | `EMUSERVER_STREAM_CPU` | `true`: streams are encoded on the CPU even where there is a GPU. |
+| `DRI_NODE` | Optional: DRM render node (for example `/dev/dri/renderD129`) used for hardware video encoding on multi-GPU hosts. |
 | `EMUSERVER_WEBTRANSPORT` | `true`: enables the opt-in QUIC/HTTP/3 WebTransport UDP streaming listener (publish `8443:8443/udp`). |
 | `EMUSERVER_WEBTRANSPORT_PORT` | Optional explicit UDP port for WebTransport (enables WebTransport and advertises this port to clients). |
 | `CLOUDFLARED_TOKEN`, `CLOUDFLARED_QUICK_TUNNEL` | Built-in [Cloudflare Tunnel](tunnels.md#cloudflare-tunnel) for CGNAT breakout. |

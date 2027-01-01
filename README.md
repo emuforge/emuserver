@@ -65,12 +65,57 @@ of its own in there. The games are only read, and `:ro` makes sure of it.
 **Stream** runs a game on the server and sends its picture and sound, for what a device cannot run itself
 (Xbox, PlayStation 2, Dreamcast, GameCube, Switch 2, and N64 on a phone or browser). It is [Selkies](https://selkies.io/), built in: the server's GPU draws and encodes
 each frame without a copy, and every stream setting follows your screen by itself
-([how](docs/streaming.md)). Give the container the GPU for it:
+([how](docs/streaming.md)).
 
-* Intel and AMD: `--device /dev/dri:/dev/dri` and `--group-add` the number of the `render` group.
-* NVIDIA: `--runtime nvidia -e NVIDIA_VISIBLE_DEVICES=all -e NVIDIA_DRIVER_CAPABILITIES=all`.
+#### GPU acceleration
 
-Without a GPU, streams are encoded on the CPU.
+A GPU is optional; without one, streams are encoded on the CPU. When a GPU is mounted into the container, it is
+detected and configured automatically for zero-copy rendering and hardware encoding (set `-e EMUSERVER_STREAM_CPU=true`
+to force CPU encoding).
+
+**Intel / AMD (open-source drivers), one flag is all it takes:**
+
+```bash
+docker run -d \
+  --name=emuserver \
+  -e PUID=1000 \
+  -e PGID=1000 \
+  -e TZ=Etc/UTC \
+  -p 8443:8443 \
+  -v /path/to/emuserver/config:/config \
+  -v /path/to/roms:/roms:ro \
+  --device /dev/dri \
+  --restart unless-stopped \
+  ghcr.io/emuforge/emuserver:latest
+```
+
+**NVIDIA (proprietary drivers):**
+
+Requires host driver **580 or newer** installed from the `.run` file downloaded directly from NVIDIA (distribution-packaged
+drivers frequently cause issues). On **595.80 and newer**, no kernel parameters or dummy plug are needed; ensure
+`/dev/nvidia-modeset` exists on the host (`sudo nvidia-modprobe --modeset` if needed) and bind-mount it alongside the
+GPU. On **580 to 594**, you may also need kernel parameters (`nvidia-drm.modeset=1 nvidia_drm.fbdev=1`) and a dummy plug
+on headless hosts. `--device /dev/nvidia-modeset` is required for proper Vulkan support:
+
+```bash
+docker run -d \
+  --name=emuserver \
+  -e PUID=1000 \
+  -e PGID=1000 \
+  -e TZ=Etc/UTC \
+  -p 8443:8443 \
+  -v /path/to/emuserver/config:/config \
+  -v /path/to/roms:/roms:ro \
+  --runtime nvidia \
+  --gpus all \
+  --device /dev/nvidia-modeset \
+  --restart unless-stopped \
+  ghcr.io/emuforge/emuserver:latest
+```
+
+Compose examples, multi-GPU selection (`DRI_NODE`), and driver version notes are in
+[A GPU for streaming](docs/install.md#a-gpu-for-streaming) (and in the upstream
+[Selkies GPU Acceleration](https://docs.linuxserver.io/selkies/user-guide/gpu/) guide).
 
 #### Optional: WebTransport (low-latency UDP streaming)
 
