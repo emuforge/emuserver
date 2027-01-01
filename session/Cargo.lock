@@ -792,7 +792,7 @@ dependencies = [
 [[package]]
 name = "codec-sys"
 version = "0.1.0"
-source = "git+https://github.com/selkies-project/selkies?rev=20a142c2b2223fc9b84722f26e7d5bd8d14d90fc#20a142c2b2223fc9b84722f26e7d5bd8d14d90fc"
+source = "git+https://github.com/selkies-project/selkies?rev=ac3d326b3f6ab9c712eacf495a9385ba90141afb#ac3d326b3f6ab9c712eacf495a9385ba90141afb"
 dependencies = [
  "bindgen",
  "pkg-config",
@@ -1602,6 +1602,7 @@ checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
 name = "forge-app"
 version = "0.1.0"
 dependencies = [
+ "ab_glyph",
  "android-activity",
  "block2 0.6.2",
  "cpal",
@@ -3264,7 +3265,7 @@ dependencies = [
 [[package]]
 name = "nvcodec-sys"
 version = "0.1.0"
-source = "git+https://github.com/selkies-project/selkies?rev=20a142c2b2223fc9b84722f26e7d5bd8d14d90fc#20a142c2b2223fc9b84722f26e7d5bd8d14d90fc"
+source = "git+https://github.com/selkies-project/selkies?rev=ac3d326b3f6ab9c712eacf495a9385ba90141afb#ac3d326b3f6ab9c712eacf495a9385ba90141afb"
 
 [[package]]
 name = "nvml-wrapper"
@@ -3736,7 +3737,7 @@ dependencies = [
 [[package]]
 name = "openh264-sys2"
 version = "0.9.10"
-source = "git+https://github.com/selkies-project/selkies?rev=20a142c2b2223fc9b84722f26e7d5bd8d14d90fc#20a142c2b2223fc9b84722f26e7d5bd8d14d90fc"
+source = "git+https://github.com/selkies-project/selkies?rev=ac3d326b3f6ab9c712eacf495a9385ba90141afb#ac3d326b3f6ab9c712eacf495a9385ba90141afb"
 dependencies = [
  "cc",
  "nasm-rs",
@@ -3832,7 +3833,7 @@ checksum = "7a28d003a040eac4d70a6c40185593e79451f27a6e870dcdfb90b53fa7b2083b"
 [[package]]
 name = "pcmflux"
 version = "0.0.0"
-source = "git+https://github.com/selkies-project/selkies?rev=20a142c2b2223fc9b84722f26e7d5bd8d14d90fc#20a142c2b2223fc9b84722f26e7d5bd8d14d90fc"
+source = "git+https://github.com/selkies-project/selkies?rev=ac3d326b3f6ab9c712eacf495a9385ba90141afb#ac3d326b3f6ab9c712eacf495a9385ba90141afb"
 dependencies = [
  "bytemuck",
  "libc",
@@ -3845,7 +3846,7 @@ dependencies = [
 [[package]]
 name = "pelorus"
 version = "0.0.0"
-source = "git+https://github.com/selkies-project/selkies?rev=20a142c2b2223fc9b84722f26e7d5bd8d14d90fc#20a142c2b2223fc9b84722f26e7d5bd8d14d90fc"
+source = "git+https://github.com/selkies-project/selkies?rev=ac3d326b3f6ab9c712eacf495a9385ba90141afb#ac3d326b3f6ab9c712eacf495a9385ba90141afb"
 dependencies = [
  "log",
  "serde",
@@ -3915,7 +3916,7 @@ checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 [[package]]
 name = "pixelflux"
 version = "0.0.0"
-source = "git+https://github.com/selkies-project/selkies?rev=20a142c2b2223fc9b84722f26e7d5bd8d14d90fc#20a142c2b2223fc9b84722f26e7d5bd8d14d90fc"
+source = "git+https://github.com/selkies-project/selkies?rev=ac3d326b3f6ab9c712eacf495a9385ba90141afb#ac3d326b3f6ab9c712eacf495a9385ba90141afb"
 dependencies = [
  "aes",
  "base64 0.23.1",
@@ -4749,7 +4750,7 @@ dependencies = [
 [[package]]
 name = "rtc-dtls"
 version = "0.21.2"
-source = "git+https://github.com/selkies-project/selkies?rev=20a142c2b2223fc9b84722f26e7d5bd8d14d90fc#20a142c2b2223fc9b84722f26e7d5bd8d14d90fc"
+source = "git+https://github.com/selkies-project/selkies?rev=ac3d326b3f6ab9c712eacf495a9385ba90141afb#ac3d326b3f6ab9c712eacf495a9385ba90141afb"
 dependencies = [
  "aws-lc-rs",
  "bytecheck",
@@ -4769,7 +4770,7 @@ dependencies = [
 [[package]]
 name = "rtc-ice"
 version = "0.21.2"
-source = "git+https://github.com/selkies-project/selkies?rev=20a142c2b2223fc9b84722f26e7d5bd8d14d90fc#20a142c2b2223fc9b84722f26e7d5bd8d14d90fc"
+source = "git+https://github.com/selkies-project/selkies?rev=ac3d326b3f6ab9c712eacf495a9385ba90141afb#ac3d326b3f6ab9c712eacf495a9385ba90141afb"
 dependencies = [
  "bytes",
  "crc",
@@ -4823,7 +4824,7 @@ dependencies = [
 [[package]]
 name = "rtc-sctp"
 version = "0.21.2"
-source = "git+https://github.com/selkies-project/selkies?rev=20a142c2b2223fc9b84722f26e7d5bd8d14d90fc#20a142c2b2223fc9b84722f26e7d5bd8d14d90fc"
+source = "git+https://github.com/selkies-project/selkies?rev=ac3d326b3f6ab9c712eacf495a9385ba90141afb#ac3d326b3f6ab9c712eacf495a9385ba90141afb"
 dependencies = [
  "bytes",
  "crc32c",
@@ -4866,7 +4867,7 @@ dependencies = [
 [[package]]
 name = "rtc-srtp"
 version = "0.21.2"
-source = "git+https://github.com/selkies-project/selkies?rev=20a142c2b2223fc9b84722f26e7d5bd8d14d90fc#20a142c2b2223fc9b84722f26e7d5bd8d14d90fc"
+source = "git+https://github.com/selkies-project/selkies?rev=ac3d326b3f6ab9c712eacf495a9385ba90141afb#ac3d326b3f6ab9c712eacf495a9385ba90141afb"
 dependencies = [
  "byteorder",
  "bytes",
@@ -4896,7 +4897,7 @@ dependencies = [
 [[package]]
 name = "rtc-turn"
 version = "0.21.2"
-source = "git+https://github.com/selkies-project/selkies?rev=20a142c2b2223fc9b84722f26e7d5bd8d14d90fc#20a142c2b2223fc9b84722f26e7d5bd8d14d90fc"
+source = "git+https://github.com/selkies-project/selkies?rev=ac3d326b3f6ab9c712eacf495a9385ba90141afb#ac3d326b3f6ab9c712eacf495a9385ba90141afb"
 dependencies = [
  "bytes",
  "log",
@@ -5132,7 +5133,7 @@ checksum = "2ab42ca02749e120097e328d91d415325bdf43b1c72c4c8badf37375fe40a813"
 [[package]]
 name = "selkies"
 version = "0.0.0"
-source = "git+https://github.com/selkies-project/selkies?rev=20a142c2b2223fc9b84722f26e7d5bd8d14d90fc#20a142c2b2223fc9b84722f26e7d5bd8d14d90fc"
+source = "git+https://github.com/selkies-project/selkies?rev=ac3d326b3f6ab9c712eacf495a9385ba90141afb#ac3d326b3f6ab9c712eacf495a9385ba90141afb"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -5206,7 +5207,7 @@ dependencies = [
 [[package]]
 name = "selkies-camera"
 version = "0.0.0"
-source = "git+https://github.com/selkies-project/selkies?rev=20a142c2b2223fc9b84722f26e7d5bd8d14d90fc#20a142c2b2223fc9b84722f26e7d5bd8d14d90fc"
+source = "git+https://github.com/selkies-project/selkies?rev=ac3d326b3f6ab9c712eacf495a9385ba90141afb#ac3d326b3f6ab9c712eacf495a9385ba90141afb"
 dependencies = [
  "log",
  "selkies-winsec",
@@ -5217,7 +5218,7 @@ dependencies = [
 [[package]]
 name = "selkies-confine"
 version = "0.0.0"
-source = "git+https://github.com/selkies-project/selkies?rev=20a142c2b2223fc9b84722f26e7d5bd8d14d90fc#20a142c2b2223fc9b84722f26e7d5bd8d14d90fc"
+source = "git+https://github.com/selkies-project/selkies?rev=ac3d326b3f6ab9c712eacf495a9385ba90141afb#ac3d326b3f6ab9c712eacf495a9385ba90141afb"
 dependencies = [
  "log",
  "nix 0.32.0",
@@ -5227,7 +5228,7 @@ dependencies = [
 [[package]]
 name = "selkies-display-agent"
 version = "0.0.0"
-source = "git+https://github.com/selkies-project/selkies?rev=20a142c2b2223fc9b84722f26e7d5bd8d14d90fc#20a142c2b2223fc9b84722f26e7d5bd8d14d90fc"
+source = "git+https://github.com/selkies-project/selkies?rev=ac3d326b3f6ab9c712eacf495a9385ba90141afb#ac3d326b3f6ab9c712eacf495a9385ba90141afb"
 dependencies = [
  "selkies-winsec",
  "windows",
@@ -5236,7 +5237,7 @@ dependencies = [
 [[package]]
 name = "selkies-draw"
 version = "0.0.0"
-source = "git+https://github.com/selkies-project/selkies?rev=20a142c2b2223fc9b84722f26e7d5bd8d14d90fc#20a142c2b2223fc9b84722f26e7d5bd8d14d90fc"
+source = "git+https://github.com/selkies-project/selkies?rev=ac3d326b3f6ab9c712eacf495a9385ba90141afb#ac3d326b3f6ab9c712eacf495a9385ba90141afb"
 dependencies = [
  "cosmic-text",
  "image",
@@ -5249,7 +5250,7 @@ dependencies = [
 [[package]]
 name = "selkies-qemu"
 version = "0.0.0"
-source = "git+https://github.com/selkies-project/selkies?rev=20a142c2b2223fc9b84722f26e7d5bd8d14d90fc#20a142c2b2223fc9b84722f26e7d5bd8d14d90fc"
+source = "git+https://github.com/selkies-project/selkies?rev=ac3d326b3f6ab9c712eacf495a9385ba90141afb#ac3d326b3f6ab9c712eacf495a9385ba90141afb"
 dependencies = [
  "bytes",
  "futures",
@@ -5267,7 +5268,7 @@ dependencies = [
 [[package]]
 name = "selkies-rtc"
 version = "0.0.0"
-source = "git+https://github.com/selkies-project/selkies?rev=20a142c2b2223fc9b84722f26e7d5bd8d14d90fc#20a142c2b2223fc9b84722f26e7d5bd8d14d90fc"
+source = "git+https://github.com/selkies-project/selkies?rev=ac3d326b3f6ab9c712eacf495a9385ba90141afb#ac3d326b3f6ab9c712eacf495a9385ba90141afb"
 dependencies = [
  "aws-lc-rs",
  "aws-lc-sys",
@@ -5304,7 +5305,7 @@ dependencies = [
 [[package]]
 name = "selkies-winsec"
 version = "0.0.0"
-source = "git+https://github.com/selkies-project/selkies?rev=20a142c2b2223fc9b84722f26e7d5bd8d14d90fc#20a142c2b2223fc9b84722f26e7d5bd8d14d90fc"
+source = "git+https://github.com/selkies-project/selkies?rev=ac3d326b3f6ab9c712eacf495a9385ba90141afb#ac3d326b3f6ab9c712eacf495a9385ba90141afb"
 dependencies = [
  "windows",
 ]
@@ -5312,7 +5313,7 @@ dependencies = [
 [[package]]
 name = "selkies-wm"
 version = "0.0.0"
-source = "git+https://github.com/selkies-project/selkies?rev=20a142c2b2223fc9b84722f26e7d5bd8d14d90fc#20a142c2b2223fc9b84722f26e7d5bd8d14d90fc"
+source = "git+https://github.com/selkies-project/selkies?rev=ac3d326b3f6ab9c712eacf495a9385ba90141afb#ac3d326b3f6ab9c712eacf495a9385ba90141afb"
 dependencies = [
  "libc",
  "log",
@@ -5326,7 +5327,7 @@ dependencies = [
 [[package]]
 name = "selkies-wt"
 version = "0.0.0"
-source = "git+https://github.com/selkies-project/selkies?rev=20a142c2b2223fc9b84722f26e7d5bd8d14d90fc#20a142c2b2223fc9b84722f26e7d5bd8d14d90fc"
+source = "git+https://github.com/selkies-project/selkies?rev=ac3d326b3f6ab9c712eacf495a9385ba90141afb#ac3d326b3f6ab9c712eacf495a9385ba90141afb"
 dependencies = [
  "bytes",
  "thiserror 2.0.21",
@@ -6528,7 +6529,7 @@ dependencies = [
 [[package]]
 name = "va-sys"
 version = "0.1.0"
-source = "git+https://github.com/selkies-project/selkies?rev=20a142c2b2223fc9b84722f26e7d5bd8d14d90fc#20a142c2b2223fc9b84722f26e7d5bd8d14d90fc"
+source = "git+https://github.com/selkies-project/selkies?rev=ac3d326b3f6ab9c712eacf495a9385ba90141afb#ac3d326b3f6ab9c712eacf495a9385ba90141afb"
 dependencies = [
  "libloading 0.9.1",
 ]

@@ -50,7 +50,7 @@ quinn = { version = "0.11", default-features = false, features = ["runtime-tokio
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 web-transport-proto = "0.7"
 # MPL-2.0: Selkies WebTransport wire framing and Reed-Solomon FEC parity sharding.
-selkies-wt = { git = "https://github.com/selkies-project/selkies", rev = "b069c6306790ba4ff474769853763900190f5213" }
+selkies-wt = { git = "https://github.com/selkies-project/selkies", rev = "ac3d326b3f6ab9c712eacf495a9385ba90141afb" }
 
 [dev-dependencies]
 wat = "1"

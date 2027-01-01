@@ -805,7 +805,7 @@ dependencies = [
  "ring",
  "rusqlite",
  "rustls",
- "selkies-wt",
+ "selkies-wt 0.0.0 (git+https://github.com/selkies-project/selkies?rev=ac3d326b3f6ab9c712eacf495a9385ba90141afb)",
  "serde",
  "serde_json",
  "sha1",
@@ -997,6 +997,7 @@ checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
 name = "forge-app"
 version = "0.1.0"
 dependencies = [
+ "ab_glyph",
  "android-activity",
  "block2 0.6.2",
  "cpal",
@@ -1104,7 +1105,7 @@ dependencies = [
  "opus",
  "quinn",
  "rustls",
- "selkies-wt",
+ "selkies-wt 0.0.0 (git+https://github.com/selkies-project/selkies?rev=b069c6306790ba4ff474769853763900190f5213)",
  "serde",
  "serde_json",
  "sha2",
@@ -3399,6 +3400,15 @@ dependencies = [
  "memmap2",
  "smithay-client-toolkit",
  "tiny-skia",
+]
+
+[[package]]
+name = "selkies-wt"
+version = "0.0.0"
+source = "git+https://github.com/selkies-project/selkies?rev=ac3d326b3f6ab9c712eacf495a9385ba90141afb#ac3d326b3f6ab9c712eacf495a9385ba90141afb"
+dependencies = [
+ "bytes",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
