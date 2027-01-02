@@ -1,12 +1,14 @@
 # Releases
 
-## 0.2.0
+## 0.2.1
 
-**emuserver leaves alpha.** This milestone aligns emuserver across all 26 emuforge emulators (each now shipping stable
-releases) and `emuforge` frontend `0.3.0`, adding GPU-accelerated browser WebAssembly cores, opt-in QUIC/HTTP/3
-WebTransport streaming with Reed-Solomon FEC, a two-level Profile and App Key access-control model with Kids mode and
-a Save Sync trust boundary, 16-language localization, a built-in documentation viewer, unified browser/native core
-channel management, Selkies streaming engine upgrades, and comprehensive front-door security hardening.
+**emuserver leaves alpha.** (Supersedes unpublished `0.2.0` after updating `tools/capture-showcase.py` for the
+in-canvas Create App Key modal in CI.) This milestone aligns emuserver across all 26 emuforge emulators (each now
+shipping stable releases) and `emuforge` frontend `0.3.0`, adding GPU-accelerated browser WebAssembly cores, opt-in
+QUIC/HTTP/3 WebTransport streaming with Reed-Solomon FEC, a two-level Profile and App Key access-control model with
+Kids mode and a Save Sync trust boundary, 16-language localization, a built-in documentation viewer, unified
+browser/native core channel management, Selkies streaming engine upgrades, and comprehensive front-door security
+hardening.
 
 ### New systems and GPU-accelerated browser cores
 
@@ -116,9 +118,9 @@ channel management, Selkies streaming engine upgrades, and comprehensive front-d
 
 ### Published artifacts
 
-- **Container image (multi-arch `amd64` + `arm64v8`):** `ghcr.io/emuforge/emuserver:0.2.0` and
+- **Container image (multi-arch `amd64` + `arm64v8`):** `ghcr.io/emuforge/emuserver:0.2.1` and
   `ghcr.io/emuforge/emuserver:latest`
-- **Standalone Linux archives:** `emuserver-0.2.0-x86_64-linux.tar.gz` and `emuserver-0.2.0-aarch64-linux.tar.gz`
+- **Standalone Linux archives:** `emuserver-0.2.1-x86_64-linux.tar.gz` and `emuserver-0.2.1-aarch64-linux.tar.gz`
 - **Verification:** `SHA256SUMS` and GitHub build provenance attestations (`gh attestation verify`)
 
 ### Documentation
