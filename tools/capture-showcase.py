@@ -172,13 +172,10 @@ def server(s):
 
 
 def pairing(s):
-    s.click("+ Create Key")
+    s.click("ServerCreateKey")
     s.page.keyboard.type("Sam's phone")
-    s.key("Enter", 500)
-    # It does not end by itself.
-    s.key("Enter", 1200)
-    s.click("Enlarge QR")
-    s.wait(900)
+    s.click("Create App Key")
+    s.wait(1200)
 
 
 def saves(s):
